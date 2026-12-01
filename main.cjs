@@ -501,8 +501,13 @@ ipcMain.on('window-close', () => {
 });
 
 ipcMain.on('open-external', (event, url) => {
-  if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
-    shell.openExternal(url);
+  if (!url || typeof url !== 'string') return;
+  if (url.startsWith('https://') || url.startsWith('http://')) {
+    shell.openExternal(url).catch(() => {});
+  } else if (url.startsWith('ms-windows-store://')) {
+    shell.openExternal(url).catch(() => {
+      shell.openExternal('https://apps.microsoft.com/detail/9N16VHNVZF6P').catch(() => {});
+    });
   }
 });
 
@@ -547,19 +552,37 @@ ipcMain.handle('app-audio-start', async (event, sourceId) => {
     console.warn('[AppAudio] loopback-capture não carregou:', err.message);
     return { ok: false, reason: 'module' };
   }
-  const pid = await getWindowPidFromSourceId(sourceId);
-  if (!pid) return { ok: false, reason: 'pid' };
+
+  const Cap = (loopback.default && loopback.default.LoopbackCapture) || loopback.LoopbackCapture;
+  const target = event.sender;
+  const isWindowSource = String(sourceId || '').startsWith('window:');
+  const windowPid = isWindowSource ? await getWindowPidFromSourceId(sourceId) : null;
+
+  // 1. Janela específica encontrada (que não seja o próprio Sussurro): captura SOMENTE o áudio dela
+  if (windowPid && windowPid !== process.pid) {
+    try {
+      appAudioCapture = new Cap();
+      appAudioCapture.start(windowPid, true, (chunk) => {
+        if (!target.isDestroyed()) target.send('app-audio-chunk', chunk);
+      });
+      console.log('[AppAudio] Capturando áudio isolado do processo', windowPid);
+      return { ok: true, pid: windowPid, mode: 'include-app' };
+    } catch (err) {
+      console.warn('[AppAudio] Falha ao capturar processo da janela, tentando excluir só o Sussurro:', err);
+      stopAppAudioCapture();
+    }
+  }
+
+  // 2. Tela inteira ou janela sem PID isolado: captura todo o áudio do Windows EXCLUINDO o Sussurro
   try {
-    const Cap = (loopback.default && loopback.default.LoopbackCapture) || loopback.LoopbackCapture;
     appAudioCapture = new Cap();
-    const target = event.sender;
-    appAudioCapture.start(pid, true, (chunk) => {
+    appAudioCapture.start(process.pid, false, (chunk) => {
       if (!target.isDestroyed()) target.send('app-audio-chunk', chunk);
     });
-    console.log('[AppAudio] Capturando áudio do processo', pid);
-    return { ok: true, pid };
+    console.log('[AppAudio] Capturando áudio do sistema excluindo o Sussurro (PID', process.pid, ')');
+    return { ok: true, pid: process.pid, mode: 'exclude-self' };
   } catch (err) {
-    console.warn('[AppAudio] Falha ao iniciar captura por aplicativo:', err);
+    console.warn('[AppAudio] Falha ao iniciar captura excluindo Sussurro:', err);
     stopAppAudioCapture();
     return { ok: false, reason: 'start' };
   }

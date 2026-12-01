@@ -1,5 +1,5 @@
-// Sussurro RPG - Service Worker v1.2.5 (Network-First Auto-Updating PWA)
-const CACHE_NAME = 'sussurro-rpg-v1.2.5';
+// Sussurro RPG - Service Worker v1.2.6 (Network-First Auto-Updating PWA)
+const CACHE_NAME = 'sussurro-rpg-v1.2.6';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',

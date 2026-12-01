@@ -221,6 +221,13 @@ export function remove(refObj) {
   return Promise.resolve();
 }
 
+export function serverTimestamp() {
+  if (fbDbModule && typeof fbDbModule.serverTimestamp === 'function') {
+    return fbDbModule.serverTimestamp();
+  }
+  return { '.sv': 'timestamp' };
+}
+
 export function onDisconnect(refObj) {
   if (fbDbModule && refObj && typeof fbDbModule.onDisconnect === 'function') {
     return fbDbModule.onDisconnect(refObj);

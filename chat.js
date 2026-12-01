@@ -184,6 +184,19 @@ export class RoomChat {
       const files = Array.from(e.dataTransfer.files || []);
       files.slice(0, 5).forEach((f) => this.offerFile(f));
     });
+
+    // Fecha o painel do chat ao clicar fora dele (ou pressionar ESC)
+    document.addEventListener('pointerdown', (e) => {
+      if (!this.isOpen()) return;
+      if (e.target && e.target.closest && e.target.closest('#chat-panel, #chat-toggle-btn, #chat-lightbox')) return;
+      this.toggle(false);
+    }, true);
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.isOpen() && !document.getElementById('chat-lightbox')) {
+        this.toggle(false);
+      }
+    });
   }
 
   get panel() { return document.getElementById('chat-panel'); }
