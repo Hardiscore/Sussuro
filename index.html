@@ -307,7 +307,7 @@
           <div style="display: flex; gap: 8px; margin-bottom: 4px;">
             <button type="button" class="btn btn-secondary" id="btn-lobby-filters" style="width: 100%; font-size: 12.5px; padding: 7px 12px; gap: 6px;">
               <span>🎭</span>
-              <span>Personalizar Filtros & Avatar</span>
+              <span>Personalizar Câmera & Filtros</span>
             </button>
           </div>
 
@@ -381,8 +381,8 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
             </button>
 
-            <!-- Filtros & Avatar RPG -->
-            <button class="control-btn" id="btn-open-filters" data-tooltip="Filtros e Avatar" type="button">
+            <!-- Câmera e Filtros -->
+            <button class="control-btn" id="btn-open-filters" data-tooltip="Câmera e Filtros" type="button">
               <span style="font-size: 16px; line-height: 1;">🎭</span>
             </button>
 
@@ -607,7 +607,7 @@
        SETTINGS MODAL (Discord Modal Style)
        ========================================== -->
   <div id="settings-modal" class="modal-backdrop hidden">
-    <div class="settings-window">
+    <div class="settings-window is-fullscreen">
       
       <!-- Sidebar de Categorias -->
       <nav class="settings-sidebar">
@@ -626,7 +626,7 @@
         </button>
         <button class="settings-nav-item" data-tab="tab-filters" id="nav-tab-filters">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
-          <span>Filtros e Avatar</span>
+          <span>Câmera e Filtros</span>
         </button>
         <button class="settings-nav-item" data-tab="tab-rpg">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
@@ -644,11 +644,6 @@
 
       <!-- Conteúdo das Abas -->
       <div class="settings-content">
-        <button class="settings-fullscreen-btn" id="btn-toggle-settings-fullscreen" title="Alternar Tela Cheia (F11)">
-          <svg id="settings-fullscreen-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
-          </svg>
-        </button>
         <button class="settings-close-btn" id="btn-close-settings-modal" title="Fechar (ESC)">✕</button>
 
         <!-- ABA 0: GERAL (Comportamento do Windows, Bandeja e Inicialização) -->
@@ -733,11 +728,11 @@
           </div>
         </div>
 
-        <!-- ABA 1: DISPOSITIVOS E ATALHOS (VOZ E VÍDEO) -->
+        <!-- ABA 1: DISPOSITIVOS E ATALHOS (VOZ) -->
         <div class="settings-tab-pane" id="tab-devices">
-          <h2 class="settings-section-title">Dispositivos de Áudio, Vídeo e Atalhos</h2>
+          <h2 class="settings-section-title">Dispositivos de Voz e Atalhos</h2>
           <p class="settings-section-desc">
-            Configure seu microfone, câmera e atalho de ativação de voz (Push to Talk ou Alternar Mudo).
+            Configure seu microfone, supressão de ruídos e atalho de ativação de voz (Push to Talk ou Alternar Mudo).
           </p>
 
           <div class="form-group">
@@ -802,16 +797,11 @@
             </div>
           </div>
 
-          <div class="form-group" style="margin-top: 24px;">
-            <label class="form-label" for="settings-select-cam">Dispositivo de Entrada de Vídeo (Câmera / OBS)</label>
-            <select id="settings-select-cam" class="form-input"></select>
-          </div>
-
-          <!-- SEÇÃO: SUPRESSÃO DE RUÍDO & NOISE GATE (FILTRO DE FUNDO) -->
+          <!-- SEÇÃO: SUPRESSÃO DE RUÍDOS E VOZ -->
           <div class="ice-card" style="margin-top: 20px;">
             <div class="ice-card-header">
               <div style="display: flex; align-items: center; gap: 8px;">
-                <span class="ice-title">Supressão de Ruído (Otimizado para Sessões de RPG)</span>
+                <span class="ice-title">Supressão de ruídos e voz</span>
                 <span class="tag-free">3 Modos</span>
               </div>
               <span id="noise-gate-indicator-badge" class="tag-free" style="background: rgba(35, 165, 90, 0.15); color: var(--accent-green);">🎙️ Voz Transmitindo</span>
@@ -819,18 +809,18 @@
 
             <div class="form-group" style="margin-top: 10px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px;">
               <label class="role-option" style="cursor: pointer;">
-                <input type="radio" name="noise-suppression-mode" value="noisegate" checked style="accent-color: var(--accent-blurple);" />
-                <span><strong>1. Portão de Ruído (Noise Gate Customizável) - Recomendado para RPG</strong></span>
+                <input type="radio" name="noise-suppression-mode" value="rnnoise" style="accent-color: var(--accent-blurple);" />
+                <span><strong>1:Supressor de ruído</strong></span>
               </label>
 
               <label class="role-option" style="cursor: pointer;">
                 <input type="radio" name="noise-suppression-mode" value="none" style="accent-color: var(--accent-blurple);" />
-                <span><strong>2. Áudio Natural / Sem Filtro (Efeitos e Sussurros Livres)</strong></span>
+                <span><strong>2:Microfone aberto</strong></span>
               </label>
 
               <label class="role-option" style="cursor: pointer;">
-                <input type="radio" name="noise-suppression-mode" value="rnnoise" style="accent-color: var(--accent-blurple);" />
-                <span><strong>3. RNNoise (Supressor de Ruído por IA Neural)</strong></span>
+                <input type="radio" name="noise-suppression-mode" value="noisegate" checked style="accent-color: var(--accent-blurple);" />
+                <span><strong>3:Portão de ruído (Noise Gate)</strong></span>
               </label>
             </div>
 
@@ -845,13 +835,6 @@
                 <span>Corte firme (bloqueia ventoinhas e teclados)</span>
               </div>
             </div>
-          </div>
-
-          <div class="form-group" style="margin-top: 16px;">
-            <label class="role-option" style="cursor: pointer;">
-              <input type="checkbox" id="settings-check-mirror" checked style="accent-color: var(--accent-blurple);" />
-              <span>Espelhar visualização da minha própria câmera</span>
-            </label>
           </div>
 
           <div class="form-group" style="margin-top: 14px;">
@@ -928,9 +911,9 @@
           </div>
         </div>
 
-        <!-- ABA 2.5: FILTROS E AVATAR (PLANOS DE FUNDO, CÂMERA & ACESSÓRIOS) -->
+        <!-- ABA 2.5: CÂMERA E FILTROS (PLANOS DE FUNDO, CÂMERA & ACESSÓRIOS) -->
         <div class="settings-tab-pane" id="tab-filters">
-          <h2 class="settings-section-title">Efeitos & Acessórios</h2>
+          <h2 class="settings-section-title">Câmera e Filtros</h2>
 
           <div class="filters-tab-grid">
             <!-- 1. PLANOS DE FUNDO -->
@@ -1011,6 +994,18 @@
                     Clique em <strong>"Ligar Câmera na Prévia"</strong> acima para visualizar os cenários e acessórios em tempo real.
                   </div>
                 </div>
+              </div>
+
+              <div class="form-group" style="margin-top: 14px; margin-bottom: 10px;">
+                <label class="form-label" for="settings-select-cam">Dispositivo de Entrada de Vídeo (Câmera / OBS)</label>
+                <select id="settings-select-cam" class="form-input"></select>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="role-option" style="cursor: pointer;">
+                  <input type="checkbox" id="settings-check-mirror" checked style="accent-color: var(--accent-blurple);" />
+                  <span>Espelhar visualização da minha própria câmera</span>
+                </label>
               </div>
             </div>
 

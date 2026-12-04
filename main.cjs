@@ -9,6 +9,17 @@
 const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const net = require('net');
+
+// Garante instância única do Sussurro RPG (evita múltiplas janelas abertas pelo .exe ou MS Store)
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+const INSTANCE_PIPE_PATH = '\\\\.\\pipe\\sussurro-rpg-single-instance';
+let instancePipeServer = null;
+let pendingBringToFront = false;
 
 // Estado de ciclo de vida e bandeja do sistema
 let isQuitting = false;
@@ -74,15 +85,96 @@ app.commandLine.appendSwitch('webrtc-max-cpu-consumption-percentage', '80');
 let uIOhook = null;
 let UiohookKey = null;
 let uIOhookStarted = false;
-try {
-  const uioModule = require('uiohook-napi');
-  uIOhook = uioModule.uIOhook;
-  UiohookKey = uioModule.UiohookKey;
-} catch (err) {
-  console.warn('[uIOhook] uiohook-napi não pôde ser carregado no ambiente atual:', err.message);
+if (gotSingleInstanceLock) {
+  try {
+    const uioModule = require('uiohook-napi');
+    uIOhook = uioModule.uIOhook;
+    UiohookKey = uioModule.UiohookKey;
+  } catch (err) {
+    console.warn('[uIOhook] uiohook-napi não pôde ser carregado no ambiente atual:', err.message);
+  }
 }
 
 let mainWindow = null;
+
+function bringMainWindowToFront() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingBringToFront = true;
+    return;
+  }
+  pendingBringToFront = false;
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  const wasAlwaysOnTop = mainWindow.isAlwaysOnTop();
+  if (!wasAlwaysOnTop) {
+    mainWindow.setAlwaysOnTop(true);
+  }
+  mainWindow.moveTop();
+  mainWindow.focus();
+  if (!wasAlwaysOnTop) {
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setAlwaysOnTop(false);
+      }
+    }, 100);
+  }
+}
+
+function notifyExistingPipeInstance() {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const client = net.connect(INSTANCE_PIPE_PATH);
+    const timer = setTimeout(() => {
+      try { client.destroy(); } catch (e) {}
+      done(false);
+    }, 350);
+
+    client.on('connect', () => {
+      try { client.write('SHOW\n'); } catch (e) {}
+      setTimeout(() => {
+        try { client.end(); } catch (e) {}
+        done(true);
+      }, 60);
+    });
+    client.on('data', () => {
+      try { client.end(); } catch (e) {}
+      done(true);
+    });
+    client.on('error', () => done(false));
+  });
+}
+
+function startInstancePipeServer() {
+  if (process.platform !== 'win32' || instancePipeServer) return;
+  try {
+    instancePipeServer = net.createServer((socket) => {
+      socket.on('data', (chunk) => {
+        if (String(chunk || '').includes('SHOW')) {
+          bringMainWindowToFront();
+          try { socket.write('OK\n'); } catch (e) {}
+        }
+      });
+      socket.on('error', () => {});
+    });
+    instancePipeServer.on('error', (err) => {
+      console.warn('[SingleInstance] Aviso no pipe de instância única:', err.message);
+    });
+    instancePipeServer.listen(INSTANCE_PIPE_PATH);
+  } catch (err) {
+    console.warn('[SingleInstance] Falha ao iniciar pipe de instância única:', err.message);
+  }
+}
 
 function createWindow() {
   // Define o preload correto (.cjs ou .js)
@@ -240,10 +332,7 @@ function createTray(iconPath) {
       {
         label: 'Abrir Sussurro RPG',
         click: () => {
-          if (mainWindow) {
-            mainWindow.show();
-            mainWindow.focus();
-          }
+          bringMainWindowToFront();
         }
       },
       {
@@ -267,35 +356,45 @@ function createTray(iconPath) {
     tray.setContextMenu(contextMenu);
 
     tray.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isVisible()) {
-          mainWindow.focus();
-        } else {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      }
+      bringMainWindowToFront();
     });
 
     tray.on('double-click', () => {
-      if (mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      bringMainWindowToFront();
     });
   } catch (err) {
     console.warn('[Tray] Erro ao criar ícone na bandeja:', err);
   }
 }
 
-// Inicialização da aplicação
-app.whenReady().then(() => {
-  const iconPath = fs.existsSync(path.join(__dirname, 'icon.ico'))
-    ? path.join(__dirname, 'icon.ico')
-    : undefined;
+if (gotSingleInstanceLock) {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      bringMainWindowToFront();
+    } else if (app.isReady()) {
+      pendingBringToFront = true;
+    }
+  });
 
-  createWindow();
-  createTray(iconPath);
+  // Inicialização da aplicação
+  app.whenReady().then(async () => {
+    const notifiedOther = await notifyExistingPipeInstance();
+    if (notifiedOther) {
+      isQuitting = true;
+      app.quit();
+      return;
+    }
+    startInstancePipeServer();
+
+    const iconPath = fs.existsSync(path.join(__dirname, 'icon.ico'))
+      ? path.join(__dirname, 'icon.ico')
+      : undefined;
+
+    createWindow();
+    createTray(iconPath);
+    if (pendingBringToFront) {
+      bringMainWindowToFront();
+    }
 
   if (uIOhook) {
     try {
@@ -380,12 +479,15 @@ app.whenReady().then(() => {
     }
   }
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      } else {
+        bringMainWindowToFront();
+      }
+    });
   });
-});
+}
 
 app.on('before-quit', () => {
   isQuitting = true;
@@ -1213,6 +1315,10 @@ ipcMain.on('unregister-global-hotkey', () => {
 app.on('will-quit', () => {
   unregisterActiveHotkey();
   globalShortcut.unregisterAll();
+  if (instancePipeServer) {
+    try { instancePipeServer.close(); } catch (e) {}
+    instancePipeServer = null;
+  }
   if (uIOhook && uIOhookStarted) {
     try {
       uIOhook.stop();

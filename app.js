@@ -507,7 +507,7 @@ function playMicFeedbackSound(type) {
 
     if (type === 'mute') {
       // Tom duplo descendente suave (540Hz -> 380Hz)
-      masterGain.gain.setValueAtTime(0.09, now);
+      masterGain.gain.setValueAtTime(0.24, now);
       masterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
 
       const osc = ctx.createOscillator();
@@ -521,7 +521,7 @@ function playMicFeedbackSound(type) {
       osc.stop(now + 0.18);
     } else if (type === 'unmute') {
       // Tom duplo ascendente alegre (380Hz -> 580Hz)
-      masterGain.gain.setValueAtTime(0.09, now);
+      masterGain.gain.setValueAtTime(0.24, now);
       masterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
 
       const osc = ctx.createOscillator();
@@ -535,7 +535,7 @@ function playMicFeedbackSound(type) {
       osc.stop(now + 0.18);
     } else if (type === 'ptt-start') {
       // Beep curto e nítido de ativação do Push to Talk (780Hz, 38 milissegundos)
-      masterGain.gain.setValueAtTime(0.08, now);
+      masterGain.gain.setValueAtTime(0.2, now);
       masterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
 
       const osc = ctx.createOscillator();
@@ -547,7 +547,7 @@ function playMicFeedbackSound(type) {
       osc.stop(now + 0.04);
     } else if (type === 'ptt-end') {
       // Beep sutil de liberação do Push to Talk (520Hz, 28 milissegundos)
-      masterGain.gain.setValueAtTime(0.06, now);
+      masterGain.gain.setValueAtTime(0.15, now);
       masterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
 
       const osc = ctx.createOscillator();
@@ -1649,6 +1649,10 @@ async function switchSelectedVideoDevice(deviceId) {
     await state.webrtc.switchVideoDevice(deviceId);
   } else {
     await initLobbyPreview();
+  }
+  if (typeof window.__isSettingsCamPreviewActive === 'function' && window.__isSettingsCamPreviewActive()) {
+    window.__stopSettingsCamPreview?.();
+    await window.__startSettingsCamPreview?.();
   }
 }
 
@@ -5392,7 +5396,7 @@ function setNoiseSuppressionMode(mode) {
     state.webrtc.setNoiseSuppressionMode(mode);
   }
   updateNoiseGateIndicator(true, 0, state.noiseGateThreshold);
-  showLayoutNotification(`Supressor de ruído alterado para: ${mode === 'rnnoise' ? 'RNNoise (IA Neural)' : mode === 'noisegate' ? 'Portão de Ruído' : 'Nenhum'}`);
+  showLayoutNotification(`Supressor de ruído alterado para: ${mode === 'rnnoise' ? 'Supressor de ruído' : mode === 'noisegate' ? 'Portão de ruído (Noise Gate)' : 'Microfone aberto'}`);
 }
 
 // ============================================================================
@@ -5539,7 +5543,7 @@ function setupTileContextMenu() {
         () => toggleDeafen()
       );
       addDivider();
-      addActionItem('🎭 Filtros & Avatar...', () => openSettingsModal('tab-filters'));
+      addActionItem('🎭 Câmera e Filtros...', () => openSettingsModal('tab-filters'));
       addActionItem(
         document.fullscreenElement === tile ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
         () => toggleTileFullscreen(tile)
@@ -5772,7 +5776,6 @@ function setupGlobalDismissHandlers() {
 function setupSettingsModal() {
   const modal = document.getElementById('settings-modal');
   const btnClose = document.getElementById('btn-close-settings-modal');
-  const btnToggleFullscreen = document.getElementById('btn-toggle-settings-fullscreen');
   const settingsWindow = modal.querySelector('.settings-window');
   const navItems = modal.querySelectorAll('.settings-nav-item');
   const tabPanes = modal.querySelectorAll('.settings-tab-pane');
@@ -5780,66 +5783,11 @@ function setupSettingsModal() {
   btnClose.onclick = closeSettingsModal;
   bindBackdropClose(modal, closeSettingsModal);
 
-  function updateFullscreenIcon(isFs) {
-    const iconEl = document.getElementById('settings-fullscreen-icon');
-    if (iconEl) {
-      if (isFs) {
-        // Ícone de restaurar / sair de tela cheia
-        iconEl.innerHTML = '<path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/>';
-        btnToggleFullscreen?.setAttribute('title', 'Restaurar Janela Padrão (F11)');
-      } else {
-        // Ícone de expandir para tela cheia
-        iconEl.innerHTML = '<path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>';
-        btnToggleFullscreen?.setAttribute('title', 'Alternar Tela Cheia (F11)');
-      }
-    }
-  }
-
-  function toggleSettingsFullscreen() {
-    if (!settingsWindow) return;
-    const isFs = settingsWindow.classList.toggle('is-fullscreen');
-    btnToggleFullscreen?.classList.toggle('is-active', isFs);
-    updateFullscreenIcon(isFs);
-
-    try {
-      safeStorage.setItem('sussurro_settings_fullscreen', isFs ? 'true' : 'false');
-    } catch (e) {}
-  }
-
-  if (btnToggleFullscreen) {
-    btnToggleFullscreen.onclick = (e) => {
-      e.stopPropagation();
-      toggleSettingsFullscreen();
-    };
-  }
-
-  // Atalho de duplo clique no cabeçalho da barra lateral para alternar tela cheia
-  const sidebarHeader = modal.querySelector('.settings-sidebar-header');
-  if (sidebarHeader) {
-    sidebarHeader.style.cursor = 'pointer';
-    sidebarHeader.title = 'Duplo clique para alternar Tela Cheia';
-    sidebarHeader.ondblclick = toggleSettingsFullscreen;
-  }
-
-  // Restaura preferência salva de tela cheia
-  try {
-    const savedFs = safeStorage.getItem('sussurro_settings_fullscreen');
-    if (savedFs === 'true' && settingsWindow) {
-      settingsWindow.classList.add('is-fullscreen');
-      btnToggleFullscreen?.classList.add('is-active');
-      updateFullscreenIcon(true);
-    }
-  } catch (e) {}
+  settingsWindow?.classList.add('is-fullscreen');
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
       closeSettingsModal();
-    }
-
-    // Atalho F11 quando o modal estiver aberto para alternar modo tela cheia
-    if (e.key === 'F11' && !modal.classList.contains('hidden')) {
-      e.preventDefault();
-      toggleSettingsFullscreen();
     }
 
     // Atalho secreto Ctrl+Shift+C para desocultar a aba de Rede e Conexão caso necessário
@@ -5854,7 +5802,7 @@ function setupSettingsModal() {
           showPresenceToast('Aba "Rede e Conexão" desocultada', 'join');
         } else {
           navTabIce.style.display = 'none';
-          openSettingsModal('tab-mic');
+          openSettingsModal('tab-devices');
           showPresenceToast('Aba "Rede e Conexão" ocultada', 'leave');
         }
       }
@@ -5883,16 +5831,21 @@ function setupSettingsModal() {
 
   // Espelho de vídeo
   const checkMirror = document.getElementById('settings-check-mirror');
+  const previewContainer = document.getElementById('filters-camera-preview-container');
+  if (previewContainer) {
+    previewContainer.classList.toggle('no-mirror', !state.mirrorLocalVideo);
+  }
   if (checkMirror) {
     checkMirror.checked = state.mirrorLocalVideo;
     checkMirror.onchange = (e) => {
       state.mirrorLocalVideo = e.target.checked;
       StorageService.savePreference('tavern_mirror_video', state.mirrorLocalVideo);
       const localTile = document.getElementById('tile-local');
-      if (state.mirrorLocalVideo) {
-        localTile.classList.add('local-tile');
-      } else {
-        localTile.classList.remove('local-tile');
+      if (localTile) {
+        localTile.classList.toggle('local-tile', state.mirrorLocalVideo);
+      }
+      if (previewContainer) {
+        previewContainer.classList.toggle('no-mirror', !state.mirrorLocalVideo);
       }
     };
   }
@@ -6125,10 +6078,22 @@ function setupFilterAndAvatarSettings(modal) {
 
       // 2. Se não houver câmera já ligada, solicita permissão para a prévia do menu
       if (!streamToUse) {
-        settingsPreviewStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-          audio: false
-        });
+        const videoConstraints = {
+          ...(state.selectedVideoDeviceId ? { deviceId: { exact: state.selectedVideoDeviceId } } : { facingMode: 'user' }),
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        };
+        try {
+          settingsPreviewStream = await navigator.mediaDevices.getUserMedia({
+            video: videoConstraints,
+            audio: false
+          });
+        } catch (deviceErr) {
+          settingsPreviewStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+            audio: false
+          });
+        }
         streamToUse = settingsPreviewStream;
       }
 
@@ -6203,6 +6168,7 @@ function setupFilterAndAvatarSettings(modal) {
 
   window.__startSettingsCamPreview = startSettingsCamPreview;
   window.__stopSettingsCamPreview = stopSettingsCamPreview;
+  window.__isSettingsCamPreviewActive = () => isSettingsCamOn;
 
   // --- SEÇÃO 1: AVATAR PNGTUBER REATIVO ---
   const inputUploadAvatar = document.getElementById('input-upload-avatar');

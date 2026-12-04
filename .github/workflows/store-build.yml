@@ -1,10 +1,19 @@
-name: Build Microsoft Store (MSIX / AppX)
+name: Build e Envio Microsoft Store (AppX)
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      publish_to_store:
+        description: 'Enviar pacote automaticamente para análise na Microsoft Store (requer Secrets configurados)'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
-  build-store-package:
+  build-and-publish-store:
     runs-on: windows-latest
     steps:
       - name: Baixar Código do Repositório
@@ -21,9 +30,64 @@ jobs:
       - name: Gerar Pacote Microsoft Store (.appx)
         run: npm run build:store
 
-      - name: Enviar Pacote .appx como Artefato
+      - name: Enviar Pacote .appx como Artefato do GitHub
         uses: actions/upload-artifact@v4
         with:
           name: sussurro-microsoft-store-appx
           path: release/*.appx
           if-no-files-found: error
+
+      - name: Verificar Credenciais da Microsoft Store
+        id: check_store_secrets
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+          CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+        run: |
+          $shouldPublish = "${{ inputs.publish_to_store }}"
+          if ($shouldPublish -eq "false") {
+            echo "configured=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Envio automático para a Store desmarcado nesta execução manual."
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:TENANT_ID) -or
+              [string]::IsNullOrWhiteSpace($env:SELLER_ID) -or
+              [string]::IsNullOrWhiteSpace($env:CLIENT_ID) -or
+              [string]::IsNullOrWhiteSpace($env:CLIENT_SECRET)) {
+            echo "configured=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Secrets da Microsoft Store ainda não configurados (AZURE_AD_TENANT_ID, AZURE_AD_APPLICATION_CLIENT_ID, AZURE_AD_APPLICATION_SECRET, SELLER_ID). Pacote .appx salvo apenas nos artefatos."
+          } else {
+            echo "configured=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Instalar MSStore CLI
+        if: steps.check_store_secrets.outputs.configured == 'true'
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: Autenticar no Partner Center
+        if: steps.check_store_secrets.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+          CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+        run: |
+          msstore reconfigure `
+            --tenantId "$env:TENANT_ID" `
+            --sellerId "$env:SELLER_ID" `
+            --clientId "$env:CLIENT_ID" `
+            --clientSecret "$env:CLIENT_SECRET"
+
+      - name: Enviar Pacote .appx para Análise na Microsoft Store
+        if: steps.check_store_secrets.outputs.configured == 'true'
+        shell: pwsh
+        run: |
+          $appxFile = Get-ChildItem -Path "${{ github.workspace }}\release\*.appx" | Select-Object -First 1
+          if (-not $appxFile) {
+            throw "Arquivo .appx não encontrado em release/"
+          }
+          Write-Host "Enviando pacote para análise na Microsoft Store: $($appxFile.FullName)"
+          msstore publish "${{ github.workspace }}" --inputFile "$($appxFile.FullName)" --appId "9N16VHNVZF6P" --verbose
