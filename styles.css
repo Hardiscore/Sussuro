@@ -1615,9 +1615,10 @@ main#app-container > section#lobby-screen .lobby-subtitle,
 
 /* Toast de Notificação de Rolagem de Dados */
 .dice-toast {
-  position: absolute;
-  top: 60px;
+  position: fixed;
+  top: 64px;
   right: 24px;
+  max-width: min(420px, calc(100vw - 48px));
   background: rgba(43, 45, 49, 0.96);
   backdrop-filter: blur(8px);
   border: 1px solid var(--accent-gold);
@@ -1626,12 +1627,16 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   color: var(--text-bright);
   font-size: 13px;
   box-shadow: var(--shadow-elevation-high);
-  z-index: 95;
+  z-index: 2500;
   display: flex;
   align-items: center;
   gap: 10px;
   animation: slideToast 0.2s ease-out;
   pointer-events: none;
+}
+
+html.is-electron .dice-toast {
+  top: 96px;
 }
 
 @keyframes slideToast {
@@ -2551,6 +2556,30 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   color: #fff;
 }
 
+.tile-stream-reopen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(35, 165, 90, 0.22);
+  border: 1px solid rgba(35, 165, 90, 0.55);
+  color: #a7f3d0;
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.tile-stream-reopen-btn:hover {
+  background: rgba(35, 165, 90, 0.38);
+  border-color: #23a55a;
+  color: #fff;
+  box-shadow: 0 0 8px rgba(35, 165, 90, 0.35);
+}
+
 .tile-live-badge {
   display: inline-flex;
   align-items: center;
@@ -2564,6 +2593,10 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   letter-spacing: 0.5px;
   text-transform: uppercase;
   animation: pulse 1.8s infinite;
+}
+
+.tile-live-badge.is-reopenable {
+  cursor: pointer;
 }
 
 .tile-stream-muted-badge {
@@ -4319,4 +4352,61 @@ html.observer-mode #chat-form {
   background: rgba(255, 255, 255, 0.08);
   margin: 3px 2px;
 }
+
+/* Botão e Modo Tela Cheia para Transmissões de Tela e Câmeras */
+.btn-fullscreen-screen {
+  font-size: 10px !important;
+  padding: 2px 7px !important;
+  background: rgba(255, 255, 255, 0.1) !important;
+  border-color: rgba(255, 255, 255, 0.22) !important;
+  color: #f2f3f5 !important;
+  white-space: nowrap;
+}
+
+.btn-fullscreen-screen:hover,
+.btn-fullscreen-screen.is-active {
+  background: rgba(88, 101, 242, 0.45) !important;
+  border-color: rgba(148, 157, 255, 0.75) !important;
+  color: #ffffff !important;
+}
+
+.video-tile:fullscreen,
+.video-tile:-webkit-full-screen,
+.video-tile.is-css-fullscreen {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border: none !important;
+  margin: 0 !important;
+  background: #000000 !important;
+  contain: none !important;
+  container-type: normal !important;
+  transform: none !important;
+}
+
+.video-tile.is-css-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 100001 !important;
+}
+
+body.has-css-fullscreen-tile #custom-titlebar {
+  display: none !important;
+}
+
+.video-tile.screen-share:fullscreen video,
+.video-tile.is-screen-sharing:fullscreen video,
+.video-tile.screen-share:-webkit-full-screen video,
+.video-tile.is-screen-sharing:-webkit-full-screen video,
+.video-tile.screen-share.is-css-fullscreen video,
+.video-tile.is-screen-sharing.is-css-fullscreen video {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+  object-fit: contain !important;
+}
+
 

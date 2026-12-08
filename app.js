@@ -199,6 +199,69 @@ export function safePlay(mediaEl) {
   }
 }
 
+function bindVideoStreamSafely(videoEl, stream, onPlayBlocked = null) {
+  if (!videoEl) return false;
+  const videoTracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
+  const primaryTrack = videoTracks.find(t => t.readyState === 'live') || videoTracks[0] || null;
+  const primaryTrackId = primaryTrack ? primaryTrack.id : null;
+  const streamChanged = (videoEl.srcObject !== stream || videoEl._boundVideoTrackId !== primaryTrackId);
+
+  if (streamChanged) {
+    if (videoEl.srcObject === stream && stream) {
+      videoEl.srcObject = null;
+    }
+    videoEl.srcObject = stream || null;
+    videoEl._boundVideoTrackId = primaryTrackId;
+    if (videoEl._frameRecoveryTimer) {
+      clearTimeout(videoEl._frameRecoveryTimer);
+      videoEl._frameRecoveryTimer = null;
+    }
+  }
+
+  if (primaryTrack) {
+    if (!videoEl._boundUnmuteTracks) videoEl._boundUnmuteTracks = new WeakSet();
+    if (!videoEl._boundUnmuteTracks.has(primaryTrack)) {
+      videoEl._boundUnmuteTracks.add(primaryTrack);
+      primaryTrack.addEventListener('unmute', () => {
+        if (!videoEl.isConnected || videoEl.srcObject !== stream) return;
+        if (videoEl.videoWidth === 0) {
+          videoEl.srcObject = null;
+          videoEl.srcObject = stream;
+          videoEl._boundVideoTrackId = primaryTrack.id;
+        }
+        videoEl.play().catch(() => {});
+      });
+    }
+  }
+
+  if (stream && primaryTrack && !videoEl._frameRecoveryTimer) {
+    videoEl._frameRecoveryTimer = setTimeout(() => {
+      videoEl._frameRecoveryTimer = null;
+      if (!videoEl.isConnected || videoEl.srcObject !== stream) return;
+      if (videoEl.style.display === 'none') return;
+      const trackNow = (stream.getVideoTracks?.().find(t => t.id === primaryTrack.id)) || primaryTrack;
+      if (trackNow && trackNow.readyState === 'live' && !trackNow.muted && videoEl.videoWidth === 0) {
+        console.warn('[Video] Reanexando srcObject após vídeo sem frames');
+        videoEl.srcObject = null;
+        videoEl.srcObject = stream;
+        videoEl._boundVideoTrackId = trackNow.id;
+        videoEl.play().catch(() => {});
+      }
+    }, 1800);
+  }
+
+  if (stream && (streamChanged || videoEl.paused)) {
+    const p = videoEl.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => {
+        if (err && err.name === 'AbortError') return;
+        if (typeof onPlayBlocked === 'function') onPlayBlocked(err);
+      });
+    }
+  }
+  return streamChanged;
+}
+
 const StorageService = {
   get(key, defaultValue = null) {
     try {
@@ -365,7 +428,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '1.2.7';
+export const APP_VERSION = '1.2.8';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -1914,10 +1977,7 @@ async function startCall(roomId, options = {}) {
       // e NUNCA a faixa capturada do canvas com efeitos, para evitar loop infinito de zoom/espelho!
       const streamToPlay = rawStream || (state.webrtc ? state.webrtc.getRawVideoStream() : stream);
       if (localVideo && streamToPlay) {
-        if (localVideo.srcObject !== streamToPlay) {
-          localVideo.srcObject = streamToPlay;
-        }
-        localVideo.play().catch(() => {});
+        bindVideoStreamSafely(localVideo, streamToPlay);
       }
       updateAvatarVisuals();
     },
@@ -1937,21 +1997,26 @@ async function startCall(roomId, options = {}) {
 
     onLocalScreenStreamReady: (stream) => {
       screenViewers.clear();
-      addOrUpdateScreenTile('local', { name: state.userName + ' (Você)' }, stream);
+      locallyClosedScreens.delete('local');
+      addOrUpdateScreenTile('local', { name: state.userName + ' (Você)' }, stream, { forceReopen: true });
     },
 
     onScreenShareEnded: () => {
       screenViewers.clear();
+      locallyClosedScreens.delete('local');
       removeScreenTile('local');
     },
 
     onRemoteScreenStreamAdded: (peerId, peerInfo, stream) => {
       addOrUpdateScreenTile(peerId, peerInfo, stream);
+      updatePeerScreenReopenUI(peerId);
       updateParticipantCount();
     },
 
     onRemoteScreenStreamEnded: (peerId) => {
+      locallyClosedScreens.delete(peerId);
       removeScreenTile(peerId);
+      updatePeerScreenReopenUI(peerId);
       updateParticipantCount();
     },
 
@@ -2063,6 +2128,7 @@ async function startCall(roomId, options = {}) {
     },
 
     onDataMessage: (peerId, data) => {
+      if (!data) return;
       if (roomChat.handle(peerId, data)) return;
       if (data && data.type === 'screen-view-state') {
         if (data.watching) {
@@ -2186,6 +2252,8 @@ function leaveCall(options = {}) {
     state.webrtc = null;
   }
   cleanupAllRemoteAudioGains();
+  locallyClosedScreens.clear();
+  updatePeerScreenReopenUI('local');
   state.isInCall = false;
 
   releaseWakeLock();
@@ -2532,7 +2600,9 @@ function reattachPeerAudio(peerId, stream) {
   const audio = tile && tile.querySelector('audio');
   if (!audio || !stream) return;
   cleanupRemoteAudioGain(`peer-${peerId}`);
-  const trackId = stream.getAudioTracks ? (stream.getAudioTracks()[0]?.id || null) : null;
+  const audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+  const primaryAudioTrack = audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null;
+  const trackId = primaryAudioTrack ? primaryAudioTrack.id : null;
   if (audio.srcObject !== stream || audio._boundAudioTrackId !== trackId) {
     audio.srcObject = stream;
     audio._boundAudioTrackId = trackId;
@@ -2540,7 +2610,7 @@ function reattachPeerAudio(peerId, stream) {
   const vol = state.peerVolumes[peerId] !== undefined ? state.peerVolumes[peerId] : 100;
   const isMuted = (vol === 0);
   applyRemoteAudioGain(`peer-${peerId}`, stream, [audio], vol, isMuted);
-  if (audio.paused) {
+  if (audio.paused || trackId) {
     const p = audio.play();
     if (p !== undefined) {
       p.catch((err) => {
@@ -2706,6 +2776,9 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
           <span class="tile-stream-muted-badge ${state.localStreamMutes[peerId] ? '' : 'hidden'}" id="badge-stream-muted-${peerId}">🔇 Mutado Local</span>
         </div>
         <div class="tile-status-icons">
+          <!-- Botão para reabrir transmissão caso o espectador tenha fechado localmente -->
+          <button class="tile-stream-reopen-btn hidden" id="btn-stream-reopen-${peerId}" title="Abrir transmissão de tela" type="button">👁️ Ver Tela</button>
+
           <!-- Botão para Mutar Transmissão Localmente (Apenas para este espectador) -->
           <button class="tile-stream-mute-btn ${state.localStreamMutes[peerId] ? 'is-muted' : ''} ${peerInfo.isScreenSharing ? '' : 'hidden'}" id="btn-stream-mute-${peerId}" title="Mutar áudio da transmissão apenas para mim" type="button">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -2771,12 +2844,9 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
 
     // Clique duplo para tela cheia
     tile.ondblclick = (e) => {
+      if (e.target && e.target.closest('button, input, .tile-volume-popover, .tile-volume-wrapper')) return;
       e.stopPropagation();
-      if (!document.fullscreenElement) {
-        tile.requestFullscreen().catch(() => {});
-      } else {
-        document.exitFullscreen().catch(() => {});
-      }
+      toggleTileFullscreen(tile);
     };
 
     // Eventos do botão de volume
@@ -2801,7 +2871,24 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       };
     }
 
-    // Eventos de mutar transmissão pelo espectador
+    // Eventos para reabrir transmissão fechada localmente e mutar áudio da transmissão
+    const btnStreamReopen = tile.querySelector(`#btn-stream-reopen-${peerId}`);
+    if (btnStreamReopen) {
+      btnStreamReopen.onclick = (e) => {
+        e.stopPropagation();
+        reopenScreenTile(peerId);
+      };
+    }
+    const badgeLive = tile.querySelector(`#badge-live-${peerId}`);
+    if (badgeLive) {
+      badgeLive.onclick = (e) => {
+        if (!document.getElementById(`tile-${peerId}-screen`)) {
+          e.stopPropagation();
+          reopenScreenTile(peerId);
+        }
+      };
+    }
+
     const btnStreamMute = tile.querySelector(`#btn-stream-mute-${peerId}`);
     const btnPopoverStreamMute = tile.querySelector(`#btn-popover-stream-mute-${peerId}`);
     const handleStreamMuteClick = (e) => {
@@ -2829,8 +2916,14 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
   const audio = tile.querySelector('audio');
   const avatarEl = tile.querySelector(`#avatar-${peerId}`);
 
-  const hasLiveVideoTrack = stream && stream.getVideoTracks && stream.getVideoTracks().length > 0 && stream.getVideoTracks().some(t => t.enabled !== false && t.readyState === 'live');
-  const isVideoVisible = (peerInfo.videoOff === false) || hasLiveVideoTrack;
+  const hasLiveVideoTrack = !!(
+    stream &&
+    stream.getVideoTracks &&
+    stream.getVideoTracks().some(t => t.enabled !== false && t.readyState === 'live' && (!t.muted || (video && video.videoWidth > 0)))
+  );
+  const peerConnData = state.webrtc?.peers?.get(peerId);
+  const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
+  const isVideoVisible = (peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideoTrack || hasActiveCamGrace));
 
   if (avatarEl && video) {
     if (!isVideoVisible) {
@@ -2843,18 +2936,31 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
   }
 
   if (video) {
-    if (video.srcObject !== stream) {
-      video.srcObject = stream;
-    }
     video.muted = true; // Vídeo sempre mutado para não duplicar som
-    video.play().catch(() => {});
+    bindVideoStreamSafely(video, stream);
   }
   if (audio) {
-    const primaryAudioTrackId = stream && stream.getAudioTracks ? (stream.getAudioTracks()[0]?.id || null) : null;
+    const audioTracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
+    const primaryAudioTrack = audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null;
+    const primaryAudioTrackId = primaryAudioTrack ? primaryAudioTrack.id : null;
     const streamChanged = (audio.srcObject !== stream || audio._boundAudioTrackId !== primaryAudioTrackId);
     if (streamChanged) {
       audio.srcObject = stream;
       audio._boundAudioTrackId = primaryAudioTrackId;
+    }
+    if (primaryAudioTrack) {
+      if (!audio._boundUnmuteAudioTracks) audio._boundUnmuteAudioTracks = new WeakSet();
+      if (!audio._boundUnmuteAudioTracks.has(primaryAudioTrack)) {
+        audio._boundUnmuteAudioTracks.add(primaryAudioTrack);
+        primaryAudioTrack.addEventListener('unmute', () => {
+          if (!audio.isConnected || audio.srcObject !== stream) return;
+          const vNow = state.peerVolumes[peerId] !== undefined ? state.peerVolumes[peerId] : 100;
+          applyRemoteAudioGain(`peer-${peerId}`, stream, [audio], vNow, vNow === 0);
+          if (audio.paused && !state.isDeafened) {
+            audio.play().catch(() => {});
+          }
+        });
+      }
     }
     const isMuted = (currentVol === 0);
     applyRemoteAudioGain(`peer-${peerId}`, stream, [audio], currentVol, isMuted);
@@ -3242,9 +3348,168 @@ function updateScreenShareStageLayout() {
   }
 }
 
-function addOrUpdateScreenTile(peerId, peerInfo, stream) {
+const locallyClosedScreens = new Map(); // peerId -> screen stream/track key fechada localmente pelo usuário
+
+function getNativeFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
+}
+
+function isTileInFullscreen(tileEl) {
+  if (!tileEl) return false;
+  return getNativeFullscreenElement() === tileEl || tileEl.classList.contains('is-css-fullscreen');
+}
+
+function exitCssFullscreen() {
+  document.querySelectorAll('.video-tile.is-css-fullscreen').forEach((el) => {
+    el.classList.remove('is-css-fullscreen');
+  });
+  document.body.classList.remove('has-css-fullscreen-tile');
+}
+
+function syncFullscreenButtonsState() {
+  document.querySelectorAll('.btn-fullscreen-screen').forEach((btn) => {
+    const tile = btn.closest('.video-tile');
+    const active = isTileInFullscreen(tile);
+    btn.textContent = active ? '🗗 Sair' : '⛶ Tela Cheia';
+    btn.title = active ? 'Sair da Tela Cheia (Esc)' : 'Tela Cheia (duplo clique)';
+    btn.classList.toggle('is-active', active);
+  });
+}
+
+function toggleTileFullscreen(tileEl) {
+  if (!tileEl) return;
+
+  if (isTileInFullscreen(tileEl)) {
+    if (getNativeFullscreenElement()) {
+      const exitFn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+      if (typeof exitFn === 'function') {
+        try {
+          Promise.resolve(exitFn.call(document)).catch(() => {}).finally(() => {
+            exitCssFullscreen();
+            syncFullscreenButtonsState();
+          });
+          return;
+        } catch (e) {}
+      }
+    }
+    exitCssFullscreen();
+    syncFullscreenButtonsState();
+    return;
+  }
+
+  exitCssFullscreen();
+
+  const reqFn = tileEl.requestFullscreen || tileEl.webkitRequestFullscreen || tileEl.msRequestFullscreen;
+  if (typeof reqFn === 'function') {
+    try {
+      const res = reqFn.call(tileEl);
+      if (res && typeof res.then === 'function') {
+        res.then(() => {
+          syncFullscreenButtonsState();
+        }).catch(() => {
+          // Fallback em viewport cheia caso o ambiente bloqueie a API nativa de Fullscreen
+          tileEl.classList.add('is-css-fullscreen');
+          document.body.classList.add('has-css-fullscreen-tile');
+          syncFullscreenButtonsState();
+        });
+        return;
+      }
+      syncFullscreenButtonsState();
+      return;
+    } catch (e) {}
+  }
+
+  tileEl.classList.add('is-css-fullscreen');
+  document.body.classList.add('has-css-fullscreen-tile');
+  syncFullscreenButtonsState();
+}
+
+if (!window.__tileFullscreenSyncBound) {
+  window.__tileFullscreenSyncBound = true;
+  document.addEventListener('fullscreenchange', syncFullscreenButtonsState);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenButtonsState);
+}
+
+function getScreenStreamIdentity(peerId, stream = null) {
+  if (peerId === 'local') {
+    const s = stream || state.webrtc?.screenStream;
+    const vidId = s?.getVideoTracks?.()[0]?.id || '';
+    return `${s?.id || 'local'}:${vidId}`;
+  }
+  const peerObj = state.webrtc?.peers?.get(peerId);
+  const s = stream || peerObj?.remoteScreenStream;
+  const vidId = s?.getVideoTracks?.()[0]?.id || '';
+  return `${peerObj?.screenStreamId || s?.id || 'remote'}:${vidId}`;
+}
+
+function updatePeerScreenReopenUI(peerId) {
+  const hasScreenTile = !!document.getElementById(`tile-${peerId}-screen`);
+  if (peerId === 'local') {
+    const localBtn = document.getElementById('btn-stream-reopen-local');
+    if (localBtn) {
+      const canReopen = !!(state.webrtc?.isScreenSharing && state.webrtc?.screenStream && !hasScreenTile);
+      localBtn.classList.toggle('hidden', !canReopen);
+    }
+    return;
+  }
+
+  const peerObj = state.webrtc?.peers?.get(peerId);
+  const peerInfo = peerObj?.peerInfo || peerTileCache.get(peerId);
+  const hasLiveRemoteScreen = !!(peerObj?.remoteScreenStream?.getTracks?.().some(t => t.readyState === 'live'));
+  const isSharing = !!(peerInfo?.isScreenSharing || hasLiveRemoteScreen);
+  const showReopen = isSharing && !hasScreenTile;
+
+  const reopenBtn = document.getElementById(`btn-stream-reopen-${peerId}`);
+  if (reopenBtn) {
+    reopenBtn.classList.toggle('hidden', !showReopen);
+  }
+  const liveBadge = document.getElementById(`badge-live-${peerId}`);
+  if (liveBadge) {
+    liveBadge.classList.toggle('is-reopenable', showReopen);
+    if (showReopen) {
+      liveBadge.title = 'Clique para abrir a transmissão de tela';
+    } else {
+      liveBadge.removeAttribute('title');
+    }
+  }
+}
+
+function reopenScreenTile(peerId) {
+  locallyClosedScreens.delete(peerId);
+  if (peerId === 'local') {
+    if (state.webrtc && state.webrtc.isScreenSharing && state.webrtc.screenStream) {
+      addOrUpdateScreenTile('local', { name: state.userName + ' (Você)' }, state.webrtc.screenStream, { forceReopen: true });
+    }
+    updatePeerScreenReopenUI('local');
+    return;
+  }
+  const peerObj = state.webrtc?.peers?.get(peerId);
+  if (!peerObj) return;
+  const screenStream = peerObj.remoteScreenStream;
+  const hasLiveScreen = !!(screenStream && screenStream.getTracks && screenStream.getTracks().some(t => t.readyState === 'live'));
+  if (hasLiveScreen) {
+    addOrUpdateScreenTile(peerId, peerObj.peerInfo || peerTileCache.get(peerId) || {}, screenStream, { forceReopen: true });
+    updatePeerScreenReopenUI(peerId);
+  } else if (peerObj.peerInfo?.isScreenSharing && typeof state.webrtc.sendSignal === 'function') {
+    showLayoutNotification('🖥️ Reconectando transmissão...');
+    state.webrtc.sendSignal(peerId, { type: 'request-screen-renegotiation' }).catch(() => {});
+  }
+}
+
+function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
   const grid = document.getElementById('video-grid');
   if (!grid) return;
+
+  const currentStreamKey = getScreenStreamIdentity(peerId, stream);
+  if (!options.forceReopen && locallyClosedScreens.has(peerId)) {
+    const closedKey = locallyClosedScreens.get(peerId);
+    if (closedKey === currentStreamKey) {
+      updatePeerScreenReopenUI(peerId);
+      return;
+    }
+    // Nova transmissão iniciada depois de ter fechado a anterior: abre normalmente
+    locallyClosedScreens.delete(peerId);
+  }
 
   const tileId = `tile-${peerId}-screen`;
   let tile = document.getElementById(tileId);
@@ -3290,6 +3555,7 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream) {
             </div>
           </div>
           <button class="btn btn-secondary btn-focus-screen hidden" id="btn-focus-screen-${peerId}" title="Expandir apenas esta transmissão" type="button">📌 Focar</button>
+          <button class="btn btn-secondary btn-fullscreen-screen" id="btn-fullscreen-screen-${peerId}" title="Tela Cheia (duplo clique)" type="button">⛶ Tela Cheia</button>
           <button class="btn btn-secondary" id="btn-close-screen-${peerId}" title="Fechar esta transmissão apenas para mim" style="font-size: 10px; padding: 2px 6px; background: rgba(220,50,50,0.3); border-color: rgba(220,50,50,0.5);" type="button">❌ Fechar</button>
         </div>
       </div>
@@ -3346,12 +3612,20 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream) {
       };
     }
 
+    const btnFullscreen = tile.querySelector(`#btn-fullscreen-screen-${peerId}`);
+    if (btnFullscreen) {
+      btnFullscreen.onclick = (e) => {
+        e.stopPropagation();
+        toggleTileFullscreen(tile);
+      };
+    }
+
     const btnClose = tile.querySelector(`#btn-close-screen-${peerId}`);
     if (btnClose) {
       btnClose.onclick = (e) => {
         e.stopPropagation();
-        removeScreenTile(peerId);
-        showLayoutNotification('🖥️ Transmissão fechada localmente.');
+        removeScreenTile(peerId, { userClosed: true });
+        showLayoutNotification('🖥️ Transmissão fechada. Clique em "Ver Tela" no participante para reabrir.');
       };
     }
 
@@ -3372,12 +3646,9 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream) {
     };
 
     tile.ondblclick = (e) => {
+      if (e.target && e.target.closest('button, input, .tile-volume-popover, .tile-volume-wrapper')) return;
       e.stopPropagation();
-      if (!document.fullscreenElement) {
-        tile.requestFullscreen().catch(() => {});
-      } else {
-        document.exitFullscreen().catch(() => {});
-      }
+      toggleTileFullscreen(tile);
     };
   }
 
@@ -3412,26 +3683,16 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream) {
   }
 
   if (video) {
-    const videoStreamChanged = (video.srcObject !== stream);
-    if (videoStreamChanged) {
-      video.srcObject = stream;
-    }
     video.volume = isMuted ? 0 : Math.min(1.0, vol / 100);
     video.muted = isMuted || (peerId !== 'local' && !!audio);
-    if (videoStreamChanged || video.paused) {
-      const playPromise = video.play();
-      if (playPromise !== undefined) {
-        playPromise.catch((err) => {
-          if (err && err.name === 'AbortError') return;
-          console.warn('[ScreenShare] Autoplay com som bloqueado pelo navegador. Ativando muted e botão:', err);
-          video.muted = true;
-          video.play().catch(e => console.error('[ScreenShare] Erro na reprodução de tela:', e));
-          if (btnUnmute && peerId !== 'local' && hasAudioTrack && !state.localStreamMutes[peerId]) {
-            btnUnmute.classList.remove('hidden');
-          }
-        });
+    bindVideoStreamSafely(video, stream, (err) => {
+      console.warn('[ScreenShare] Autoplay com som bloqueado pelo navegador. Ativando muted e botão:', err);
+      video.muted = true;
+      video.play().catch(e => console.error('[ScreenShare] Erro na reprodução de tela:', e));
+      if (btnUnmute && peerId !== 'local' && hasAudioTrack && !state.localStreamMutes[peerId]) {
+        btnUnmute.classList.remove('hidden');
       }
-    }
+    });
   }
 
   if (audio && stream && peerId !== 'local') {
@@ -3455,14 +3716,29 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream) {
   }
 
   updateParticipantCount();
+  updatePeerScreenReopenUI(peerId);
   applyGridLayout(state.currentLayout);
 }
 
-function removeScreenTile(peerId) {
+function removeScreenTile(peerId, options = {}) {
+  if (options.userClosed) {
+    locallyClosedScreens.set(peerId, getScreenStreamIdentity(peerId));
+  } else {
+    locallyClosedScreens.delete(peerId);
+  }
   cleanupRemoteAudioGain(`screen-${peerId}`);
   const tile = document.getElementById(`tile-${peerId}-screen`);
   if (tile && peerId !== 'local') notifyScreenViewing(peerId, false);
   if (tile) {
+    if (isTileInFullscreen(tile)) {
+      if (getNativeFullscreenElement() === tile) {
+        const exitFn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+        if (typeof exitFn === 'function') {
+          try { Promise.resolve(exitFn.call(document)).catch(() => {}); } catch (e) {}
+        }
+      }
+      exitCssFullscreen();
+    }
     if (focusedScreenTileId === tile.id) {
       focusedScreenTileId = null;
     }
@@ -3484,6 +3760,7 @@ function removeScreenTile(peerId) {
   }
 
   updateScreenShareStageLayout();
+  updatePeerScreenReopenUI(peerId);
   updateParticipantCount();
   applyGridLayout(state.currentLayout);
 }
@@ -3567,15 +3844,22 @@ function updatePeerMetadata(peerId, peerInfo) {
     if (peerInfo.audioMuted) audioIcon.classList.add('muted');
     else audioIcon.classList.remove('muted');
   }
-  if (!peerInfo.isScreenSharing) {
-    removeScreenTile(peerId);
+  if (peerInfo.isScreenSharing === false) {
+    const peerConnData = state.webrtc?.peers?.get(peerId);
+    const hasActiveGrace = !!peerConnData?.screenEndGraceTimer;
+    const hasLiveScreenTrack = !!(peerConnData?.remoteScreenStream?.getVideoTracks?.().some(t => t.readyState === 'live' && !t.muted));
+    if (!hasActiveGrace && !hasLiveScreenTrack) {
+      removeScreenTile(peerId);
+    }
   }
   if (videoIcon && tile && (!cached || cached.videoOff !== peerInfo.videoOff)) {
     const video = tile.querySelector('video');
-    const hasLiveVideo = video && video.srcObject && video.srcObject.getVideoTracks && video.srcObject.getVideoTracks().some(t => t.enabled !== false && t.readyState === 'live');
-    const showVideo = (peerInfo.videoOff === false) || (!peerInfo.videoOff && hasLiveVideo);
+    const peerConnData = state.webrtc?.peers?.get(peerId);
+    const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
+    const hasLiveVideo = !!(video && video.srcObject && video.srcObject.getVideoTracks && video.srcObject.getVideoTracks().some(t => t.enabled !== false && t.readyState === 'live' && (!t.muted || video.videoWidth > 0)));
+    const showVideo = (peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideo || hasActiveCamGrace));
 
-    if (!showVideo && peerInfo.videoOff) {
+    if (!showVideo) {
       videoIcon.classList.add('muted');
       if (avatarEl) avatarEl.style.display = 'flex';
       if (video) video.style.display = 'none';
@@ -3584,7 +3868,7 @@ function updatePeerMetadata(peerId, peerInfo) {
       if (avatarEl) avatarEl.style.display = 'none';
       if (video) {
         video.style.display = 'block';
-        video.play().catch(() => {});
+        bindVideoStreamSafely(video, video.srcObject);
       }
     }
   }
@@ -3611,6 +3895,7 @@ function updatePeerMetadata(peerId, peerInfo) {
     if (streamMuteBtn) streamMuteBtn.classList.add('hidden');
     if (popoverStreamAction) popoverStreamAction.classList.add('hidden');
   }
+  updatePeerScreenReopenUI(peerId);
 
   // Atualiza estado do botão de silenciamento do Mestre se presente
   const gmMuteBtn = document.getElementById(`btn-gm-mute-${peerId}`);
@@ -4486,10 +4771,11 @@ function updateAvatarVisuals() {
   } else {
     if (localAvatar) localAvatar.style.display = 'none';
     if (localVideo) {
+      localVideo.style.display = 'block';
       if (state.webrtc) {
         const rawStream = state.webrtc.getRawVideoStream();
-        if (rawStream && localVideo.srcObject !== rawStream) {
-          localVideo.srcObject = rawStream;
+        if (rawStream) {
+          bindVideoStreamSafely(localVideo, rawStream);
         }
       }
       safePlay(localVideo);
@@ -5070,6 +5356,14 @@ function setupCallControls() {
     });
   }
 
+  const btnReopenLocalScreen = document.getElementById('btn-stream-reopen-local');
+  if (btnReopenLocalScreen) {
+    btnReopenLocalScreen.addEventListener('click', (e) => {
+      e.stopPropagation();
+      reopenScreenTile('local');
+    });
+  }
+
   // Compartilhar Tela (Abre modal para configuração de áudio, qualidade e instruções)
   btnShareScreen.addEventListener('click', async () => {
     if (!state.webrtc) return;
@@ -5330,21 +5624,23 @@ function setupDiceRoller() {
 }
 
 function showDiceRollNotification(data) {
+  if (!data) return;
   if (!(state.userRole === 'mestre' && state.gmDiceSoundMuted)) {
     playDiceSound(data.isCritical);
   }
 
+  const senderName = data.senderName || getPeerDisplayNameById(data.from) || 'Aventureiro';
   let critText = '';
   if (data.isCritical) critText = ' 🌟 CRÍTICO!';
   if (data.isCriticalFumble) critText = ' 💀 FALHA CRÍTICA!';
 
   const resultDisplay = document.getElementById('dice-result-display');
   if (resultDisplay) {
-    resultDisplay.innerHTML = `<strong>${escapeHtml(data.senderName)}</strong> rolou D${data.dieSides}: <span class="dice-result-val">${data.result}</span>${critText}`;
+    resultDisplay.innerHTML = `<strong>${escapeHtml(senderName)}</strong> rolou D${data.dieSides}: <span class="dice-result-val">${data.result}</span>${critText}`;
   }
 
   // Notificação flutuante leve e não-intrusiva (não abre o modal na tela)
-  displayDiceToast(`<strong>${escapeHtml(data.senderName)}</strong> rolou D${data.dieSides}: <span style="font-weight: 800; color: var(--accent-gold); font-size: 15px;">${data.result}</span>${critText}`);
+  displayDiceToast(`<strong>${escapeHtml(senderName)}</strong> rolou D${data.dieSides}: <span style="font-weight: 800; color: var(--accent-gold); font-size: 15px;">${data.result}</span>${critText}`);
 }
 
 function updateDiceButtonsBlockedState() {
@@ -5432,15 +5728,6 @@ function setupTileContextMenu() {
   }
 
   const closeMenu = () => menu.classList.add('hidden');
-
-  const toggleTileFullscreen = (tileEl) => {
-    if (!tileEl) return;
-    if (!document.fullscreenElement) {
-      tileEl.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
-  };
 
   const addActionItem = (label, onClick, variant = '') => {
     const btn = document.createElement('button');
@@ -5542,10 +5829,13 @@ function setupTileContextMenu() {
         state.isDeafened ? '🎧 Reativar Áudio Recebido' : '🔇 Ensurdecer Chamada',
         () => toggleDeafen()
       );
+      if (state.webrtc?.isScreenSharing && state.webrtc?.screenStream && !document.getElementById('tile-local-screen')) {
+        addActionItem('👁️ Abrir Minha Transmissão', () => reopenScreenTile('local'));
+      }
       addDivider();
       addActionItem('🎭 Câmera e Filtros...', () => openSettingsModal('tab-filters'));
       addActionItem(
-        document.fullscreenElement === tile ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
+        isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
         () => toggleTileFullscreen(tile)
       );
     } else if (isScreenTile) {
@@ -5574,7 +5864,7 @@ function setupTileContextMenu() {
           }
         }, 'is-danger');
         addActionItem(
-          document.fullscreenElement === tile ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
+          isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
           () => toggleTileFullscreen(tile)
         );
       } else {
@@ -5597,11 +5887,11 @@ function setupTileContextMenu() {
         }
         addDivider();
         addActionItem('❌ Fechar Transmissão para Mim', () => {
-          removeScreenTile(peerId);
-          showLayoutNotification('🖥️ Transmissão fechada localmente.');
+          removeScreenTile(peerId, { userClosed: true });
+          showLayoutNotification('🖥️ Transmissão fechada. Clique em "Ver Tela" no participante para reabrir.');
         }, 'is-danger');
         addActionItem(
-          document.fullscreenElement === tile ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
+          isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
           () => toggleTileFullscreen(tile)
         );
       }
@@ -5631,6 +5921,9 @@ function setupTileContextMenu() {
       );
 
       if (peerInfo.isScreenSharing || document.getElementById(`tile-${peerId}-screen`)) {
+        if (!document.getElementById(`tile-${peerId}-screen`)) {
+          addActionItem('👁️ Abrir Transmissão de Tela', () => reopenScreenTile(peerId));
+        }
         addActionItem(
           state.localStreamMutes[peerId] ? '🔊 Desmutar Transmissão' : '🔇 Mutar Transmissão para Mim',
           () => toggleLocalStreamMute(peerId, peerInfo)
@@ -5650,7 +5943,7 @@ function setupTileContextMenu() {
 
       addDivider();
       addActionItem(
-        document.fullscreenElement === tile ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
+        isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
         () => toggleTileFullscreen(tile)
       );
     } else {
@@ -5758,6 +6051,10 @@ function setupGlobalDismissHandlers() {
 
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (document.body.classList.contains('has-css-fullscreen-tile')) {
+      exitCssFullscreen();
+      syncFullscreenButtonsState();
+    }
     closeTransientPopovers();
     ['app-update-ready-modal', 'app-install-ready-modal', 'pwa-install-guide-modal', 'version-mismatch-modal'].forEach((id) => {
       document.getElementById(id)?.classList.add('hidden');

@@ -126,10 +126,10 @@ export class RoomChat {
     panel.className = 'hidden';
     panel.innerHTML = `
       <div class="chat-head"><span>💬 Chat da sala</span><button type="button" id="chat-min-btn" title="Minimizar">—</button></div>
-      <div id="chat-messages"><div class="chat-empty">Mensagens e arquivos só existem enquanto a sala está aberta. Arraste um arquivo para cá para compartilhar.</div></div>
+      <div id="chat-messages"><div class="chat-empty">Mensagens e arquivos só existem enquanto a sala está aberta. Arraste um arquivo ou use Ctrl+V para compartilhar.</div></div>
       <form id="chat-form" autocomplete="off">
         <button type="button" id="chat-attach-btn" title="Enviar arquivo (até 200 MB)">📎</button>
-        <input id="chat-input" type="text" maxlength="1000" placeholder="Mensagem..." />
+        <input id="chat-input" type="text" maxlength="1000" placeholder="Mensagem ou Ctrl+V..." />
         <button type="submit" id="chat-send-btn">➤</button>
         <input type="file" id="chat-file-input" hidden />
       </form>`;
@@ -184,6 +184,70 @@ export class RoomChat {
       const files = Array.from(e.dataTransfer.files || []);
       files.slice(0, 5).forEach((f) => this.offerFile(f));
     });
+
+    // Colar imagens (prints) ou arquivos no chat com Ctrl+V
+    const extractClipboardFiles = (clipboardData) => {
+      if (!clipboardData) return [];
+      const found = [];
+      const seenKeys = new Set();
+      const pushUnique = (file) => {
+        if (!file) return;
+        const key = `${file.name || ''}:${file.size}:${file.type || ''}:${file.lastModified || 0}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        found.push(file);
+      };
+
+      const items = Array.from(clipboardData.items || []);
+      for (const item of items) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) pushUnique(f);
+        }
+      }
+      if (found.length === 0) {
+        const files = Array.from(clipboardData.files || []);
+        for (const f of files) pushUnique(f);
+      }
+
+      if (found.length === 0) return [];
+      // Se veio texto simples junto com apenas imagens auxiliares (ex.: cópia do Word/Excel), prioriza o texto no input
+      const plainText = (clipboardData.getData && clipboardData.getData('text/plain')) || '';
+      const allImages = found.every((f) => (f.type || '').startsWith('image/'));
+      if (plainText.trim() && allImages) return [];
+
+      return found.slice(0, 5).map((file, idx) => {
+        const rawName = (file.name || '').trim();
+        const isGeneric = !rawName || /^image\.(png|jpe?g|gif|webp|bmp)$/i.test(rawName);
+        if (isGeneric && (file.type || '').startsWith('image/')) {
+          const ext = (file.type.split('/')[1] || 'png').split('+')[0].replace('jpeg', 'jpg');
+          const d = new Date();
+          const pad = (n) => String(n).padStart(2, '0');
+          const suffix = found.length > 1 ? `_${idx + 1}` : '';
+          const friendly = `print_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}${suffix}.${ext}`;
+          return new File([file], friendly, { type: file.type || 'image/png', lastModified: Date.now() });
+        }
+        return file;
+      });
+    };
+
+    const handleChatPaste = (e, fromDocument) => {
+      if (!inCall() || panel.classList.contains('obs-tab')) return;
+      if (fromDocument) {
+        if (!this.isOpen()) return;
+        const active = document.activeElement;
+        if (active && panel.contains(active)) return;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return;
+      }
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      this.toggle(true);
+      files.forEach((f) => this.offerFile(f));
+    };
+
+    panel.addEventListener('paste', (e) => handleChatPaste(e, false));
+    document.addEventListener('paste', (e) => handleChatPaste(e, true));
 
     // Fecha o painel do chat ao clicar fora dele (ou pressionar ESC)
     document.addEventListener('pointerdown', (e) => {
@@ -581,7 +645,7 @@ export class RoomChat {
     this.unread = 0;
     this.updateBadge();
     const l = this.list;
-    if (l) l.innerHTML = '<div class="chat-empty">Mensagens e arquivos só existem enquanto a sala está aberta. Arraste um arquivo para cá para compartilhar.</div>';
+    if (l) l.innerHTML = '<div class="chat-empty">Mensagens e arquivos só existem enquanto a sala está aberta. Arraste um arquivo ou use Ctrl+V para compartilhar.</div>';
     this.toggle(false);
   }
 }

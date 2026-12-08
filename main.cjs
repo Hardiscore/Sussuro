@@ -6,7 +6,7 @@
  * comunicação IPC e Atalhos Globais de Sistema (Push to Talk e Mudo em segundo plano).
  */
 
-const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
@@ -25,6 +25,7 @@ let pendingBringToFront = false;
 let isQuitting = false;
 let minimizeToTray = true; // Ativado por padrão (pode ser alternado na aba Geral das Configurações)
 let tray = null;
+let powerSaveBlockerId = null;
 
 
 // Suporte a Atualização Automática via GitHub Releases (electron-updater)
@@ -66,10 +67,11 @@ const updaterFileLogger = {
   debug: () => {}
 };
 
-// Otimizações para funcionamento em segundo plano (evita travamentos ao minimizar ou dar Alt+Tab)
+// Otimizações para funcionamento em segundo plano (evita travamentos/Efficiency Mode ao abrir jogos ou dar Alt+Tab)
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,UseEcoQoSForBackgroundProcess');
 
 // Garante que o áudio de outros jogadores toque sempre sem bloqueio de Autoplay
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -196,6 +198,7 @@ function createWindow() {
     backgroundColor: '#1e1f22', // Discord Dark
     frame: false, // Permite barra de título customizada estilo Discord
     titleBarStyle: 'hidden',
+    fullscreenable: true,
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -206,16 +209,16 @@ function createWindow() {
     }
   });
 
-  // Configura permissões de microfone e câmera automaticamente no Electron
+  // Configura permissões de microfone, câmera e tela cheia automaticamente no Electron
   session.defaultSession.setPermissionCheckHandler((webContents, permission) => {
-    if (permission === 'media' || permission === 'camera' || permission === 'microphone') {
+    if (permission === 'media' || permission === 'camera' || permission === 'microphone' || permission === 'fullscreen') {
       return true;
     }
     return false;
   });
 
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    const allowedPermissions = ['media', 'camera', 'microphone', 'display-capture'];
+    const allowedPermissions = ['media', 'camera', 'microphone', 'display-capture', 'fullscreen'];
     if (allowedPermissions.includes(permission)) {
       callback(true);
     } else {
@@ -385,6 +388,15 @@ if (gotSingleInstanceLock) {
       return;
     }
     startInstancePipeServer();
+
+    // Impede que o Windows suspenda ou reduza a prioridade do app durante jogos em tela cheia
+    try {
+      if (powerSaveBlocker && powerSaveBlockerId === null) {
+        powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+      }
+    } catch (e) {
+      console.warn('[PowerSaveBlocker] Não foi possível iniciar:', e.message);
+    }
 
     const iconPath = fs.existsSync(path.join(__dirname, 'icon.ico'))
       ? path.join(__dirname, 'icon.ico')
@@ -1318,6 +1330,14 @@ app.on('will-quit', () => {
   if (instancePipeServer) {
     try { instancePipeServer.close(); } catch (e) {}
     instancePipeServer = null;
+  }
+  if (powerSaveBlockerId !== null) {
+    try {
+      if (powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+        powerSaveBlocker.stop(powerSaveBlockerId);
+      }
+    } catch (e) {}
+    powerSaveBlockerId = null;
   }
   if (uIOhook && uIOhookStarted) {
     try {
