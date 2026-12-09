@@ -160,7 +160,7 @@
             <div class="pwa-install-banner-info">
               <div class="pwa-install-icon">📲</div>
               <div>
-                <div class="pwa-install-title">Instalar Sussurro RPG como App (v1.2.8)</div>
+                <div class="pwa-install-title">Instalar Sussurro RPG como App (v1.2.9)</div>
                 <div class="pwa-install-sub">Roda em tela cheia, atualiza sozinho e mantém sua voz ativa em 2º plano. Se o Android exibir aviso do Play Protect, toque em <strong>"Instalar assim mesmo"</strong>.</div>
               </div>
             </div>
@@ -275,13 +275,13 @@
 
             <!-- Botão / Overlay interativo caso o navegador/Android exija toque para pedir permissão de Mic/Câmera -->
             <div id="lobby-permission-prompt" class="lobby-permission-overlay hidden">
-              <div class="lobby-permission-icon">🎙️📹</div>
-              <div class="lobby-permission-title" id="lobby-permission-title">Permitir Microfone e Câmera</div>
+              <div class="lobby-permission-icon">🎙️</div>
+              <div class="lobby-permission-title" id="lobby-permission-title">Permitir Microfone</div>
               <div class="lobby-permission-desc" id="lobby-permission-desc">
-                Toque no botão abaixo para o navegador solicitar o acesso ao seu microfone e câmera.
+                Toque no botão abaixo para o app solicitar acesso ao seu microfone.
               </div>
               <button type="button" class="btn btn-primary" id="btn-request-permissions" style="padding: 9px 16px; font-size: 13px; flex: 0;">
-                <span>🔓 Liberar Microfone e Câmera</span>
+                <span>🔓 Liberar Microfone</span>
               </button>
             </div>
 
@@ -480,6 +480,109 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
         </div>
+
+        <!-- Menu Hambúrguer Único no Canto (Celular / PWA) -->
+        <div class="mobile-menu-wrapper">
+          <button class="btn btn-secondary btn-mobile-hamburger" id="btn-mobile-menu" type="button" aria-label="Menu de opções" aria-expanded="false" aria-controls="mobile-call-menu">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <line x1="3" y1="12" x2="21" y2="12"/>
+              <line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+            <span id="mobile-menu-unread-badge" class="mobile-menu-badge hidden">0</span>
+          </button>
+
+          <div id="mobile-call-menu" class="mobile-call-menu hidden" role="menu">
+            <div class="mobile-call-menu-head">
+              <span>Opções da Sala</span>
+              <button type="button" id="btn-close-mobile-menu" class="mobile-menu-close-btn" aria-label="Fechar menu">✕</button>
+            </div>
+
+            <div class="mobile-menu-section">
+              <div class="mobile-menu-section-title">Disposição das Câmeras</div>
+              <div class="mobile-layout-options">
+                <button type="button" class="mobile-layout-option active" data-mobile-layout="movel">
+                  <span>🔀</span><span>Adaptável</span>
+                </button>
+                <button type="button" class="mobile-layout-option" data-mobile-layout="fixo">
+                  <span>🏛️</span><span>Fixo</span>
+                </button>
+                <button type="button" class="mobile-layout-option" data-mobile-layout="destaque">
+                  <span>⭐</span><span>Destaque</span>
+                </button>
+              </div>
+              <div id="mobile-fixed-slots-row" class="mobile-fixed-slots-row hidden">
+                <div class="mobile-slots-counter">
+                  <span>Vagas:</span>
+                  <button type="button" class="mobile-slot-btn" id="btn-mobile-dec-slots" aria-label="Diminuir vagas">−</button>
+                  <strong id="mobile-label-fixed-slots">5</strong>
+                  <button type="button" class="mobile-slot-btn" id="btn-mobile-inc-slots" aria-label="Aumentar vagas">+</button>
+                </div>
+                <button type="button" class="mobile-lock-btn" id="btn-mobile-fixed-lock">🔓 Travar: Off</button>
+              </div>
+            </div>
+
+            <div class="mobile-menu-divider"></div>
+
+            <div class="mobile-menu-actions">
+              <button type="button" class="mobile-menu-item" id="mobile-menu-chat">
+                <span class="mobile-menu-item-icon">💬</span>
+                <span class="mobile-menu-item-label">Chat da Sala</span>
+                <span class="mobile-menu-item-badge hidden" id="mobile-chat-unread-badge">0</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item hidden" id="mobile-menu-whisper">
+                <span class="mobile-menu-item-icon">🎙️</span>
+                <span class="mobile-menu-item-label">Sussurrar para Jogadores</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item" id="mobile-menu-deafen">
+                <span class="mobile-menu-item-icon" id="mobile-deafen-icon">🎧</span>
+                <span class="mobile-menu-item-label" id="mobile-deafen-label">Ensurdecer</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item" id="mobile-menu-dice">
+                <span class="mobile-menu-item-icon">🎲</span>
+                <span class="mobile-menu-item-label">Dados de RPG</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item" id="mobile-menu-filters">
+                <span class="mobile-menu-item-icon">🎭</span>
+                <span class="mobile-menu-item-label">Câmera, Avatar & Filtros</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item hidden" id="mobile-menu-sharescreen">
+                <span class="mobile-menu-item-icon">🖥️</span>
+                <span class="mobile-menu-item-label">Compartilhar Tela</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item" id="mobile-menu-become-observer">
+                <span class="mobile-menu-item-icon">👁️</span>
+                <span class="mobile-menu-item-label">Virar Observador</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item hidden is-highlight" id="mobile-menu-observer-join">
+                <span class="mobile-menu-item-icon">🎙️</span>
+                <span class="mobile-menu-item-label">Participar da Chamada</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item" id="mobile-menu-copy-room">
+                <span class="mobile-menu-item-icon">📋</span>
+                <span class="mobile-menu-item-label" id="mobile-copy-room-label">Copiar Código da Sala</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item hidden is-gm" id="mobile-menu-gm-mute-all">
+                <span class="mobile-menu-item-icon">👑</span>
+                <span class="mobile-menu-item-label">Silenciar Todos (Mestre)</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item" id="mobile-menu-settings">
+                <span class="mobile-menu-item-icon">⚙️</span>
+                <span class="mobile-menu-item-label">Configurações</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </header>
 
       <!-- Banner de Aviso de Ausência de Áudio / Microfone -->
@@ -494,7 +597,10 @@
           </svg>
           <span id="no-audio-warning-text">Aviso: Nenhum microfone detectado. Você entrou na chamada apenas como ouvinte.</span>
         </div>
-        <button id="btn-close-audio-warning" class="btn-close-warning" type="button" title="Fechar aviso">✕</button>
+        <div class="no-audio-warning-actions">
+          <button id="btn-retry-audio-permission" class="btn-retry-audio" type="button">🔓 Liberar Mic</button>
+          <button id="btn-close-audio-warning" class="btn-close-warning" type="button" title="Fechar aviso">✕</button>
+        </div>
       </div>
 
       <!-- Toast de Entrada/Saída de Participantes (Presença) -->
@@ -724,7 +830,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" style="background: rgba(88, 101, 242, 0.15); color: #818cf8; border-color: rgba(88, 101, 242, 0.4); font-size: 12px; padding: 4px 10px; border-radius: 6px;">v1.2.8</span>
+              <span class="update-ready-tag" style="background: rgba(88, 101, 242, 0.15); color: #818cf8; border-color: rgba(88, 101, 242, 0.4); font-size: 12px; padding: 4px 10px; border-radius: 6px;">v1.2.9</span>
             </div>
           </div>
         </div>
@@ -1301,10 +1407,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(88, 101, 242, 0.2); color: var(--accent-blurple); font-size: 11px;">v1.2.8</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(88, 101, 242, 0.2); color: var(--accent-blurple); font-size: 11px;">v1.2.9</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v1.2.8</strong>
+                    Versão atual: <strong>v1.2.9</strong>
                   </div>
                 </div>
               </div>
@@ -1539,7 +1645,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v1.2.8</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v1.2.9</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -1596,7 +1702,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v1.2.8</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v1.2.9</span>
         </div>
 
         <p class="update-ready-desc">

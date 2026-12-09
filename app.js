@@ -428,7 +428,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '1.2.8';
+export const APP_VERSION = '1.2.9';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -942,6 +942,8 @@ async function initApp() {
       await enumerateDevices().catch(() => {});
     });
   }
+
+  watchMicPermissionRecovery();
 
   window.__APP_INITIALIZED__ = true;
   const btnJoin = document.getElementById('btn-join-room');
@@ -1466,6 +1468,86 @@ let lobbyAudioGain = null;
 let lobbyAudioAnalyser = null;
 let lobbyAudioInterval = null;
 
+function isStandalonePwaEnv() {
+  try {
+    return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function getMicPermissionState() {
+  try {
+    if (!navigator.permissions || typeof navigator.permissions.query !== 'function') return 'unknown';
+    const status = await navigator.permissions.query({ name: 'microphone' });
+    return status?.state || 'unknown';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+
+function getMicBlockedHelpHtml() {
+  const standalone = isStandalonePwaEnv();
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+
+  if (isIOS) {
+    return 'O acesso ao microfone está bloqueado. No iPhone/iPad: abra <strong>Ajustes</strong> → <strong>Safari</strong> (ou <strong>Sussurro</strong>) → <strong>Microfone</strong> → <strong>Permitir</strong>, e toque no botão abaixo.';
+  }
+  if (standalone && isAndroid) {
+    return 'O microfone foi recusado e o Android não exibe o aviso de novo no app instalado. Para liberar: <strong>segure o ícone do Sussurro</strong> na tela inicial → <strong>Info do app (ⓘ)</strong> → <strong>Permissões</strong> → <strong>Microfone</strong> → <strong>Permitir</strong>.';
+  }
+  if (standalone) {
+    return 'O microfone foi bloqueado nas permissões deste aplicativo instalado. Abra as <strong>Informações / Permissões do App</strong>, libere o <strong>Microfone</strong> e volte para cá.';
+  }
+  return 'O navegador bloqueou o microfone. Toque no ícone de <strong>cadeado 🔒 / ajustes</strong> ao lado da URL, mude <strong>Microfone</strong> para <strong>Permitir</strong> e toque abaixo.';
+}
+
+let micPermRecoveryBound = false;
+function watchMicPermissionRecovery() {
+  if (micPermRecoveryBound) return;
+  micPermRecoveryBound = true;
+
+  const tryRecoverMicIfGranted = async () => {
+    const permState = await getMicPermissionState();
+    if (permState !== 'granted') return;
+
+    if (state.isInCall && state.webrtc && !state.webrtc.hasAudioDevice) {
+      await grantCallMicrophoneAccess(false);
+    } else if (!state.isInCall) {
+      const hasLiveAudio = !!(lobbyStream && lobbyStream.getAudioTracks().some(t => t.readyState === 'live'));
+      const overlay = document.getElementById('lobby-permission-prompt');
+      if (!hasLiveAudio || (overlay && !overlay.classList.contains('hidden'))) {
+        await initLobbyPreview(false);
+        await enumerateDevices().catch(() => {});
+      }
+    }
+  };
+
+  try {
+    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+      navigator.permissions.query({ name: 'microphone' }).then((status) => {
+        if (!status) return;
+        status.onchange = () => {
+          if (status.state === 'granted') {
+            tryRecoverMicIfGranted();
+          }
+        };
+      }).catch(() => {});
+    }
+  } catch (e) {}
+
+  window.addEventListener('focus', () => {
+    tryRecoverMicIfGranted();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      tryRecoverMicIfGranted();
+    }
+  });
+}
+
 async function initLobbyPreview(fromUserGesture = false) {
   const videoEl = document.getElementById('lobby-preview-video');
   const avatarEl = document.getElementById('lobby-preview-avatar');
@@ -1483,7 +1565,7 @@ async function initLobbyPreview(fromUserGesture = false) {
     btnRequestPerm.onclick = async (e) => {
       e.stopPropagation();
       await initLobbyPreview(true);
-      await enumerateDevices();
+      await enumerateDevices().catch(() => {});
     };
   }
 
@@ -1504,19 +1586,20 @@ async function initLobbyPreview(fromUserGesture = false) {
 
   let acquiredAudio = false;
   let acquiredVideo = false;
-  let combinedStream = new MediaStream();
+  let lastMicErr = null;
+  const combinedStream = new MediaStream();
 
-  // 1. Tenta pedir Áudio + Vídeo juntos primeiro
+  // CRÍTICO: No clique do usuário (especialmente PWA/iOS/Android), NÃO fazer await em enumerateDevices()
+  // antes de getUserMedia() para não perder o token de gesto do usuário.
   try {
     let resolvedAudioId = state.selectedAudioDeviceId;
-    if ((!resolvedAudioId || resolvedAudioId === 'default' || resolvedAudioId === 'communications') && typeof navigator.mediaDevices.enumerateDevices === 'function') {
+    const isDefaultAlias = !resolvedAudioId || resolvedAudioId === 'default' || resolvedAudioId === 'communications';
+    if (!fromUserGesture && !isDefaultAlias && typeof navigator.mediaDevices.enumerateDevices === 'function') {
       try {
         const devs = await navigator.mediaDevices.enumerateDevices();
         const audioInputs = devs.filter(d => d.kind === 'audioinput' && d.deviceId);
-        const aliasEntry = audioInputs.find(d => d.deviceId === (resolvedAudioId || 'default')) || audioInputs.find(d => d.deviceId === 'default');
-        if (aliasEntry && aliasEntry.groupId) {
-          const phys = audioInputs.find(d => d.groupId === aliasEntry.groupId && d.deviceId !== 'default' && d.deviceId !== 'communications');
-          if (phys) resolvedAudioId = phys.deviceId;
+        if (!audioInputs.some(d => d.deviceId === resolvedAudioId)) {
+          resolvedAudioId = null;
         }
       } catch (e) {}
     }
@@ -1527,12 +1610,6 @@ async function initLobbyPreview(fromUserGesture = false) {
       ? { deviceId: { ideal: resolvedAudioId }, echoCancellation: useEchoAndAgc, noiseSuppression: isRnnoise, autoGainControl: useEchoAndAgc, googTypingNoiseDetection: false }
       : { echoCancellation: useEchoAndAgc, noiseSuppression: isRnnoise, autoGainControl: useEchoAndAgc, googTypingNoiseDetection: false };
 
-    const videoConstraints = state.selectedVideoDeviceId
-      ? { deviceId: { ideal: state.selectedVideoDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
-      : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
-
-    // Mantém a webcam desligada na tela inicial para economizar CPU até entrar na chamada
-    void videoConstraints;
     const bothStream = await navigator.mediaDevices.getUserMedia({
       audio: audioConstraints,
       video: false
@@ -1542,12 +1619,9 @@ async function initLobbyPreview(fromUserGesture = false) {
       combinedStream.addTrack(t);
       acquiredAudio = true;
     });
-    bothStream.getVideoTracks().forEach(t => {
-      combinedStream.addTrack(t);
-      acquiredVideo = true;
-    });
   } catch (bothErr) {
-    // 2. Fallback separado: tenta apenas Áudio (Microfone)
+    lastMicErr = bothErr;
+    // Fallback simples: tenta apenas audio: true sem nenhuma constraint extra
     try {
       const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       audioOnly.getAudioTracks().forEach(t => {
@@ -1555,39 +1629,50 @@ async function initLobbyPreview(fromUserGesture = false) {
         acquiredAudio = true;
       });
     } catch (audioErr) {
+      lastMicErr = audioErr;
       console.warn('[Lobby] Microfone ainda não liberado:', audioErr);
-    }
-
-    // 3. (Desativado) Câmera não é mais usada na tela inicial
-    if (false) try {
-      const videoOnly = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      videoOnly.getVideoTracks().forEach(t => {
-        combinedStream.addTrack(t);
-        acquiredVideo = true;
-      });
-    } catch (videoErr) {
-      console.warn('[Lobby] Câmera ainda não liberada:', videoErr);
     }
   }
 
   if (!acquiredAudio && !acquiredVideo) {
+    const permState = await getMicPermissionState();
+    const isBlocked = permState === 'denied' || (fromUserGesture && (lastMicErr?.name === 'NotAllowedError' || lastMicErr?.name === 'PermissionDeniedError'));
+
     if (permOverlay) {
       permOverlay.classList.remove('hidden');
-      if (fromUserGesture) {
-        if (permTitle) permTitle.textContent = 'Permissão Bloqueada ou Negada';
-        if (permDesc) {
-          permDesc.innerHTML = 'O navegador bloqueou o acesso. Toque no <strong>cadeado 🔒 / ícone ao lado da URL</strong> ou nas <strong>Configurações do App no Android</strong> e marque <strong>Permitir Microfone e Câmera</strong>.';
+      if (isBlocked) {
+        if (permTitle) permTitle.textContent = 'Microfone Bloqueado nas Permissões';
+        if (permDesc) permDesc.innerHTML = getMicBlockedHelpHtml();
+        if (btnRequestPerm) {
+          const span = btnRequestPerm.querySelector('span');
+          if (span) span.textContent = '🔄 Já liberei — Tentar novamente';
         }
-        showLayoutNotification('⚠️ Permita o acesso ao Microfone e Câmera nas configurações do navegador/app.');
+        if (fromUserGesture) {
+          showLayoutNotification('⚠️ Permissão bloqueada pelo aparelho. Libere o Microfone nas permissões do app.', 4500);
+        }
+      } else {
+        if (permTitle) permTitle.textContent = 'Permitir Microfone';
+        if (permDesc) permDesc.textContent = 'Toque no botão abaixo para o app solicitar acesso ao seu microfone.';
+        if (btnRequestPerm) {
+          const span = btnRequestPerm.querySelector('span');
+          if (span) span.textContent = '🔓 Liberar Microfone';
+        }
+        if (fromUserGesture) {
+          showLayoutNotification('⚠️ Não foi possível acessar o microfone. Verifique se ele não está em uso ou bloqueado.');
+        }
       }
     }
     if (badgeAudioText) badgeAudioText.textContent = 'Mic Sem Permissão';
-    if (badgeVideoText) badgeVideoText.textContent = 'Câmera Sem Permissão';
+    if (badgeVideoText) badgeVideoText.textContent = 'Câmera Off';
     return;
   }
 
-  // Se conseguiu pelo menos um dos dois, oculta o overlay de bloqueio
+  // Se conseguiu o microfone, oculta o overlay de bloqueio e restaura rótulo padrão
   if (permOverlay) permOverlay.classList.add('hidden');
+  if (btnRequestPerm) {
+    const span = btnRequestPerm.querySelector('span');
+    if (span) span.textContent = '🔓 Liberar Microfone';
+  }
   lobbyStream = combinedStream;
 
   if (badgeAudioText) badgeAudioText.textContent = acquiredAudio ? 'Mic Ativo' : 'Sem Mic';
@@ -1968,6 +2053,9 @@ async function startCall(roomId, options = {}) {
     observer: state.isObserver,
 
     onNoAudioWarning: (warningMsg) => {
+      state.isAudioMuted = true;
+      updateMicUI();
+      updateAvatarVisuals();
       showNoAudioWarning(warningMsg);
     },
 
@@ -2210,7 +2298,7 @@ async function startCall(roomId, options = {}) {
     startBackgroundAudioKeepAlive(roomId);
     updateMobilePttVisibility();
 
-    // Se entrou como Mestre (GM), exibe o botão de silenciar todos na barra superior
+    // Se entrou como Mestre (GM), exibe o botão de silenciar todos na barra superior e no menu mobile
     const btnGmMuteAll = document.getElementById('btn-gm-mute-all');
     if (btnGmMuteAll) {
       if (state.userRole === 'mestre') {
@@ -2220,6 +2308,7 @@ async function startCall(roomId, options = {}) {
         btnGmMuteAll.classList.add('hidden');
       }
     }
+    syncMobileMenuState();
   } catch (err) {
     console.error('[WebRTC] Erro ao entrar na sala:', err);
     if (err.message && err.message.startsWith('VERSION_MISMATCH')) {
@@ -2281,6 +2370,9 @@ function leaveCall(options = {}) {
   document.getElementById('quick-mic-menu')?.classList.add('hidden');
   document.getElementById('quick-cam-menu')?.classList.add('hidden');
   document.getElementById('tile-context-menu')?.classList.add('hidden');
+  document.getElementById('mobile-call-menu')?.classList.add('hidden');
+  document.getElementById('btn-mobile-menu')?.setAttribute('aria-expanded', 'false');
+  syncMobileMenuState();
 
   // Limpa tiles remotos e palco de transmissões
   focusedScreenTileId = null;
@@ -2321,6 +2413,7 @@ function applyObserverModeUi() {
   document.documentElement.classList.toggle('observer-mode', !!state.isObserver);
   document.getElementById('tile-local')?.classList.toggle('observer-hidden', !!state.isObserver);
   updateWhisperButton();
+  syncMobileMenuState();
 }
 
 // Sussurro: botão "🎙 Sussurrar" na barra de controles (só para observador) + lista de jogadores
@@ -4163,7 +4256,7 @@ function applyGridLayout(layoutMode, notifyUser = false) {
     grid.querySelectorAll('.video-tile').forEach(t => t.classList.remove('featured-speaker'));
   }
 
-  // Atualiza controle rápido de vagas fixas no cabeçalho
+  // Atualiza controle rápido de vagas fixas no cabeçalho e no menu mobile
   const fixedHeaderCtrl = document.getElementById('fixed-slots-header-control');
   if (fixedHeaderCtrl) {
     fixedHeaderCtrl.style.display = (layoutMode === 'fixo') ? 'inline-flex' : 'none';
@@ -4176,6 +4269,7 @@ function applyGridLayout(layoutMode, notifyUser = false) {
 
   updateFixedGridLockButton();
   updateParticipantCount();
+  syncMobileMenuState();
 
   if (notifyUser) {
     showLayoutNotification(`Modo de exibição alterado para ${layoutLabels[layoutMode].text}`);
@@ -4241,10 +4335,17 @@ function applyFixedGridLock(grid) {
 
 function updateFixedGridLockButton() {
   const btn = document.getElementById('btn-toggle-fixed-lock');
-  if (!btn) return;
-  btn.textContent = state.fixedGridLock ? '🔒 Travar: On' : '🔓 Travar: Off';
-  btn.style.color = state.fixedGridLock ? 'var(--accent-green)' : 'var(--text-muted)';
-  btn.setAttribute('aria-pressed', state.fixedGridLock ? 'true' : 'false');
+  if (btn) {
+    btn.textContent = state.fixedGridLock ? '🔒 Travar: On' : '🔓 Travar: Off';
+    btn.style.color = state.fixedGridLock ? 'var(--accent-green)' : 'var(--text-muted)';
+    btn.setAttribute('aria-pressed', state.fixedGridLock ? 'true' : 'false');
+  }
+  const mBtn = document.getElementById('btn-mobile-fixed-lock');
+  if (mBtn) {
+    mBtn.textContent = state.fixedGridLock ? '🔒 Travar: On' : '🔓 Travar: Off';
+    mBtn.style.color = state.fixedGridLock ? 'var(--accent-green)' : 'var(--text-muted)';
+    mBtn.setAttribute('aria-pressed', state.fixedGridLock ? 'true' : 'false');
+  }
 }
 
 /**
@@ -4276,6 +4377,9 @@ function setFixedGridSlots(newSlots, notify = true) {
 
   const labelSlots = document.getElementById('label-fixed-slots');
   if (labelSlots) labelSlots.textContent = parsed.toString();
+
+  const mLabelSlots = document.getElementById('mobile-label-fixed-slots');
+  if (mLabelSlots) mLabelSlots.textContent = parsed.toString();
 
   const inputSlots = document.getElementById('input-fixed-grid-slots');
   if (inputSlots) inputSlots.value = parsed;
@@ -4841,6 +4945,7 @@ function updateDeafenUI() {
   if (iconOff) iconOff.classList.toggle('hidden', !!state.isDeafened);
   if (iconOn) iconOn.classList.toggle('hidden', !state.isDeafened);
   if (localBadge) localBadge.classList.toggle('hidden', !state.isDeafened);
+  syncMobileMenuState();
 }
 
 function setDeafen(deafened, { silent = false } = {}) {
@@ -4876,25 +4981,43 @@ function toggleDeafen() {
   );
 }
 
-async function toggleMute() {
-  // Se o usuário estava sem dispositivo/permissão de microfone ao entrar na sala e clicou para desmutar,
-  // solicita a permissão de microfone diretamente no clique do botão (User Gesture no Android/iOS)
-  if (state.isAudioMuted && state.webrtc && !state.webrtc.hasAudioDevice) {
-    try {
-      await state.webrtc.startLocalMedia(state.selectedAudioDeviceId, state.selectedVideoDeviceId, !state.isVideoOff);
-      if (state.webrtc.hasAudioDevice) {
-        document.getElementById('no-audio-warning-banner')?.classList.add('hidden');
-        setAudioMute(false, false);
-        showLayoutNotification('🎙️ Microfone ativado com sucesso!');
-        return;
-      } else {
-        showLayoutNotification('⚠️ Permita o acesso ao Microfone nas configurações do navegador/app.');
-        return;
-      }
-    } catch (err) {
-      showLayoutNotification('⚠️ Não foi possível acessar o microfone. Verifique a permissão do app.');
-      return;
+async function grantCallMicrophoneAccess(unmuteOnSuccess = true) {
+  if (!state.webrtc) return false;
+  const res = await state.webrtc.requestMicrophoneAccess();
+  if (res?.ok && state.webrtc.hasAudioDevice) {
+    document.getElementById('no-audio-warning-banner')?.classList.add('hidden');
+    if (unmuteOnSuccess) {
+      setAudioMute(false, false);
+    } else {
+      updateMicUI();
+      updateAvatarVisuals();
     }
+    enumerateDevices().catch(() => {});
+    showLayoutNotification('🎙️ Microfone ativado com sucesso!');
+    return true;
+  }
+
+  const permState = await getMicPermissionState();
+  const isDenied = permState === 'denied' || res?.error?.name === 'NotAllowedError' || res?.error?.name === 'PermissionDeniedError';
+  if (isDenied) {
+    const standalone = isStandalonePwaEnv();
+    const msg = standalone
+      ? 'Microfone bloqueado no app instalado. Segure o ícone do Sussurro → Info do app (ⓘ) → Permissões → Microfone → Permitir.'
+      : 'Microfone bloqueado. Libere o Microfone nas permissões do navegador (ícone 🔒 na URL) e tente novamente.';
+    showNoAudioWarning(msg);
+    showLayoutNotification('⚠️ ' + msg, 5000);
+  } else {
+    showLayoutNotification('⚠️ Não foi possível acessar o microfone. Verifique se ele está conectado e liberado.');
+  }
+  return false;
+}
+
+async function toggleMute() {
+  // Se o usuário estava sem dispositivo/permissão de microfone ao entrar na sala e clicou para liberar/desmutar,
+  // solicita a permissão de microfone diretamente no clique do botão (User Gesture no Android/iOS)
+  if (state.webrtc && !state.webrtc.hasAudioDevice) {
+    await grantCallMicrophoneAccess(true);
+    return;
   }
   setAudioMute(!state.isAudioMuted, false);
 }
@@ -5272,7 +5395,23 @@ function setupLayoutSelector() {
 
   btnToggle.onclick = (e) => {
     e.stopPropagation();
-    dropdown.classList.toggle('hidden');
+    const willOpen = dropdown.classList.contains('hidden');
+    if (!willOpen) {
+      dropdown.classList.add('hidden');
+      return;
+    }
+    dropdown.style.left = '';
+    dropdown.style.right = '0';
+    dropdown.classList.remove('hidden');
+    const rect = dropdown.getBoundingClientRect();
+    if (rect.left < 8) {
+      dropdown.style.right = 'auto';
+      dropdown.style.left = '0';
+      const rectLeft = dropdown.getBoundingClientRect();
+      if (rectLeft.right > window.innerWidth - 8) {
+        dropdown.style.left = `${Math.round(window.innerWidth - rectLeft.right - 8)}px`;
+      }
+    }
   };
 
   document.querySelectorAll('.layout-dropdown-item').forEach(item => {
@@ -5306,6 +5445,192 @@ function setupLayoutSelector() {
       setFixedGridLock(!state.fixedGridLock, true);
     };
   }
+}
+
+function syncMobileMenuState() {
+  // Layout ativo
+  document.querySelectorAll('.mobile-layout-option').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-mobile-layout') === state.currentLayout);
+  });
+
+  // Controle de vagas no Fixo
+  const fixedRow = document.getElementById('mobile-fixed-slots-row');
+  if (fixedRow) fixedRow.classList.toggle('hidden', state.currentLayout !== 'fixo');
+  const mLabelSlots = document.getElementById('mobile-label-fixed-slots');
+  if (mLabelSlots) mLabelSlots.textContent = String(state.fixedGridSlots || 5);
+  updateFixedGridLockButton();
+
+  // Ensurdecer
+  const mDeafen = document.getElementById('mobile-menu-deafen');
+  const mDeafenLabel = document.getElementById('mobile-deafen-label');
+  if (mDeafen) mDeafen.classList.toggle('is-active-danger', !!state.isDeafened);
+  if (mDeafenLabel) mDeafenLabel.textContent = state.isDeafened ? 'Reativar Áudio (Ensurdecido)' : 'Ensurdecer';
+
+  // Modo observador / GM / Compartilhar Tela
+  const isObs = !!state.isObserver;
+  document.getElementById('mobile-menu-whisper')?.classList.toggle('hidden', !isObs);
+  document.getElementById('mobile-menu-observer-join')?.classList.toggle('hidden', !isObs);
+  document.getElementById('mobile-menu-become-observer')?.classList.toggle('hidden', isObs);
+  document.getElementById('mobile-menu-filters')?.classList.toggle('hidden', isObs);
+
+  const canShareScreen = !!(
+    (window.electronAPI && window.electronAPI.isElectron) ||
+    (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function')
+  );
+  document.getElementById('mobile-menu-sharescreen')?.classList.toggle('hidden', isObs || !canShareScreen);
+  document.getElementById('mobile-menu-gm-mute-all')?.classList.toggle('hidden', isObs || state.userRole !== 'mestre' || !state.isInCall);
+
+  // Sincroniza badge de não lidas do chat
+  syncMobileChatBadge();
+}
+
+function syncMobileChatBadge() {
+  const roomCount = Number(roomChat?.unread || 0);
+  const obsCount = Number(observerChat?.unread || 0);
+  const total = roomCount + (state.isObserver ? obsCount : 0);
+
+  const menuBadge = document.getElementById('mobile-menu-unread-badge');
+  if (menuBadge) {
+    menuBadge.textContent = total > 99 ? '99+' : String(total);
+    menuBadge.classList.toggle('hidden', total === 0);
+  }
+  const chatRowBadge = document.getElementById('mobile-chat-unread-badge');
+  if (chatRowBadge) {
+    chatRowBadge.textContent = total > 99 ? '99+' : String(total);
+    chatRowBadge.classList.toggle('hidden', total === 0);
+  }
+}
+
+function setupMobileCallMenu() {
+  const btnMenu = document.getElementById('btn-mobile-menu');
+  const menu = document.getElementById('mobile-call-menu');
+  const btnClose = document.getElementById('btn-close-mobile-menu');
+  if (!btnMenu || !menu) return;
+
+  const setMenuOpen = (open) => {
+    const next = typeof open === 'boolean' ? open : menu.classList.contains('hidden');
+    menu.classList.toggle('hidden', !next);
+    btnMenu.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (next) syncMobileMenuState();
+  };
+
+  btnMenu.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setMenuOpen();
+  });
+
+  if (btnClose) {
+    btnClose.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMenuOpen(false);
+    });
+  }
+
+  // Disposição das câmeras (inline dentro do menu)
+  menu.querySelectorAll('.mobile-layout-option').forEach(opt => {
+    opt.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mode = opt.getAttribute('data-mobile-layout');
+      applyGridLayout(mode, true);
+      syncMobileMenuState();
+    });
+  });
+
+  document.getElementById('btn-mobile-dec-slots')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setFixedGridSlots(state.fixedGridSlots - 1, true);
+    syncMobileMenuState();
+  });
+  document.getElementById('btn-mobile-inc-slots')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setFixedGridSlots(state.fixedGridSlots + 1, true);
+    syncMobileMenuState();
+  });
+  document.getElementById('btn-mobile-fixed-lock')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setFixedGridLock(!state.fixedGridLock, true);
+    syncMobileMenuState();
+  });
+
+  // Ações
+  document.getElementById('mobile-menu-chat')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    document.getElementById('chat-toggle-btn')?.click();
+    syncMobileChatBadge();
+  });
+
+  document.getElementById('mobile-menu-whisper')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setMenuOpen(false);
+    updateWhisperButton();
+    const pop = document.getElementById('whisper-popover');
+    if (pop) {
+      const isOpen = pop.classList.toggle('hidden') === false;
+      if (isOpen) {
+        pop.style.top = '64px';
+        pop.style.right = '12px';
+        pop.style.left = 'auto';
+        pop.style.bottom = 'auto';
+        renderWhisperPopover(true);
+      }
+    }
+  });
+
+  document.getElementById('mobile-menu-deafen')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    toggleDeafen();
+  });
+
+  document.getElementById('mobile-menu-dice')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setMenuOpen(false);
+    document.getElementById('btn-toggle-dice-panel')?.click();
+  });
+
+  document.getElementById('mobile-menu-filters')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setMenuOpen(false);
+    openSettingsModal('tab-filters');
+  });
+
+  document.getElementById('mobile-menu-sharescreen')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    document.getElementById('btn-share-screen')?.click();
+  });
+
+  document.getElementById('mobile-menu-become-observer')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    switchCallMode(true);
+  });
+
+  document.getElementById('mobile-menu-observer-join')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    switchCallMode(false);
+  });
+
+  document.getElementById('mobile-menu-copy-room')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    document.getElementById('btn-copy-room-id')?.click();
+  });
+
+  document.getElementById('mobile-menu-gm-mute-all')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    gmMuteAllPlayers();
+  });
+
+  document.getElementById('mobile-menu-settings')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    openSettingsModal('tab-devices');
+  });
+
+  // Observa mudanças nos badges de chat para manter a bolinha do hambúrguer sincronizada
+  const badgeObserver = new MutationObserver(() => syncMobileChatBadge());
+  ['chat-unread-badge', 'observer-chat-unread', 'observer-chat-dot'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) badgeObserver.observe(el, { attributes: true, childList: true, characterData: true, subtree: true });
+  });
+
+  syncMobileMenuState();
 }
 
 // ============================================================================
@@ -5348,13 +5673,21 @@ function setupCallControls() {
     }
   });
 
-  // Fechar banner de ausência de microfone
+  // Liberar / Fechar banner de ausência de microfone
+  const btnRetryAudioPerm = document.getElementById('btn-retry-audio-permission');
+  if (btnRetryAudioPerm) {
+    btnRetryAudioPerm.addEventListener('click', () => {
+      grantCallMicrophoneAccess(true);
+    });
+  }
   const btnCloseAudioWarning = document.getElementById('btn-close-audio-warning');
   if (btnCloseAudioWarning) {
     btnCloseAudioWarning.addEventListener('click', () => {
       document.getElementById('no-audio-warning-banner')?.classList.add('hidden');
     });
   }
+
+  setupMobileCallMenu();
 
   const btnReopenLocalScreen = document.getElementById('btn-stream-reopen-local');
   if (btnReopenLocalScreen) {
@@ -5978,12 +6311,24 @@ function setupGlobalDismissHandlers() {
     document.getElementById('quick-mic-menu')?.classList.add('hidden');
     document.getElementById('quick-cam-menu')?.classList.add('hidden');
     document.getElementById('tile-context-menu')?.classList.add('hidden');
+    document.getElementById('mobile-call-menu')?.classList.add('hidden');
+    document.getElementById('btn-mobile-menu')?.setAttribute('aria-expanded', 'false');
   };
 
   // Capture phase garante que cliques em outros botões com stopPropagation() ainda fechem menus/popovers abertos
   document.addEventListener('pointerdown', (e) => {
     const target = e.target;
     if (!target || !target.closest) return;
+
+    // 0. Menu hambúrguer mobile
+    const mobileMenu = document.getElementById('mobile-call-menu');
+    const btnMobileMenu = document.getElementById('btn-mobile-menu');
+    if (mobileMenu && !mobileMenu.classList.contains('hidden')) {
+      if (!mobileMenu.contains(target) && (!btnMobileMenu || !btnMobileMenu.contains(target))) {
+        mobileMenu.classList.add('hidden');
+        btnMobileMenu?.setAttribute('aria-expanded', 'false');
+      }
+    }
 
     // 1. Popovers de volume (participantes e transmissões de tela)
     document.querySelectorAll('.tile-volume-popover:not(.hidden)').forEach((pop) => {

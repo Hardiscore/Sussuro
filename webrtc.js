@@ -216,7 +216,7 @@ export class TavernWebRTC {
     this.micCompressor = null;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '1.2.8';
+    this.appVersion = options.appVersion || '1.2.9';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -324,7 +324,8 @@ export class TavernWebRTC {
       this.localStream = null;
     }
 
-    const effectiveAudioDeviceId = await this.resolveAudioDeviceId(this.selectedAudioDeviceId);
+    const isExplicitAudioId = !!(this.selectedAudioDeviceId && this.selectedAudioDeviceId !== 'default' && this.selectedAudioDeviceId !== 'communications');
+    const effectiveAudioDeviceId = isExplicitAudioId ? await this.resolveAudioDeviceId(this.selectedAudioDeviceId) : null;
     const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
     const useEchoAndAgc = this.noiseSuppressionMode !== 'none';
     const audioConstraints = {
@@ -382,67 +383,155 @@ export class TavernWebRTC {
     if (!audioStream) {
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (AudioCtx) {
-          const dummyCtx = new AudioCtx();
-          const dest = dummyCtx.createMediaStreamDestination();
-          const silentTrack = dest.stream.getAudioTracks()[0];
-          if (silentTrack) {
-            silentTrack.enabled = false;
-            audioStream = new MediaStream([silentTrack]);
+          if (AudioCtx) {
+            const dummyCtx = new AudioCtx();
+            this._dummyAudioCtx = dummyCtx;
+            const dest = dummyCtx.createMediaStreamDestination();
+            const silentTrack = dest.stream.getAudioTracks()[0];
+            if (silentTrack) {
+              silentTrack.enabled = false;
+              audioStream = new MediaStream([silentTrack]);
+            }
+          }
+        } catch (dummyErr) {}
+        if (!audioStream) {
+          audioStream = new MediaStream();
+        }
+      }
+
+      this.localStream = audioStream;
+      this.userInfo.voiceStreamId = this.localStream ? this.localStream.id : null;
+
+      // Câmera: Ao entrar na chamada, NÃO ligar a câmera automaticamente (fica desligada por padrão)
+      if (requestVideo) {
+        let camStream = null;
+        try {
+          const videoConstraints = this.selectedVideoDeviceId
+            ? { deviceId: { exact: this.selectedVideoDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
+            : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
+
+          camStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+        } catch (camErr) {
+          try {
+            camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          } catch (camFallbackErr) {
+            console.warn('[WebRTC] Câmera não encontrada ou acesso recusado:', camFallbackErr);
+            this.userInfo.videoOff = true;
           }
         }
-      } catch (dummyErr) {}
-      if (!audioStream) {
-        audioStream = new MediaStream();
+
+        if (camStream) {
+          const camTrack = camStream.getVideoTracks()[0];
+          if (camTrack) {
+            this.rawVideoTrack = camTrack;
+            this.getRawVideoStream();
+            this.localStream.addTrack(camTrack);
+            camTrack.enabled = !this.userInfo.videoOff;
+          }
+        }
+      } else {
+        this.userInfo.videoOff = true;
       }
+
+      // Aplica estado inicial de áudio
+      const audioTrack = this.localStream.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.enabled = !this.userInfo.audioMuted;
+      }
+
+      if (this.hasAudioDevice) {
+        this.setupAudioAnalyser(this.localStream);
+      }
+      this.onLocalStreamReady(this.localStream, this.getRawVideoStream());
+
+      return this.localStream;
     }
 
-    this.localStream = audioStream;
-    this.userInfo.voiceStreamId = this.localStream ? this.localStream.id : null;
+  /**
+   * Solicita/reativa apenas o microfone em uma chamada já ativa (sem derrubar a câmera ou conexão)
+   */
+  async requestMicrophoneAccess() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      return { ok: false, error: new Error('getUserMedia indisponível') };
+    }
+    const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
+    const useEchoAndAgc = this.noiseSuppressionMode !== 'none';
+    const isExplicitAudioId = !!(this.selectedAudioDeviceId && this.selectedAudioDeviceId !== 'default' && this.selectedAudioDeviceId !== 'communications');
 
-    // Câmera: Ao entrar na chamada, NÃO ligar a câmera automaticamente (fica desligada por padrão)
-    if (requestVideo) {
-      let camStream = null;
+    let newStream = null;
+    let lastError = null;
+    try {
+      newStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(isExplicitAudioId ? { deviceId: { ideal: this.selectedAudioDeviceId } } : {}),
+          echoCancellation: useEchoAndAgc,
+          noiseSuppression: isRnnoise,
+          autoGainControl: useEchoAndAgc,
+          googTypingNoiseDetection: false
+        },
+        video: false
+      });
+    } catch (err) {
+      lastError = err;
       try {
-        const videoConstraints = this.selectedVideoDeviceId
-          ? { deviceId: { exact: this.selectedVideoDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
-          : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
+        newStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (fallbackErr) {
+        lastError = fallbackErr;
+      }
+    }
 
-        camStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
-      } catch (camErr) {
-        try {
-          camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-        } catch (camFallbackErr) {
-          console.warn('[WebRTC] Câmera não encontrada ou acesso recusado:', camFallbackErr);
-          this.userInfo.videoOff = true;
+    if (!newStream) {
+      return { ok: false, error: lastError };
+    }
+
+    const newTrack = newStream.getAudioTracks()[0];
+    if (!newTrack) {
+      return { ok: false, error: new Error('Nenhuma trilha de áudio retornada') };
+    }
+
+    if (this._dummyAudioCtx) {
+      try { this._dummyAudioCtx.close().catch(() => {}); } catch (e) {}
+      this._dummyAudioCtx = null;
+    }
+
+    this.hasAudioDevice = true;
+    this.userInfo.noAudioDevice = false;
+    newTrack.enabled = !this.userInfo.audioMuted;
+
+    if (!this.localStream) {
+      this.localStream = new MediaStream();
+    }
+
+    const oldTracks = this.localStream.getAudioTracks();
+    oldTracks.forEach(t => {
+      this.localStream.removeTrack(t);
+      try { t.stop(); } catch (e) {}
+    });
+    if (this.rawAudioTrack && !oldTracks.includes(this.rawAudioTrack)) {
+      try { this.rawAudioTrack.stop(); } catch (e) {}
+    }
+
+    this.localStream.addTrack(newTrack);
+    this.processedAudioTrack = null;
+    this.setupAudioAnalyser(this.localStream);
+
+    if (!this.processedAudioTrack) {
+      for (const [, peer] of this.peers.entries()) {
+        if (!peer.connection || peer.connection.connectionState === 'closed') continue;
+        const senders = peer.connection.getSenders();
+        let audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+        if (!audioSender) {
+          const audioTr = this.findAudioTransceiver(peer.connection);
+          if (audioTr) audioSender = audioTr.sender;
+        }
+        if (audioSender) {
+          await audioSender.replaceTrack(newTrack).catch(() => {});
         }
       }
-
-      if (camStream) {
-        const camTrack = camStream.getVideoTracks()[0];
-        if (camTrack) {
-          this.rawVideoTrack = camTrack;
-          this.getRawVideoStream();
-          this.localStream.addTrack(camTrack);
-          camTrack.enabled = !this.userInfo.videoOff;
-        }
-      }
-    } else {
-      this.userInfo.videoOff = true;
     }
 
-    // Aplica estado inicial de áudio
-    const audioTrack = this.localStream.getAudioTracks()[0];
-    if (audioTrack) {
-      audioTrack.enabled = !this.userInfo.audioMuted;
-    }
-
-    if (this.hasAudioDevice) {
-      this.setupAudioAnalyser(this.localStream);
-    }
-    this.onLocalStreamReady(this.localStream, this.getRawVideoStream());
-
-    return this.localStream;
+    this.broadcastMetadata();
+    return { ok: true };
   }
 
   /**
