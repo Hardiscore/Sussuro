@@ -1,7 +1,5 @@
 node_modules/
-build/*
-!build/appx/
-!build/appx/**
+build/
 dist/
 coverage/
 .DS_Store

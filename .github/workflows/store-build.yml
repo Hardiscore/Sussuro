@@ -30,6 +30,33 @@ jobs:
       - name: Gerar Pacote Microsoft Store (.appx)
         run: npm run build:store
 
+      - name: Verificar Ícones Personalizados dentro do .appx
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $appxFile = Get-ChildItem -Path "${{ github.workspace }}\release\*.appx" | Select-Object -First 1
+          if (-not $appxFile) {
+            throw "Arquivo .appx não encontrado em release/"
+          }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($appxFile.FullName)
+          try {
+            $required = @("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Wide310x150Logo.png", "SmallTile.png", "LargeTile.png")
+            foreach ($name in $required) {
+              $entry = $zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq "assets/$name" }
+              $localPath = Join-Path "${{ github.workspace }}\store-resources\appx" $name
+              if (-not $entry) {
+                throw "ERRO: assets/$name não encontrado dentro do .appx!"
+              }
+              $localSize = (Get-Item $localPath).Length
+              if ($entry.Length -ne $localSize) {
+                throw "ERRO: assets/$name no .appx ($($entry.Length) bytes) difere de store-resources/appx/$name ($localSize bytes) — possível ícone padrão!"
+              }
+              Write-Host "Verificado no .appx: assets/$name ($($entry.Length) bytes)"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
       - name: Enviar Pacote .appx como Artefato do GitHub
         uses: actions/upload-artifact@v4
         with:

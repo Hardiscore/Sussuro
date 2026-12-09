@@ -24,7 +24,7 @@
     "clean": "rm -rf dist server.js release",
     "lint": "tsc --noEmit",
     "build:electron": "electron-builder --win",
-    "build:store": "electron-builder --win appx --x64 -p never",
+    "build:store": "node scripts/verify-appx-assets.cjs && electron-builder --win appx --x64 -p never",
     "dist": "electron-builder --win --x64",
     "dist:publish": "electron-builder --win --x64 -p always"
   },
@@ -51,7 +51,7 @@
     ],
     "directories": {
       "output": "release",
-      "buildResources": "build"
+      "buildResources": "store-resources"
     },
     "files": [
       "main.cjs",
