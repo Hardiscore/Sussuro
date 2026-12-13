@@ -80,7 +80,8 @@
       try {
         var html = document.documentElement;
         var isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
-        if (html.classList.contains('is-electron') || isStandalone) return;
+        var hasInviteParam = /(?:^|[?&])sala=/.test(window.location.search || '');
+        if (html.classList.contains('is-electron') || isStandalone || hasInviteParam) return;
         html.classList.add('show-welcome');
         // Celular/tablet = navegador móvel ou tela de toque como principal (janela estreita no PC continua "desktop")
         var isMobile = /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '') ||
@@ -160,7 +161,7 @@
             <div class="pwa-install-banner-info">
               <div class="pwa-install-icon">📲</div>
               <div>
-                <div class="pwa-install-title">Instalar Sussurro RPG como App (v1.2.9)</div>
+                <div class="pwa-install-title">Instalar Sussurro RPG como App (v1.2.10)</div>
                 <div class="pwa-install-sub">Roda em tela cheia, atualiza sozinho e mantém sua voz ativa em 2º plano. Se o Android exibir aviso do Play Protect, toque em <strong>"Instalar assim mesmo"</strong>.</div>
               </div>
             </div>
@@ -207,6 +208,10 @@
             <label class="form-label" for="input-room-id">Código ou ID da Sala</label>
             <div class="input-with-action">
               <input type="text" id="input-room-id" class="form-input" placeholder="Ex: taverna-do-dragao-482" />
+              <button class="btn btn-secondary btn-icon-only btn-private-room" id="btn-toggle-private-room" data-tooltip="Sala privada aberta" aria-label="Sala privada aberta" aria-pressed="false" type="button">
+                <svg id="icon-private-open" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                <svg id="icon-private-closed" class="hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </button>
               <button class="btn btn-secondary" id="btn-generate-room" title="Gerar ID Temático de RPG" type="button">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
                 <span>Gerar</span>
@@ -336,13 +341,14 @@
           <div class="room-name-badge">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#5865f2" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             <span id="call-room-title">Sala RPG</span>
+            <span class="room-tag room-tag-private hidden" id="call-private-badge" data-tooltip="Sala privada (não aparece na lista pública)">🔒 Privada</span>
             <span class="room-tag" id="call-participant-count" data-tooltip="Participantes na sala">1/15</span>
             <span class="room-tag hidden" id="call-observer-count" data-tooltip="Pessoas assistindo como observador">👁 0</span>
           </div>
 
-          <button class="btn btn-secondary btn-copy-room" id="btn-copy-room-id" title="Copiar código da sala" type="button">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <span>Copiar Código</span>
+          <button class="btn btn-secondary btn-copy-room" id="btn-copy-room-id" title="Convidar amigos (código e link da sala)" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span>Convidar</span>
           </button>
         </div>
 
@@ -567,8 +573,8 @@
               </button>
 
               <button type="button" class="mobile-menu-item" id="mobile-menu-copy-room">
-                <span class="mobile-menu-item-icon">📋</span>
-                <span class="mobile-menu-item-label" id="mobile-copy-room-label">Copiar Código da Sala</span>
+                <span class="mobile-menu-item-icon">🔗</span>
+                <span class="mobile-menu-item-label" id="mobile-copy-room-label">Convidar / Código da Sala</span>
               </button>
 
               <button type="button" class="mobile-menu-item hidden is-gm" id="mobile-menu-gm-mute-all">
@@ -600,6 +606,24 @@
         <div class="no-audio-warning-actions">
           <button id="btn-retry-audio-permission" class="btn-retry-audio" type="button">🔓 Liberar Mic</button>
           <button id="btn-close-audio-warning" class="btn-close-warning" type="button" title="Fechar aviso">✕</button>
+        </div>
+      </div>
+
+      <!-- Banner de Alerta de Microfone Sem Som / Mutado Fisicamente -->
+      <div id="mic-silence-warning-banner" class="no-audio-warning-banner mic-silence-warning-banner hidden" role="status" aria-live="polite">
+        <div class="no-audio-warning-content">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="23"/>
+            <line x1="8" y1="23" x2="16" y2="23"/>
+          </svg>
+          <span id="mic-silence-warning-text">Nenhum som detectado no seu microfone. Verifique se ele não está mutado fisicamente ou sem captura.</span>
+        </div>
+        <div class="no-audio-warning-actions">
+          <button id="btn-mic-silence-settings" class="btn-retry-audio" type="button">⚙️ Áudio</button>
+          <button id="btn-mic-silence-mute" class="btn-retry-audio" type="button">🔇 Mutar no App</button>
+          <button id="btn-close-mic-silence-warning" class="btn-close-warning" type="button" title="Fechar aviso" aria-label="Fechar aviso">✕</button>
         </div>
       </div>
 
@@ -830,7 +854,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" style="background: rgba(88, 101, 242, 0.15); color: #818cf8; border-color: rgba(88, 101, 242, 0.4); font-size: 12px; padding: 4px 10px; border-radius: 6px;">v1.2.9</span>
+              <span class="update-ready-tag" style="background: rgba(88, 101, 242, 0.15); color: #818cf8; border-color: rgba(88, 101, 242, 0.4); font-size: 12px; padding: 4px 10px; border-radius: 6px;">v1.2.10</span>
             </div>
           </div>
         </div>
@@ -1407,10 +1431,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(88, 101, 242, 0.2); color: var(--accent-blurple); font-size: 11px;">v1.2.9</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(88, 101, 242, 0.2); color: var(--accent-blurple); font-size: 11px;">v1.2.10</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v1.2.9</strong>
+                    Versão atual: <strong>v1.2.10</strong>
                   </div>
                 </div>
               </div>
@@ -1645,7 +1669,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v1.2.9</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v1.2.10</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -1702,7 +1726,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v1.2.9</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v1.2.10</span>
         </div>
 
         <p class="update-ready-desc">
@@ -1728,6 +1752,123 @@
         </button>
         <button id="btn-install-modal-dismiss" class="btn-update-secondary" type="button">
           Continuar no Navegador
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Estilizado de Convite da Sala (Código + Link Direto com Design Unificado) -->
+  <div id="room-invite-modal" class="modal-backdrop hidden" style="z-index: 100000;">
+    <div class="update-ready-card">
+      <button class="btn-modal-close" id="btn-close-invite-modal" title="Fechar" type="button" style="position: absolute; top: 14px; right: 14px; background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 4px; display: flex; align-items: center; justify-content: center; z-index: 2;">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+
+      <div class="update-ready-decor-glow"></div>
+
+      <div class="update-ready-icon-wrap">
+        <div class="update-ready-icon-bg">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+          <div class="update-ready-sparkle">🔗</div>
+        </div>
+      </div>
+
+      <div class="update-ready-content" style="width: 100%;">
+        <div class="update-ready-header">
+          <h2 class="update-ready-title">Convidar para a Sala</h2>
+          <span id="invite-modal-privacy-tag" class="update-ready-tag">Sala Aberta</span>
+        </div>
+
+        <p class="update-ready-desc">
+          Copie o <strong>código</strong> abaixo ou clique direto no <strong>link da sala</strong> para copiar e enviar aos seus amigos.
+        </p>
+
+        <div class="invite-code-box">
+          <div class="invite-field-info">
+            <span class="invite-field-label">Código da Sala</span>
+            <code id="invite-modal-code-text" class="invite-field-value">---</code>
+          </div>
+          <button id="btn-invite-copy-code" class="btn-invite-copy-code" type="button">
+            Copiar Código
+          </button>
+        </div>
+
+        <button id="btn-invite-copy-link" class="update-ready-info-box invite-link-copy-box" type="button" title="Clique para copiar o link de convite">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" style="flex-shrink: 0; margin-top: 2px;">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+          <div class="invite-field-info">
+            <div class="invite-link-top-row">
+              <span class="invite-field-label">Link de Convite (clique para copiar)</span>
+              <span id="invite-link-copy-badge" class="invite-copy-badge">Copiar</span>
+            </div>
+            <span id="invite-modal-link-text" class="invite-link-url">https://sussurro-rpg.web.app/?sala=...</span>
+          </div>
+        </button>
+      </div>
+
+      <div class="update-ready-actions">
+        <button id="btn-invite-modal-close" class="btn-update-secondary" type="button">
+          Fechar
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Estilizado ao Abrir Link de Convite (Navegador/PWA ou Troca de Sala) -->
+  <div id="incoming-invite-modal" class="modal-backdrop hidden" style="z-index: 100000;">
+    <div class="update-ready-card">
+      <button class="btn-modal-close" id="btn-close-incoming-invite-modal" title="Fechar" type="button" style="position: absolute; top: 14px; right: 14px; background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 4px; display: flex; align-items: center; justify-content: center; z-index: 2;">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+
+      <div class="update-ready-decor-glow"></div>
+
+      <div class="update-ready-icon-wrap">
+        <div class="update-ready-icon-bg">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/>
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
+          <div class="update-ready-sparkle">🎙️</div>
+        </div>
+      </div>
+
+      <div class="update-ready-content" style="width: 100%;">
+        <div class="update-ready-header">
+          <h2 class="update-ready-title" id="incoming-invite-title">Convite para Chamada</h2>
+          <span id="incoming-invite-privacy-tag" class="update-ready-tag">Sala</span>
+        </div>
+
+        <p class="update-ready-desc" id="incoming-invite-desc">
+          Você recebeu um convite para entrar na sala <strong id="incoming-invite-room-label">---</strong>.
+        </p>
+
+        <div class="update-ready-info-box">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" style="flex-shrink: 0; margin-top: 1px;">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="M12 16v-4"/>
+            <path d="M12 8h.01"/>
+          </svg>
+          <span id="incoming-invite-hint">Escolha como deseja entrar na conversa.</span>
+        </div>
+      </div>
+
+      <div class="update-ready-actions">
+        <button id="btn-incoming-invite-primary" class="btn-update-primary" type="button">
+          <span id="btn-incoming-invite-primary-text">Entrar na Chamada</span>
+        </button>
+        <button id="btn-incoming-invite-secondary" class="btn-update-secondary" type="button">
+          Entrar pelo Navegador
+        </button>
+        <button id="btn-incoming-invite-dismiss" class="btn-update-secondary" type="button">
+          Agora não
         </button>
       </div>
     </div>

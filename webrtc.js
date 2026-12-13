@@ -145,9 +145,12 @@ export class TavernWebRTC {
       isScreenSharing: false,
       hasScreenAudio: false,
       // Observador: só assiste/ouve os jogadores; fala apenas com outros observadores
-      observer: !!options.observer
+      observer: !!options.observer,
+      // Sala privada: ocultada da lista pública de salas online
+      roomPrivate: !!options.isPrivate
     };
     this.isObserver = !!options.observer;
+    this.isPrivate = !!options.isPrivate;
     // Todos os registros da sala no Firebase (inclui quem foi ignorado), usado no limite de 15 pessoas
     this.roomRoster = new Map();
     this.capacityCheckTimer = null;
@@ -216,7 +219,7 @@ export class TavernWebRTC {
     this.micCompressor = null;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '1.2.9';
+    this.appVersion = options.appVersion || '1.2.10';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -233,6 +236,8 @@ export class TavernWebRTC {
     this.onDataMessage = options.onDataMessage || (() => {});
     this.onStatusChange = options.onStatusChange || (() => {});
     this.onNoAudioWarning = options.onNoAudioWarning || (() => {});
+    this.onMicSilenceState = options.onMicSilenceState || (() => {});
+    this.onRoomPrivacyChanged = options.onRoomPrivacyChanged || (() => {});
     this.onFirebaseRoomReady = options.onFirebaseRoomReady || null;
     this.onVersionMismatch = options.onVersionMismatch || (() => {});
     this.onDiceBlockedStateChange = options.onDiceBlockedStateChange || (() => {});
@@ -247,6 +252,26 @@ export class TavernWebRTC {
     this.onPeerMediaStalled = options.onPeerMediaStalled || (() => {});
     this._actionSeq = 0;
     this._seenActionIds = new Set();
+    this._micSilenceActive = false;
+    this._micSilenceReason = null;
+    this._micSilenceElapsedMs = 0;
+    this._micZeroElapsedMs = 0;
+    this._micTrackMutedElapsedMs = 0;
+    this._micSilenceLastTick = 0;
+  }
+
+  _resetMicSilenceTracker(notifyClear = true) {
+    this._micSilenceElapsedMs = 0;
+    this._micZeroElapsedMs = 0;
+    this._micTrackMutedElapsedMs = 0;
+    this._micSilenceLastTick = Date.now();
+    if (this._micSilenceActive) {
+      this._micSilenceActive = false;
+      this._micSilenceReason = null;
+      if (notifyClear) {
+        this.onMicSilenceState(false, null);
+      }
+    }
   }
 
   /**
@@ -534,6 +559,68 @@ export class TavernWebRTC {
     return { ok: true };
   }
 
+  getActiveOutgoingAudioTrack() {
+    if (
+      this.isBackgroundAudioMode &&
+      this.rawAudioTrack &&
+      this.rawAudioTrack.readyState === 'live' &&
+      !this.isScreenSharing
+    ) {
+      return this.rawAudioTrack;
+    }
+    return this.processedAudioTrack || this.rawAudioTrack || this.localStream?.getAudioTracks()[0] || null;
+  }
+
+  /**
+   * Em celulares (ex: Samsung S23 / One UI), minimizar o navegador pode suspender o AudioContext
+   * e congelar o Noise Gate após alguns segundos. Em segundo plano, troca o sender WebRTC para
+   * a trilha nativa do microfone (rawAudioTrack) sem renegociação, e restaura ao voltar.
+   */
+  setBackgroundAudioMode(isHidden) {
+    const nextHidden = !!isHidden;
+    this.isBackgroundAudioMode = nextHidden;
+
+    if (this.audioContext && (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted')) {
+      this.audioContext.resume().catch(() => {});
+    }
+
+    if (nextHidden && this.noiseGateGain && this.audioContext) {
+      try {
+        this.noiseGateGain.gain.setTargetAtTime(1.0, this.audioContext.currentTime, 0.01);
+      } catch (e) {}
+    }
+
+    if (this.isScreenSharing) return;
+
+    const targetTrack = this.getActiveOutgoingAudioTrack();
+    if (!targetTrack || targetTrack.readyState !== 'live') return;
+    targetTrack.enabled = !this.userInfo.audioMuted;
+
+    if (this.localStream) {
+      const currentTracks = this.localStream.getAudioTracks();
+      if (!currentTracks.includes(targetTrack)) {
+        currentTracks.forEach(t => this.localStream.removeTrack(t));
+        this.localStream.addTrack(targetTrack);
+      }
+    }
+
+    for (const [, peer] of this.peers.entries()) {
+      if (!peer.connection || peer.connection.connectionState === 'closed') continue;
+      const senders = peer.connection.getSenders();
+      let audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+      if (!audioSender) {
+        const audioTr = this.findAudioTransceiver(peer.connection);
+        if (audioTr) audioSender = audioTr.sender;
+      }
+      if (audioSender && audioSender.track !== targetTrack) {
+        audioSender.replaceTrack(targetTrack).catch(() => {});
+      }
+      if (peer.whisperSender && peer.whisperSender.track !== targetTrack) {
+        peer.whisperSender.replaceTrack(targetTrack).catch(() => {});
+      }
+    }
+  }
+
   /**
    * Monitora amplitude de áudio para acender o anel verde de voz ativa (estilo Discord)
    * e processa o Noise Gate (corte de ruído de fundo/teclado/ventoinha quando não está falando).
@@ -547,13 +634,18 @@ export class TavernWebRTC {
       if (!AudioCtx) return;
 
       this.audioContext = new AudioCtx();
-      if (this.audioContext.state === 'suspended') {
+      this.audioContext.onstatechange = () => {
+        if (this.audioContext && (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') && this.localStream) {
+          this.audioContext.resume().catch(() => {});
+        }
+      };
+      if (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') {
         this.audioContext.resume().catch(() => {});
       }
-      this.rawAudioStream = stream;
-      this.rawAudioTrack = stream.getAudioTracks()[0];
+      this.rawAudioTrack = stream.getAudioTracks()[0] || null;
+      this.rawAudioStream = this.rawAudioTrack ? new MediaStream([this.rawAudioTrack]) : stream;
 
-      const source = this.audioContext.createMediaStreamSource(stream);
+      const source = this.audioContext.createMediaStreamSource(this.rawAudioStream);
 
       // Filtro passa-altas para remover zumbidos elétricos (< 80Hz) e vibrações de mesa
       this.highpassFilter = this.audioContext.createBiquadFilter();
@@ -598,25 +690,30 @@ export class TavernWebRTC {
         this.processedAudioTrack = processedTrack;
         this.processedAudioTrack.enabled = !this.userInfo.audioMuted;
 
-        if (this.localStream) {
+        const activeTrack = this.getActiveOutgoingAudioTrack();
+        if (this.localStream && activeTrack) {
           const oldTrack = this.localStream.getAudioTracks()[0];
-          if (oldTrack && oldTrack !== this.processedAudioTrack) {
+          if (oldTrack && oldTrack !== activeTrack) {
             this.localStream.removeTrack(oldTrack);
           }
-          this.localStream.addTrack(this.processedAudioTrack);
+          if (!this.localStream.getAudioTracks().includes(activeTrack)) {
+            this.localStream.addTrack(activeTrack);
+          }
         }
 
         // Atualiza a faixa nos peer senders WebRTC já conectados
-        for (const [, peer] of this.peers.entries()) {
-          if (peer.connection && peer.connection.connectionState !== 'closed') {
-            const senders = peer.connection.getSenders();
-            let audioSender = senders.find(s => s.track && s.track.kind === 'audio');
-            if (!audioSender) {
-              const audioTr = this.findAudioTransceiver(peer.connection);
-              if (audioTr) audioSender = audioTr.sender;
-            }
-            if (audioSender) {
-              audioSender.replaceTrack(this.processedAudioTrack).catch(e => console.warn('[WebRTC] Erro ao substituir track no sender:', e));
+        if (activeTrack) {
+          for (const [, peer] of this.peers.entries()) {
+            if (peer.connection && peer.connection.connectionState !== 'closed') {
+              const senders = peer.connection.getSenders();
+              let audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+              if (!audioSender) {
+                const audioTr = this.findAudioTransceiver(peer.connection);
+                if (audioTr) audioSender = audioTr.sender;
+              }
+              if (audioSender) {
+                audioSender.replaceTrack(activeTrack).catch(e => console.warn('[WebRTC] Erro ao substituir track no sender:', e));
+              }
             }
           }
         }
@@ -627,10 +724,17 @@ export class TavernWebRTC {
       let lastSpokeTime = 0;
 
       if (this.audioMeterInterval) clearInterval(this.audioMeterInterval);
+      this._resetMicSilenceTracker(true);
 
       this.audioMeterInterval = setInterval(() => {
-        if (!this.localStream || this.userInfo.audioMuted) {
+        const now = Date.now();
+        const prevTick = this._micSilenceLastTick || now;
+        const elapsedMs = Math.min(250, Math.max(0, now - prevTick));
+        this._micSilenceLastTick = now;
+
+        if (!this.localStream || this.userInfo.audioMuted || !this.hasAudioDevice || this.userInfo.noAudioDevice) {
           gateIsOpen = false;
+          this._resetMicSilenceTracker(true);
           if (wasSpeaking) {
             wasSpeaking = false;
             this.userInfo.isSpeaking = false;
@@ -653,6 +757,51 @@ export class TavernWebRTC {
         const rms = Math.sqrt(sumSquares / timeData.length);
         const level = rms * 100; // Precisão contínua em ponto flutuante (0 a 100+)
 
+        const isHidden = typeof document !== 'undefined' && document.hidden;
+        const isContextRunning = !!(this.audioContext && this.audioContext.state === 'running');
+        if (isContextRunning && !isHidden) {
+          const trackDeadOrMuted = !this.rawAudioTrack || this.rawAudioTrack.readyState !== 'live' || this.rawAudioTrack.muted;
+          const isDigitalZero = rms < 0.00002;
+          const isSilentLevel = level < 0.25;
+
+          if (!trackDeadOrMuted && !isSilentLevel) {
+            this._resetMicSilenceTracker(true);
+          } else {
+            if (trackDeadOrMuted) {
+              this._micTrackMutedElapsedMs += elapsedMs;
+            } else {
+              this._micTrackMutedElapsedMs = 0;
+            }
+
+            if (isDigitalZero) {
+              this._micZeroElapsedMs += elapsedMs;
+            } else {
+              this._micZeroElapsedMs = 0;
+            }
+
+            if (isSilentLevel) {
+              this._micSilenceElapsedMs += elapsedMs;
+            } else {
+              this._micSilenceElapsedMs = 0;
+            }
+
+            let nextReason = null;
+            if (this._micTrackMutedElapsedMs >= 12000) {
+              nextReason = 'track-muted';
+            } else if (this._micZeroElapsedMs >= 35000) {
+              nextReason = 'digital-zero';
+            } else if (this._micSilenceElapsedMs >= 60000) {
+              nextReason = 'prolonged-silence';
+            }
+
+            if (nextReason && (!this._micSilenceActive || this._micSilenceReason !== nextReason)) {
+              this._micSilenceActive = true;
+              this._micSilenceReason = nextReason;
+              this.onMicSilenceState(true, nextReason);
+            }
+          }
+        }
+
         const isGateMode = this.noiseSuppressionMode === 'noisegate';
         const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
         const isNone = this.noiseSuppressionMode === 'none';
@@ -673,7 +822,6 @@ export class TavernWebRTC {
           hangoverMs = 850;
         }
 
-        const now = Date.now();
         const activeThreshold = gateIsOpen ? closeThreshold : openThreshold;
 
         if (level >= activeThreshold) {
@@ -686,8 +834,8 @@ export class TavernWebRTC {
         const voiceActive = isNone ? (level >= openThreshold || now - lastSpokeTime < 500) : gateIsOpen;
 
         if (this.audioContext && this.noiseGateGain) {
-          if (isNone || isRnnoise) {
-            // Sem portão de corte duro em 'none' ou 'rnnoise' para nunca picotar falas longas
+          if (isNone || isRnnoise || this.isBackgroundAudioMode) {
+            // Sem portão de corte duro em 'none', 'rnnoise' ou em segundo plano no celular
             this.noiseGateGain.gain.setTargetAtTime(1.0, this.audioContext.currentTime, 0.01);
           } else if (gateIsOpen) {
             // Ataque rápido (5ms) para preservar sílabas iniciais
@@ -890,6 +1038,11 @@ export class TavernWebRTC {
    */
   setAudioEnabled(enabled) {
     this.userInfo.audioMuted = !enabled;
+    if (!enabled) {
+      this._resetMicSilenceTracker(true);
+    } else {
+      this._micSilenceLastTick = Date.now();
+    }
     if (enabled && this.audioContext && this.audioContext.state === 'suspended') {
       this.audioContext.resume().catch(() => {});
     }
@@ -1651,7 +1804,8 @@ export class TavernWebRTC {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           peerId: this.myPeerId,
-          userInfo: this.userInfo
+          userInfo: this.userInfo,
+          isPrivate: !!this.isPrivate
         })
       });
 
@@ -1671,6 +1825,11 @@ export class TavernWebRTC {
 
       if (joinResp.ok) {
         const joinData = await joinResp.json();
+        if (typeof joinData.isPrivate === 'boolean') {
+          this.isPrivate = joinData.isPrivate;
+          this.userInfo.roomPrivate = this.isPrivate;
+          this.onRoomPrivacyChanged(this.isPrivate);
+        }
         if (joinData.diceBlockedForAll && typeof this.onDiceBlockedStateChange === 'function') {
           this.onDiceBlockedStateChange(true);
         }
@@ -1785,14 +1944,39 @@ export class TavernWebRTC {
     // Limpa imediatamente registros fantasmas de abas/janelas anteriores deste mesmo dispositivo que travaram/fecharam
     await this.cleanupCrashedLocalTabs();
 
-    // Se a sala está vazia, apaga chat antigo que possa ter sobrado (ex.: último participante caiu sem sair direito)
+    // Se a sala está vazia, limpa restos antigos e grava privacidade (meta/isPrivate) ANTES de registrar o peer.
+    // Se já existem participantes, herda o estado privado da sala para ela nunca vazar na lista pública.
+    const metaRef = ref(this.firebaseDb, `rooms/${this.roomId}/meta`);
     try {
-      const existing = await get(ref(this.firebaseDb, `rooms/${this.roomId}/peers`));
-      if (!existing.exists()) {
+      const [existingPeers, existingMeta] = await Promise.all([
+        get(ref(this.firebaseDb, `rooms/${this.roomId}/peers`)),
+        get(metaRef).catch(() => null)
+      ]);
+      if (!existingPeers.exists()) {
         await remove(ref(this.firebaseDb, `rooms/${this.roomId}/chat`));
         await remove(ref(this.firebaseDb, `rooms/${this.roomId}/observerChat`));
+        if (this.isPrivate) {
+          await set(metaRef, { isPrivate: true, updatedAt: Date.now() });
+        } else {
+          await remove(metaRef).catch(() => {});
+        }
+      } else {
+        const metaVal = existingMeta && existingMeta.exists() ? existingMeta.val() : null;
+        const peersObj = existingPeers.val() || {};
+        const anyPrivatePeer = Object.values(peersObj).some(p => p && p.roomPrivate === true);
+        if (metaVal?.isPrivate === true || anyPrivatePeer) {
+          this.isPrivate = true;
+          if (metaVal?.isPrivate !== true) {
+            await set(metaRef, { isPrivate: true, updatedAt: Date.now() }).catch(() => {});
+          }
+        } else {
+          this.isPrivate = false;
+        }
       }
     } catch (e) {}
+
+    this.userInfo.roomPrivate = !!this.isPrivate;
+    this.onRoomPrivacyChanged(!!this.isPrivate);
 
     // Registra presença local
     const now = Date.now();
@@ -1806,6 +1990,7 @@ export class TavernWebRTC {
       videoOff: this.userInfo.videoOff,
       appVersion: this.appVersion,
       observer: !!this.userInfo.observer,
+      roomPrivate: !!this.isPrivate,
       joinedAt: this.userInfo.joinedAt,
       updatedAt: now,
       serverUpdatedAt: serverTimestamp(),
@@ -2078,15 +2263,19 @@ export class TavernWebRTC {
     const cleanSignal = removeUndefined(rawSignal);
 
     if (this.isServerSignalingMode) {
-      fetch(`/api/rooms/${this.roomId}/signal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          from: this.myPeerId,
-          to: toPeerId,
-          signal: cleanSignal
-        })
-      }).catch(err => console.warn('[WebRTC] Erro ao enviar sinal para o servidor:', err));
+      try {
+        await fetch(`/api/rooms/${this.roomId}/signal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            from: this.myPeerId,
+            to: toPeerId,
+            signal: cleanSignal
+          })
+        });
+      } catch (err) {
+        console.warn('[WebRTC] Erro ao enviar sinal para o servidor:', err);
+      }
     } else if (this.isFirebaseMode) {
       await this.sendFirebaseSignal(toPeerId, cleanSignal);
     }
@@ -2231,7 +2420,10 @@ export class TavernWebRTC {
       await this.enqueuePeerSignaling(peerId, async () => {
         const current = this.peers.get(peerId);
         if (!current || current !== peerObj || !peerObj.connection || peerObj.connection.connectionState === 'closed' || this._leftRoom) return;
-        if (peerObj.connection.signalingState !== 'stable') return;
+        if (peerObj.connection.signalingState !== 'stable') {
+          setTimeout(() => this.retryNegotiation(peerId, 'initial-offer-retry', false), 600);
+          return;
+        }
         peerObj.makingOffer = true;
         try {
           const offer = await peerObj.connection.createOffer();
@@ -2286,6 +2478,7 @@ export class TavernWebRTC {
       screenVideoTransceiver: null,
       screenAudioTransceiver: null,
       dataChannel: null,
+      _dcWaiters: new Set(),
       pendingCandidates: [],
       isPolite,
       makingOffer: false,
@@ -2343,9 +2536,13 @@ export class TavernWebRTC {
     // Configura canal de dados para chat e rolagem de dados de RPG
     pc.ondatachannel = (e) => {
       if (!e || !e.channel) return;
+      this.setupDataChannel(e.channel, peerId);
       if (!peerData.dataChannel || peerData.dataChannel.readyState !== 'open') {
-        this.setupDataChannel(e.channel, peerId);
         peerData.dataChannel = e.channel;
+      }
+      if (e.channel.readyState === 'open') {
+        peerData.dataChannel = e.channel;
+        this.notifyDcWaiters(peerData, e.channel);
       }
     };
     if (!isPolite) {
@@ -2652,6 +2849,22 @@ export class TavernWebRTC {
   setupDataChannel(channel, peerId) {
     channel.onopen = () => {
       console.log(`[WebRTC] DataChannel aberto com ${peerId}`);
+      const peerData = this.peers.get(peerId);
+      if (peerData) {
+        if (!peerData.dataChannel || peerData.dataChannel.readyState !== 'open') {
+          peerData.dataChannel = channel;
+        }
+        this.notifyDcWaiters(peerData, peerData.dataChannel);
+      }
+    };
+    channel.onclose = () => {
+      const peerData = this.peers.get(peerId);
+      if (peerData && peerData.dataChannel === channel) {
+        peerData.dataChannel = null;
+      }
+    };
+    channel.onerror = (err) => {
+      console.warn(`[WebRTC] Erro no DataChannel com ${peerId}:`, err?.error || err);
     };
     channel.onmessage = (event) => {
       try {
@@ -2668,6 +2881,123 @@ export class TavernWebRTC {
         this.onDataMessage(peerId, { text: event.data });
       }
     };
+  }
+
+  notifyDcWaiters(peerData, channel = null) {
+    if (!peerData || !peerData._dcWaiters || peerData._dcWaiters.size === 0) return;
+    for (const resolve of Array.from(peerData._dcWaiters)) {
+      try { resolve(channel); } catch (e) {}
+    }
+    peerData._dcWaiters.clear();
+  }
+
+  resolveActivePeerId(peerId, fallbackName = null) {
+    if (peerId && this.peers.has(peerId)) return peerId;
+    const norm = (fallbackName || '').trim().toLowerCase();
+    if (!norm) {
+      return (peerId && this.roomRoster.has(peerId)) ? peerId : null;
+    }
+    let bestId = null;
+    let bestScore = -1;
+    for (const [id, peer] of this.peers.entries()) {
+      const name = (peer.peerInfo?.name || '').trim().toLowerCase();
+      if (name !== norm) continue;
+      let score = 1;
+      if (!peer.peerInfo?.observer) score += 10;
+      if (peer.dataChannel && peer.dataChannel.readyState === 'open') score += 5;
+      if (peer.connection && peer.connection.connectionState === 'connected') score += 2;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = id;
+      }
+    }
+    if (bestId) return bestId;
+    if (peerId && this.roomRoster.has(peerId)) return peerId;
+    for (const [id, info] of this.roomRoster.entries()) {
+      if (!id || id === this.myPeerId) continue;
+      const name = (info?.name || '').trim().toLowerCase();
+      if (name === norm && !info?.observer) return id;
+    }
+    return null;
+  }
+
+  waitForDataChannelOpen(peerData, timeoutMs = 2000) {
+    if (!peerData) return Promise.resolve(null);
+    if (peerData.dataChannel && peerData.dataChannel.readyState === 'open') {
+      return Promise.resolve(peerData.dataChannel);
+    }
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = (ch) => {
+        if (timer) clearTimeout(timer);
+        peerData._dcWaiters?.delete(done);
+        resolve(ch && ch.readyState === 'open' ? ch : (peerData.dataChannel?.readyState === 'open' ? peerData.dataChannel : null));
+      };
+      if (!peerData._dcWaiters) peerData._dcWaiters = new Set();
+      peerData._dcWaiters.add(done);
+      timer = setTimeout(() => done(null), timeoutMs);
+    });
+  }
+
+  async ensurePeerDataChannel(peerId, timeoutMs = 4000) {
+    const peer = this.peers.get(peerId);
+    if (!peer || !peer.connection || peer.connection.connectionState === 'closed' || this._leftRoom) return null;
+    if (peer.dataChannel && peer.dataChannel.readyState === 'open') return peer.dataChannel;
+
+    const startAt = Date.now();
+    if (peer.dataChannel && peer.dataChannel.readyState === 'connecting') {
+      const opened = await this.waitForDataChannelOpen(peer, Math.min(1800, timeoutMs));
+      if (opened) return opened;
+    }
+
+    const cur = this.peers.get(peerId);
+    if (!cur || !cur.connection || cur.connection.connectionState === 'closed' || this._leftRoom) return null;
+    if (cur.dataChannel && cur.dataChannel.readyState === 'open') return cur.dataChannel;
+
+    const pc = cur.connection;
+    if (!cur.dataChannel || cur.dataChannel.readyState === 'closed' || cur.dataChannel.readyState === 'closing') {
+      try {
+        const dc = pc.createDataChannel('tavern-rpg-channel', { ordered: true });
+        this.setupDataChannel(dc, peerId);
+        cur.dataChannel = dc;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    const needsIceRestart = pc.iceConnectionState === 'failed' || pc.connectionState === 'failed';
+    this.retryNegotiation(peerId, 'ensure-datachannel', needsIceRestart).catch(() => {});
+
+    const remaining = Math.max(800, timeoutMs - (Date.now() - startAt));
+    return await this.waitForDataChannelOpen(cur, remaining);
+  }
+
+  async sendDirectSignalAction(toPeerId, actionData) {
+    if (!toPeerId || toPeerId === this.myPeerId || this._leftRoom) return false;
+    const actionId = `${this.myPeerId}_${Date.now()}_${++this._actionSeq}`;
+    const rawObj = removeUndefined({
+      actionId,
+      from: this.myPeerId,
+      senderName: this.userInfo.name,
+      senderRole: this.userInfo.role,
+      timestamp: Date.now(),
+      ...actionData
+    });
+    const canSignal = (
+      (this.isFirebaseMode && this.firebaseDb && this.roomId) ||
+      (this.isServerSignalingMode && this.roomId) ||
+      !!this.broadcastChannel
+    );
+    if (!canSignal) return false;
+    try {
+      await this.sendSignal(toPeerId, {
+        type: 'rpg-action',
+        data: rawObj
+      });
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   clearRemoteScreenEndGrace(peerData) {
@@ -3376,7 +3706,7 @@ export class TavernWebRTC {
   startWhisperTo(peerId) {
     const peer = this.peers.get(peerId);
     if (!peer || !peer.connection || peer.peerInfo?.observer) return false;
-    const track = this.processedAudioTrack || this.localStream?.getAudioTracks()[0];
+    const track = this.getActiveOutgoingAudioTrack();
     if (!track) return false;
     if (!peer.whisperSender) {
       // Adiciona a faixa na conexão e renegocia (mesmo caminho da câmera e da tela, que já funcionam)
@@ -3666,6 +3996,7 @@ export class TavernWebRTC {
     this.peerQueues.delete(peerId);
     const peerObj = this.peers.get(peerId);
     if (peerObj) {
+      this.notifyDcWaiters(peerObj, null);
       if (peerObj.watchdog) clearInterval(peerObj.watchdog);
       if (peerObj.iceDisconnectTimer) clearTimeout(peerObj.iceDisconnectTimer);
       if (peerObj.screenEndGraceTimer) clearTimeout(peerObj.screenEndGraceTimer);
@@ -4025,6 +4356,7 @@ export class TavernWebRTC {
       clearInterval(this.audioMeterInterval);
       this.audioMeterInterval = null;
     }
+    this._resetMicSilenceTracker(false);
 
     this.stopAdaptiveNetworkMonitor();
 

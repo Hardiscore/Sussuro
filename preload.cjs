@@ -113,6 +113,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setMinimizeToTray: (enabled) => ipcRenderer.send('set-minimize-to-tray', enabled),
   setOpenAtLogin: (enabled) => ipcRenderer.send('set-open-at-login', enabled),
   setUnreadBadge: (payload) => ipcRenderer.send('set-unread-badge', payload),
+  setTrayAudioState: (payload) => ipcRenderer.send('set-tray-audio-state', payload),
+  trayMenuAction: (action) => ipcRenderer.send('tray-menu-action', action),
+  consumePendingInvite: () => ipcRenderer.invoke('consume-pending-invite'),
+  onInviteJoin: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('app-invite-join', handler);
+    return () => ipcRenderer.removeListener('app-invite-join', handler);
+  },
   getCustomAssets: () => ipcRenderer.invoke('get-custom-assets')
 });
 

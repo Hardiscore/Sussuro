@@ -6,7 +6,7 @@
  * comunicação IPC e Atalhos Globais de Sistema (Push to Talk e Mudo em segundo plano).
  */
 
-const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage, powerSaveBlocker, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
@@ -20,11 +20,79 @@ if (!gotSingleInstanceLock) {
 const INSTANCE_PIPE_PATH = '\\\\.\\pipe\\sussurro-rpg-single-instance';
 let instancePipeServer = null;
 let pendingBringToFront = false;
+let pendingDeepLinkInvite = null;
+let rendererInviteReady = false;
+
+function parseInviteUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim().replace(/^["']|["']$/g, '');
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'sussurro:') {
+      let roomId = parsed.searchParams.get('sala') || '';
+      if (!roomId) {
+        const hostPart = decodeURIComponent(parsed.hostname || '');
+        const pathPart = decodeURIComponent((parsed.pathname || '').replace(/^\/+/, ''));
+        if ((hostPart === 'sala' || hostPart === 'join') && pathPart) {
+          roomId = pathPart.split('/')[0];
+        } else if (pathPart && !hostPart) {
+          roomId = pathPart.split('/')[0];
+        } else if (hostPart && hostPart !== 'sala' && hostPart !== 'join') {
+          roomId = hostPart;
+        }
+      }
+      roomId = String(roomId || '').trim();
+      if (!roomId) return null;
+      const privParam = parsed.searchParams.get('priv');
+      return { roomId, isPrivate: privParam === '1' || privParam === 'true' };
+    }
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const roomId = String(parsed.searchParams.get('sala') || '').trim();
+      if (!roomId) return null;
+      const privParam = parsed.searchParams.get('priv');
+      return { roomId, isPrivate: privParam === '1' || privParam === 'true' };
+    }
+  } catch (e) {}
+  return null;
+}
+
+function findRawInviteArg(argv) {
+  if (!Array.isArray(argv)) return null;
+  for (const arg of argv) {
+    if (typeof arg === 'string' && (/^sussurro:\/\//i.test(arg.trim()) || /[?&]sala=/i.test(arg))) {
+      if (parseInviteUrl(arg)) return arg.trim();
+    }
+  }
+  return null;
+}
+
+function findInviteInArgv(argv) {
+  const raw = findRawInviteArg(argv);
+  return raw ? parseInviteUrl(raw) : null;
+}
+
+pendingDeepLinkInvite = findInviteInArgv(process.argv);
+
+function dispatchOrQueueInvite(invite) {
+  if (!invite || !invite.roomId) return;
+  pendingDeepLinkInvite = invite;
+  if (mainWindow && !mainWindow.isDestroyed() && rendererInviteReady) {
+    try {
+      mainWindow.webContents.send('app-invite-join', invite);
+      pendingDeepLinkInvite = null;
+    } catch (e) {}
+  }
+}
 
 // Estado de ciclo de vida e bandeja do sistema
 let isQuitting = false;
 let minimizeToTray = true; // Ativado por padrão (pode ser alternado na aba Geral das Configurações)
 let tray = null;
+let trayMenuWindow = null;
+let trayMenuReadyPromise = null;
+let trayMenuShownAt = 0;
+let lastTrayRightClickAt = 0;
+let trayAudioState = { muted: false, deafened: false };
 let powerSaveBlockerId = null;
 
 
@@ -126,7 +194,7 @@ function bringMainWindowToFront() {
   }
 }
 
-function notifyExistingPipeInstance() {
+function notifyExistingPipeInstance(rawInviteArg = null) {
   if (process.platform !== 'win32') return Promise.resolve(false);
   return new Promise((resolve) => {
     let settled = false;
@@ -143,7 +211,10 @@ function notifyExistingPipeInstance() {
     }, 350);
 
     client.on('connect', () => {
-      try { client.write('SHOW\n'); } catch (e) {}
+      try {
+        const msg = rawInviteArg ? `SHOW|${rawInviteArg}\n` : 'SHOW\n';
+        client.write(msg);
+      } catch (e) {}
       setTimeout(() => {
         try { client.end(); } catch (e) {}
         done(true);
@@ -162,7 +233,14 @@ function startInstancePipeServer() {
   try {
     instancePipeServer = net.createServer((socket) => {
       socket.on('data', (chunk) => {
-        if (String(chunk || '').includes('SHOW')) {
+        const text = String(chunk || '').trim();
+        if (text.includes('SHOW')) {
+          const pipeIdx = text.indexOf('|');
+          if (pipeIdx !== -1) {
+            const rawUrl = text.slice(pipeIdx + 1).trim();
+            const invite = parseInviteUrl(rawUrl);
+            if (invite) dispatchOrQueueInvite(invite);
+          }
           bringMainWindowToFront();
           try { socket.write('OK\n'); } catch (e) {}
         }
@@ -306,6 +384,10 @@ function createWindow() {
     }
   });
 
+  mainWindow.webContents.on('did-start-loading', () => {
+    rendererInviteReady = false;
+  });
+
   mainWindow.on('close', (event) => {
     if (!isQuitting && minimizeToTray) {
       event.preventDefault();
@@ -315,8 +397,252 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    rendererInviteReady = false;
     mainWindow = null;
+    if (isQuitting || !minimizeToTray) {
+      destroyTrayMenuWindow();
+    }
   });
+}
+
+const TRAY_MENU_WIDTH = 236;
+const TRAY_MENU_HEIGHT = 148;
+
+function getTrayMenuHtml() {
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 4px; width: 100%; height: 100%;
+    overflow: hidden; background: transparent;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  .menu {
+    width: 100%; height: 100%;
+    background: #1e1f22;
+    border: 1px solid #3f4147;
+    border-radius: 10px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  }
+  button.item {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: #f2f3f5;
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    outline: none;
+    white-space: nowrap;
+  }
+  button.item:hover, button.item:focus-visible {
+    background: #5865f2;
+    color: #ffffff;
+  }
+  button.item.danger {
+    color: #f38b8d;
+  }
+  button.item.danger:hover, button.item.danger:focus-visible {
+    background: #da373c;
+    color: #ffffff;
+  }
+  .sep {
+    height: 1px;
+    background: #35373c;
+    margin: 2px 6px;
+  }
+</style>
+</head>
+<body oncontextmenu="return false">
+  <div class="menu" role="menu">
+    <button type="button" class="item" data-action="open"><span>🪟</span><span>Abrir Sussurro RPG</span></button>
+    <button type="button" class="item" id="btn-tray-mute" data-action="toggle-mute"><span id="mute-ico">🔇</span><span id="mute-lbl">Silenciar Microfone</span></button>
+    <div class="sep"></div>
+    <button type="button" class="item danger" data-action="quit"><span>✕</span><span>Sair do Sussurro RPG</span></button>
+  </div>
+  <script>
+    window.__setTrayAudioState = function(st) {
+      var muted = !!(st && st.muted);
+      var ico = document.getElementById('mute-ico');
+      var lbl = document.getElementById('mute-lbl');
+      if (ico) ico.textContent = muted ? '🎙️' : '🔇';
+      if (lbl) lbl.textContent = muted ? 'Ativar Microfone' : 'Silenciar Microfone';
+    };
+    document.querySelectorAll('button[data-action]').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        var act = btn.getAttribute('data-action');
+        if (window.electronAPI && typeof window.electronAPI.trayMenuAction === 'function') {
+          window.electronAPI.trayMenuAction(act);
+        }
+      });
+    });
+    window.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && window.electronAPI && typeof window.electronAPI.trayMenuAction === 'function') {
+        window.electronAPI.trayMenuAction('close');
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function buildFallbackTrayMenu() {
+  return Menu.buildFromTemplate([
+    {
+      label: 'Abrir Sussurro RPG',
+      click: () => {
+        bringMainWindowToFront();
+      }
+    },
+    {
+      label: trayAudioState.muted ? 'Ativar Microfone' : 'Silenciar Microfone',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('global-hotkey-action', { type: 'toggle-mute', source: 'tray' });
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Sair do Sussurro RPG',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      }
+    }
+  ]);
+}
+
+function ensureTrayMenuWindow() {
+  if (trayMenuWindow && !trayMenuWindow.isDestroyed()) {
+    return trayMenuReadyPromise || Promise.resolve(trayMenuWindow);
+  }
+
+  const preloadPath = fs.existsSync(path.join(__dirname, 'preload.cjs'))
+    ? path.join(__dirname, 'preload.cjs')
+    : path.join(__dirname, 'preload.js');
+
+  trayMenuWindow = new BrowserWindow({
+    width: TRAY_MENU_WIDTH,
+    height: TRAY_MENU_HEIGHT,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    type: 'toolbar',
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false
+    }
+  });
+
+  trayMenuWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  trayMenuWindow.on('blur', () => {
+    if (Date.now() - trayMenuShownAt > 120) {
+      hideTrayMenuWindow();
+    }
+  });
+
+  trayMenuWindow.on('closed', () => {
+    trayMenuWindow = null;
+    trayMenuReadyPromise = null;
+  });
+
+  const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(getTrayMenuHtml())}`;
+  trayMenuReadyPromise = new Promise((resolve) => {
+    if (!trayMenuWindow || trayMenuWindow.isDestroyed()) return resolve(null);
+    const finish = () => resolve(trayMenuWindow);
+    trayMenuWindow.webContents.once('did-finish-load', finish);
+    trayMenuWindow.loadURL(dataUrl).catch(() => finish());
+  });
+
+  return trayMenuReadyPromise;
+}
+
+function hideTrayMenuWindow() {
+  if (trayMenuWindow && !trayMenuWindow.isDestroyed() && trayMenuWindow.isVisible()) {
+    trayMenuWindow.hide();
+  }
+}
+
+function destroyTrayMenuWindow() {
+  if (trayMenuWindow && !trayMenuWindow.isDestroyed()) {
+    try { trayMenuWindow.destroy(); } catch (e) {}
+  }
+  trayMenuWindow = null;
+  trayMenuReadyPromise = null;
+}
+
+async function showTrayMenuAtCursor() {
+  const now = Date.now();
+  if (now - lastTrayRightClickAt < 150) return;
+  lastTrayRightClickAt = now;
+
+  try {
+    const win = await ensureTrayMenuWindow();
+    if (!win || win.isDestroyed()) {
+      if (tray) tray.popUpContextMenu(buildFallbackTrayMenu());
+      return;
+    }
+
+    const cursor = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cursor);
+    const bounds = display.bounds;
+
+    let x = cursor.x - 12;
+    let y = (cursor.y - TRAY_MENU_HEIGHT >= bounds.y + 4)
+      ? (cursor.y - TRAY_MENU_HEIGHT - 2)
+      : (cursor.y + 4);
+
+    x = Math.max(bounds.x + 4, Math.min(x, bounds.x + bounds.width - TRAY_MENU_WIDTH - 4));
+    y = Math.max(bounds.y + 4, Math.min(y, bounds.y + bounds.height - TRAY_MENU_HEIGHT - 4));
+
+    try {
+      await win.webContents.executeJavaScript(`window.__setTrayAudioState && window.__setTrayAudioState(${JSON.stringify(trayAudioState)})`);
+    } catch (e) {}
+
+    if (win.isDestroyed()) return;
+    win.setBounds({
+      x: Math.round(x),
+      y: Math.round(y),
+      width: TRAY_MENU_WIDTH,
+      height: TRAY_MENU_HEIGHT
+    });
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.show();
+    win.moveTop();
+    win.focus();
+    trayMenuShownAt = Date.now();
+  } catch (err) {
+    console.warn('[Tray] Falha ao abrir menu rápido customizado, usando fallback:', err);
+    if (tray) tray.popUpContextMenu(buildFallbackTrayMenu());
+  }
 }
 
 function createTray(iconPath) {
@@ -331,38 +657,24 @@ function createTray(iconPath) {
     tray = new Tray(trayIcon);
     tray.setToolTip('Sussurro RPG');
 
-    const contextMenu = Menu.buildFromTemplate([
-      {
-        label: 'Abrir Sussurro RPG',
-        click: () => {
-          bringMainWindowToFront();
-        }
-      },
-      {
-        label: 'Silenciar Microfone',
-        click: () => {
-          if (mainWindow) {
-            mainWindow.webContents.send('global-hotkey-action', 'toggle-mute');
-          }
-        }
-      },
-      { type: 'separator' },
-      {
-        label: 'Sair do Sussurro RPG',
-        click: () => {
-          isQuitting = true;
-          app.quit();
-        }
-      }
-    ]);
-
-    tray.setContextMenu(contextMenu);
+    if (process.platform === 'win32') {
+      // No Windows, tray.setContextMenu usa TrackPopupMenu nativo que frequentemente falha ou abre atrás de jogos em tela cheia.
+      // Pré-carrega uma janela flutuante leve (screen-saver Z-order) aberta no 'right-click'.
+      ensureTrayMenuWindow().catch(() => {});
+      tray.on('right-click', () => {
+        showTrayMenuAtCursor();
+      });
+    } else {
+      tray.setContextMenu(buildFallbackTrayMenu());
+    }
 
     tray.on('click', () => {
+      hideTrayMenuWindow();
       bringMainWindowToFront();
     });
 
     tray.on('double-click', () => {
+      hideTrayMenuWindow();
       bringMainWindowToFront();
     });
   } catch (err) {
@@ -371,7 +683,11 @@ function createTray(iconPath) {
 }
 
 if (gotSingleInstanceLock) {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine) => {
+    const invite = findInviteInArgv(commandLine);
+    if (invite) {
+      dispatchOrQueueInvite(invite);
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       bringMainWindowToFront();
     } else if (app.isReady()) {
@@ -379,9 +695,35 @@ if (gotSingleInstanceLock) {
     }
   });
 
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    const invite = parseInviteUrl(url);
+    if (invite) {
+      dispatchOrQueueInvite(invite);
+    }
+    bringMainWindowToFront();
+  });
+
+  ipcMain.handle('consume-pending-invite', () => {
+    rendererInviteReady = true;
+    const inv = pendingDeepLinkInvite;
+    pendingDeepLinkInvite = null;
+    return inv;
+  });
+
   // Inicialização da aplicação
   app.whenReady().then(async () => {
-    const notifiedOther = await notifyExistingPipeInstance();
+    try {
+      if (process.defaultApp && process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient('sussurro', process.execPath, [path.resolve(process.argv[1])]);
+      } else {
+        app.setAsDefaultProtocolClient('sussurro');
+      }
+    } catch (e) {
+      console.warn('[Protocol] Erro ao registrar protocolo sussurro://:', e.message);
+    }
+
+    const notifiedOther = await notifyExistingPipeInstance(findRawInviteArg(process.argv));
     if (notifiedOther) {
       isQuitting = true;
       app.quit();
@@ -492,7 +834,7 @@ if (gotSingleInstanceLock) {
   }
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
+      if (!mainWindow || mainWindow.isDestroyed()) {
         createWindow();
       } else {
         bringMainWindowToFront();
@@ -503,6 +845,7 @@ if (gotSingleInstanceLock) {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  destroyTrayMenuWindow();
 });
 
 app.on('window-all-closed', () => {
@@ -510,6 +853,30 @@ app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
       app.quit();
     }
+  }
+});
+
+ipcMain.on('set-tray-audio-state', (_event, payload) => {
+  trayAudioState = {
+    muted: !!(payload && payload.muted),
+    deafened: !!(payload && payload.deafened)
+  };
+  if (process.platform !== 'win32' && tray) {
+    tray.setContextMenu(buildFallbackTrayMenu());
+  }
+});
+
+ipcMain.on('tray-menu-action', (_event, action) => {
+  hideTrayMenuWindow();
+  if (action === 'open') {
+    bringMainWindowToFront();
+  } else if (action === 'toggle-mute') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('global-hotkey-action', { type: 'toggle-mute', source: 'tray' });
+    }
+  } else if (action === 'quit') {
+    isQuitting = true;
+    app.quit();
   }
 });
 
@@ -1097,6 +1464,10 @@ function handleGlobalKeyDown(e) {
   const keyName = resolveUiohookKeyName(e);
   if (!keyName) return;
 
+  if (keyName === 'escape' && trayMenuWindow && !trayMenuWindow.isDestroyed() && trayMenuWindow.isVisible()) {
+    hideTrayMenuWindow();
+  }
+
   if (isRecordingHotkey) {
     try {
       if (keyName === 'escape') {
@@ -1168,6 +1539,23 @@ ipcMain.on('stop-recording-hotkey', () => {
 });
 
 function handleGlobalMouseDown(e) {
+  if (trayMenuWindow && !trayMenuWindow.isDestroyed() && trayMenuWindow.isVisible() && Date.now() - trayMenuShownAt > 180) {
+    try {
+      const bounds = trayMenuWindow.getBounds();
+      let pt = { x: e.x, y: e.y };
+      if (process.platform === 'win32' && typeof screen.screenToDipPoint === 'function') {
+        pt = screen.screenToDipPoint({ x: Math.round(e.x), y: Math.round(e.y) });
+      }
+      const inside = pt.x >= bounds.x && pt.x <= bounds.x + bounds.width &&
+        pt.y >= bounds.y && pt.y <= bounds.y + bounds.height;
+      if (!inside) {
+        hideTrayMenuWindow();
+      }
+    } catch (err) {
+      hideTrayMenuWindow();
+    }
+  }
+
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
   // Se o usuário estiver ativamente gravando novo atalho no modal, repassa botões extras
@@ -1325,6 +1713,7 @@ ipcMain.on('unregister-global-hotkey', () => {
 });
 
 app.on('will-quit', () => {
+  destroyTrayMenuWindow();
   unregisterActiveHotkey();
   globalShortcut.unregisterAll();
   if (instancePipeServer) {

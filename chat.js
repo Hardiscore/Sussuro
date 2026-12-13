@@ -12,8 +12,17 @@
 import { ref, set, remove, onChildAdded } from './firebase-config.js';
 
 const MAX_FILE_BYTES = 200 * 1024 * 1024; // 200 MB por arquivo (limite prático: memória de quem baixa)
-const CHUNK_BYTES = 12 * 1024;           // tamanho de cada pedaço (antes do base64)
+const MAX_RELAY_BYTES = 15 * 1024 * 1024; // 15 MB via relay de sinalização se o DataChannel P2P estiver bloqueado
+const CHUNK_BYTES = 12 * 1024;           // tamanho de cada pedaço no DataChannel (antes do base64)
+const RELAY_CHUNK_BYTES = 48 * 1024;     // pedaço maior no fallback de sinalização (~64 KB em base64)
+const RELAY_CONCURRENCY = 3;
 const BUFFER_HIGH = 1024 * 1024;         // pausa o envio se o canal tiver >1MB pendente
+const TRANSFER_IDLE_TIMEOUT_MS = 18000;  // evita barra travada se o envio cair no meio
+
+function isImageMeta(mime, name) {
+  return /^image\/(png|jpe?g|gif|webp|bmp|avif)$/i.test(mime || '') ||
+    /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name || '');
+}
 
 const CSS = `
 #chat-toggle-btn { position: relative; }
@@ -91,7 +100,9 @@ export class RoomChat {
   constructor(getWebrtc) {
     this.getWebrtc = getWebrtc;
     this.sentFiles = new Map();     // fileId -> File
-    this.incoming = new Map();      // `${peerId}:${fileId}` -> { parts, got, total, ui }
+    this.incoming = new Map();      // fileId -> { fileId, targetPeerId, parts, got, total, ui, idleTimer }
+    this.activeUploads = new Map(); // `${peerId}:${fileId}` -> token
+    this.objectUrls = new Set();
     this.unread = 0;
     this.built = false;
     this.db = null;
@@ -389,7 +400,7 @@ export class RoomChat {
   }
 
   async makeThumb(file) {
-    if (!/^image\/(png|jpe?g|gif|webp|bmp)$/.test(file.type || '')) return null;
+    if (!isImageMeta(file.type, file.name)) return null;
     try {
       const bmp = await createImageBitmap(file);
       const scale = Math.min(1, 240 / Math.max(bmp.width, bmp.height));
@@ -475,6 +486,24 @@ export class RoomChat {
     return true;
   }
 
+  resolveTargetPeerId(peerId, senderName = null) {
+    const rtc = this.getWebrtc();
+    if (!rtc) return null;
+    if (typeof rtc.resolveActivePeerId === 'function') {
+      return rtc.resolveActivePeerId(peerId, senderName);
+    }
+    return rtc.peers && rtc.peers.has(peerId) ? peerId : null;
+  }
+
+  isPeerStillInRoom(peerId) {
+    const rtc = this.getWebrtc();
+    if (!rtc || !peerId) return false;
+    return !!(
+      (rtc.peers && rtc.peers.has(peerId)) ||
+      (rtc.roomRoster && rtc.roomRoster.has(peerId))
+    );
+  }
+
   sendTo(peerId, obj) {
     const rtc = this.getWebrtc();
     const peer = rtc && rtc.peers && rtc.peers.get(peerId);
@@ -484,9 +513,28 @@ export class RoomChat {
     return dc;
   }
 
+  async sendControl(peerId, obj) {
+    if (this.sendTo(peerId, obj)) return true;
+    const rtc = this.getWebrtc();
+    if (rtc && typeof rtc.sendDirectSignalAction === 'function') {
+      return await rtc.sendDirectSignalAction(peerId, obj);
+    }
+    return false;
+  }
+
+  armIncomingTimeout(fileId) {
+    const st = this.incoming.get(fileId);
+    if (!st) return;
+    if (st.idleTimer) clearTimeout(st.idleTimer);
+    st.idleTimer = setTimeout(() => {
+      const cur = this.incoming.get(fileId);
+      if (!cur || cur !== st) return;
+      this.failIncoming(cur.targetPeerId, fileId, 'Tempo esgotado ao baixar do remetente. Tente novamente.');
+    }, TRANSFER_IDLE_TIMEOUT_MS);
+  }
+
   showOffer(peerId, data, mine, quiet) {
-    const key = `${peerId}:${data.fileId}`;
-    const isImage = /^image\/(png|jpe?g|gif|webp|bmp)$/.test(data.mime || '');
+    const isImage = isImageMeta(data.mime, data.name);
     const box = document.createElement('div');
     box.className = 'chat-file';
     const name = document.createElement('div');
@@ -497,7 +545,7 @@ export class RoomChat {
     size.textContent = fmtSize(Number(data.size) || 0) + (mine ? ' · disponível enquanto você estiver na sala' : '');
     box.append(name, size);
 
-    const ui = { box, meta: data, url: null, thumb: null };
+    const ui = { box, meta: data, url: null, localUrl: null, thumb: null };
     // Miniatura (vem junto do aviso, sem precisar baixar o arquivo)
     if (isImage && typeof data.thumb === 'string' && data.thumb.startsWith('data:image/')) {
       const th = document.createElement('img');
@@ -523,22 +571,71 @@ export class RoomChat {
       if (ui.thumb) {
         ui.thumb.addEventListener('click', () => {
           const f = this.sentFiles.get(data.fileId);
-          if (f) this.openLightbox(URL.createObjectURL(f), data.name);
+          if (f) {
+            if (!ui.localUrl) {
+              ui.localUrl = URL.createObjectURL(f);
+              this.objectUrls.add(ui.localUrl);
+            }
+            this.openLightbox(ui.localUrl, data.name);
+          } else if (data.thumb) {
+            this.openLightbox(data.thumb, data.name);
+          }
         });
       }
     } else {
       btn.textContent = isImage ? 'Baixar imagem' : 'Baixar';
-      const start = (openAfter) => {
+      const start = async (openAfter) => {
         if (ui.url) { if (openAfter) this.openLightbox(ui.url, data.name); return; }
-        if (this.incoming.has(key)) { ui.openAfter = ui.openAfter || openAfter; return; }
-        btn.disabled = true;
-        btn.textContent = 'Baixando...';
-        bar.style.display = 'block';
-        ui.openAfter = !!openAfter;
-        this.incoming.set(key, { parts: [], got: 0, total: null, ui });
-        if (!this.sendTo(peerId, { type: 'chat-file-request', fileId: data.fileId })) {
+        const existing = this.incoming.get(data.fileId);
+        if (existing) { ui.openAfter = ui.openAfter || openAfter; return; }
+
+        const targetPeerId = this.resolveTargetPeerId(peerId, data.senderName);
+        if (!targetPeerId) {
           this.failIncoming(peerId, data.fileId, 'Não foi possível falar com o remetente (ele saiu da sala?).');
+          return;
         }
+
+        btn.disabled = true;
+        btn.textContent = 'Conectando...';
+        bar.style.display = 'block';
+        const fill = bar.querySelector('i');
+        if (fill) fill.style.width = '0%';
+        ui.openAfter = !!openAfter;
+
+        const st = { fileId: data.fileId, targetPeerId, parts: [], got: 0, total: null, ui, idleTimer: null };
+        this.incoming.set(data.fileId, st);
+        this.armIncomingTimeout(data.fileId);
+
+        const reqPayload = { type: 'chat-file-request', fileId: data.fileId };
+        if (this.sendTo(targetPeerId, reqPayload)) {
+          btn.textContent = 'Baixando...';
+          return;
+        }
+
+        const rtc = this.getWebrtc();
+        const dcPromise = (rtc && typeof rtc.ensurePeerDataChannel === 'function')
+          ? rtc.ensurePeerDataChannel(targetPeerId, 4000).catch(() => null)
+          : Promise.resolve(null);
+
+        const signaled = (rtc && typeof rtc.sendDirectSignalAction === 'function')
+          ? await rtc.sendDirectSignalAction(targetPeerId, reqPayload)
+          : false;
+
+        if (!this.incoming.has(data.fileId)) return;
+
+        if (signaled) {
+          btn.textContent = 'Baixando...';
+          return;
+        }
+
+        const dc = await dcPromise;
+        if (!this.incoming.has(data.fileId)) return;
+        if (dc && this.sendTo(targetPeerId, reqPayload)) {
+          btn.textContent = 'Baixando...';
+          return;
+        }
+
+        this.failIncoming(targetPeerId, data.fileId, 'Não foi possível falar com o remetente.');
       };
       btn.addEventListener('click', () => start(isImage));
       if (ui.thumb) ui.thumb.addEventListener('click', () => start(true));
@@ -548,64 +645,143 @@ export class RoomChat {
   }
 
   async streamFile(peerId, fileId) {
+    const uploadKey = `${peerId}:${fileId}`;
+    const token = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    this.activeUploads.set(uploadKey, token);
+
     const file = this.sentFiles.get(fileId);
     if (!file) {
-      this.sendTo(peerId, { type: 'chat-file-error', fileId, reason: 'O arquivo não está mais disponível.' });
+      await this.sendControl(peerId, { type: 'chat-file-error', fileId, reason: 'O arquivo não está mais disponível.' });
       return;
     }
-    const total = Math.ceil(file.size / CHUNK_BYTES) || 1;
-    for (let seq = 0; seq < total; seq++) {
-      const rtc = this.getWebrtc();
+
+    const rtc = this.getWebrtc();
+    let dc = this.sendTo ? (() => {
       const peer = rtc && rtc.peers && rtc.peers.get(peerId);
-      const dc = peer && peer.dataChannel;
-      if (!dc || dc.readyState !== 'open') return; // destinatário saiu
-      if (dc.bufferedAmount > BUFFER_HIGH) {
-        await new Promise((resolve) => {
-          dc.bufferedAmountLowThreshold = BUFFER_HIGH / 2;
-          const done = () => { dc.removeEventListener('bufferedamountlow', done); resolve(); };
-          dc.addEventListener('bufferedamountlow', done);
-          setTimeout(done, 2000);
-        });
+      return peer && peer.dataChannel && peer.dataChannel.readyState === 'open' ? peer.dataChannel : null;
+    })() : null;
+
+    if (!dc && rtc && typeof rtc.ensurePeerDataChannel === 'function') {
+      dc = await rtc.ensurePeerDataChannel(peerId, 3500);
+    }
+    if (this.activeUploads.get(uploadKey) !== token) return;
+
+    // Caminho principal: DataChannel P2P direto (suporta até 200 MB)
+    if (dc && dc.readyState === 'open') {
+      const total = Math.ceil(file.size / CHUNK_BYTES) || 1;
+      for (let seq = 0; seq < total; seq++) {
+        if (this.activeUploads.get(uploadKey) !== token) return;
+        const curRtc = this.getWebrtc();
+        const peer = curRtc && curRtc.peers && curRtc.peers.get(peerId);
+        const curDc = peer && peer.dataChannel;
+        if (!curDc || curDc.readyState !== 'open') {
+          if (this.isPeerStillInRoom(peerId)) {
+            await this.sendControl(peerId, { type: 'chat-file-error', fileId, reason: 'A conexão direta oscilou durante o envio. Clique em Tentar de novo.' });
+          }
+          return;
+        }
+        if (curDc.bufferedAmount > BUFFER_HIGH) {
+          await new Promise((resolve) => {
+            curDc.bufferedAmountLowThreshold = BUFFER_HIGH / 2;
+            const done = () => { curDc.removeEventListener('bufferedamountlow', done); resolve(); };
+            curDc.addEventListener('bufferedamountlow', done);
+            setTimeout(done, 2000);
+          });
+        }
+        const buf = await file.slice(seq * CHUNK_BYTES, (seq + 1) * CHUNK_BYTES).arrayBuffer();
+        if (this.activeUploads.get(uploadKey) !== token) return;
+        try {
+          curDc.send(JSON.stringify({ type: 'chat-file-chunk', fileId, seq, total, d: b64FromBytes(new Uint8Array(buf)) }));
+        } catch (e) {
+          if (this.isPeerStillInRoom(peerId)) {
+            await this.sendControl(peerId, { type: 'chat-file-error', fileId, reason: 'Falha no envio pelo canal direto. Clique em Tentar de novo.' });
+          }
+          return;
+        }
       }
-      const buf = await file.slice(seq * CHUNK_BYTES, (seq + 1) * CHUNK_BYTES).arrayBuffer();
-      try {
-        dc.send(JSON.stringify({ type: 'chat-file-chunk', fileId, seq, total, d: b64FromBytes(new Uint8Array(buf)) }));
-      } catch (e) { return; }
+      return;
+    }
+
+    // Fallback via sinalização quando o DataChannel P2P está bloqueado (NAT restrito / CGNAT)
+    if (!rtc || typeof rtc.sendDirectSignalAction !== 'function') return;
+    if (file.size > MAX_RELAY_BYTES) {
+      await this.sendControl(peerId, {
+        type: 'chat-file-error',
+        fileId,
+        reason: `Sem canal P2P direto para arquivo acima de ${fmtSize(MAX_RELAY_BYTES)}.`
+      });
+      return;
+    }
+
+    const total = Math.ceil(file.size / RELAY_CHUNK_BYTES) || 1;
+    for (let base = 0; base < total; base += RELAY_CONCURRENCY) {
+      if (this.activeUploads.get(uploadKey) !== token || !this.isPeerStillInRoom(peerId)) return;
+      const batch = [];
+      for (let i = 0; i < RELAY_CONCURRENCY && base + i < total; i++) {
+        const seq = base + i;
+        batch.push((async () => {
+          const buf = await file.slice(seq * RELAY_CHUNK_BYTES, (seq + 1) * RELAY_CHUNK_BYTES).arrayBuffer();
+          if (this.activeUploads.get(uploadKey) !== token) return false;
+          return await rtc.sendDirectSignalAction(peerId, {
+            type: 'chat-file-chunk',
+            fileId,
+            seq,
+            total,
+            d: b64FromBytes(new Uint8Array(buf))
+          });
+        })());
+      }
+      const results = await Promise.all(batch);
+      if (results.some((ok) => ok === false)) {
+        if (this.isPeerStillInRoom(peerId)) {
+          await this.sendControl(peerId, { type: 'chat-file-error', fileId, reason: 'Falha ao enviar partes do arquivo. Clique em Tentar de novo.' });
+        }
+        return;
+      }
     }
   }
 
   receiveChunk(peerId, data) {
-    const key = `${peerId}:${data.fileId}`;
-    const st = this.incoming.get(key);
+    const st = this.incoming.get(data.fileId);
     if (!st) return; // ninguém pediu esse arquivo
-    st.total = data.total;
-    st.parts[data.seq] = bytesFromB64(data.d);
-    st.got++;
+    const seq = Number(data.seq);
+    const total = Number(data.total);
+    if (!Number.isInteger(seq) || seq < 0 || !Number.isInteger(total) || total <= 0 || seq >= total) return;
+    this.armIncomingTimeout(data.fileId);
+    st.total = total;
+    if (!st.parts[seq]) {
+      st.parts[seq] = bytesFromB64(data.d);
+      st.got++;
+    }
     const pct = Math.min(100, Math.round((st.got / st.total) * 100));
     const fill = st.ui.bar.querySelector('i');
     if (fill) fill.style.width = pct + '%';
     st.ui.btn.textContent = `Baixando... ${pct}%`;
-    if (st.got >= st.total) this.finishIncoming(key, st);
+    if (st.got >= st.total) this.finishIncoming(data.fileId, st);
   }
 
-  finishIncoming(key, st) {
-    this.incoming.delete(key);
+  finishIncoming(fileId, st) {
+    if (st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
+    this.incoming.delete(fileId);
     const meta = st.ui.meta;
     const blob = new Blob(st.parts, { type: meta.mime || 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
+    this.objectUrls.add(url);
     st.ui.url = url;
     st.ui.bar.style.display = 'none';
     st.ui.btn.remove();
-    const isImage = /^image\/(png|jpe?g|gif|webp|bmp)$/.test(meta.mime || '');
+    const isImage = isImageMeta(meta.mime, meta.name);
     if (isImage && !st.ui.thumb) {
       const img = document.createElement('img');
       img.className = 'chat-thumb';
       img.src = url;
+      img.alt = String(meta.name || '');
+      img.title = 'Clique para abrir';
       img.addEventListener('click', () => this.openLightbox(url, meta.name));
       st.ui.box.appendChild(img);
+      st.ui.thumb = img;
     } else if (st.ui.thumb) {
-      st.ui.thumb.src = url; // troca a miniatura pela imagem completa
-      st.ui.thumb.addEventListener('click', () => this.openLightbox(url, meta.name));
+      st.ui.thumb.src = url; // troca a miniatura pela imagem completa (clique já usa start(true) -> openLightbox)
     }
     const a = document.createElement('a');
     a.className = 'chat-dl';
@@ -618,9 +794,9 @@ export class RoomChat {
   }
 
   failIncoming(peerId, fileId, reason) {
-    const key = `${peerId}:${fileId}`;
-    const st = this.incoming.get(key);
-    this.incoming.delete(key);
+    const st = this.incoming.get(fileId);
+    if (st?.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
+    this.incoming.delete(fileId);
     if (st) {
       st.ui.bar.style.display = 'none';
       st.ui.btn.disabled = false;
@@ -629,10 +805,18 @@ export class RoomChat {
     this.addEntry({ system: true, text: reason });
   }
 
-  /** Quando um participante sai, cancela downloads em andamento dele. */
+  /** Quando um participante sai, cancela downloads em andamento dele (se não houver outro peer com o mesmo nome). */
   peerLeft(peerId) {
-    for (const key of Array.from(this.incoming.keys())) {
-      if (key.startsWith(peerId + ':')) this.failIncoming(peerId, key.slice(peerId.length + 1), 'O remetente saiu da sala durante o download.');
+    for (const [key] of Array.from(this.activeUploads.entries())) {
+      if (key.startsWith(peerId + ':')) this.activeUploads.delete(key);
+    }
+    for (const [fileId, st] of Array.from(this.incoming.entries())) {
+      if (st.targetPeerId === peerId) {
+        const alt = this.resolveTargetPeerId(null, st.ui.meta?.senderName);
+        if (!alt) {
+          this.failIncoming(peerId, fileId, 'O remetente saiu da sala durante o download.');
+        }
+      }
     }
   }
 
@@ -641,7 +825,15 @@ export class RoomChat {
     this.detach();
     this.seen.clear();
     this.sentFiles.clear();
+    this.activeUploads.clear();
+    for (const st of this.incoming.values()) {
+      if (st?.idleTimer) clearTimeout(st.idleTimer);
+    }
     this.incoming.clear();
+    for (const url of this.objectUrls) {
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }
+    this.objectUrls.clear();
     this.unread = 0;
     this.updateBadge();
     const l = this.list;

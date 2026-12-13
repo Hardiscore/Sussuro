@@ -25,6 +25,7 @@ interface Room {
   peers: Map<string, RoomPeer>;
   requiredVersion?: string;
   diceBlockedForAll?: boolean;
+  isPrivate?: boolean;
 }
 
 const rooms = new Map<string, Room>();
@@ -271,7 +272,7 @@ async function startServer() {
         if (data && data.version) return String(data.version).trim();
       }
     } catch (e) {}
-    return "1.2.9";
+    return "1.2.10";
   }
 
   // API de Saúde e Versão (Usada pelo Auto-Updater do PWA)
@@ -312,7 +313,7 @@ async function startServer() {
   // 1. Entrar na sala de RPG
   app.post("/api/rooms/:roomId/join", (req: Request, res: Response) => {
     const { roomId } = req.params;
-    const { peerId, userInfo } = req.body;
+    const { peerId, userInfo, isPrivate } = req.body;
 
     if (!peerId) {
       return res.status(400).json({ error: "peerId é obrigatório" });
@@ -334,6 +335,7 @@ async function startServer() {
 
     if (room.peers.size === 0) {
       room.requiredVersion = clientVersion;
+      room.isPrivate = !!(isPrivate || userInfo?.roomPrivate);
     }
 
     const existingPeers = Array.from(room.peers.values())
@@ -369,6 +371,7 @@ async function startServer() {
       roomId: room.id,
       requiredVersion: room.requiredVersion,
       diceBlockedForAll: !!room.diceBlockedForAll,
+      isPrivate: !!room.isPrivate,
       peers: existingPeers
     });
   });
