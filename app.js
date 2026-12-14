@@ -3031,20 +3031,10 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
           <span class="participant-name" id="name-${peerId}">${escapeHtml(peerInfo.name || 'Aventureiro')}</span>
           <span class="badge-role ${peerInfo.role === 'mestre' ? 'mestre' : 'jogador'}">${peerInfo.role === 'mestre' ? 'Mestre' : 'Jogador'}</span>
           <span class="tile-live-badge ${peerInfo.isScreenSharing ? '' : 'hidden'}" id="badge-live-${peerId}">AO VIVO</span>
-          <span class="tile-stream-muted-badge ${state.localStreamMutes[peerId] ? '' : 'hidden'}" id="badge-stream-muted-${peerId}">🔇 Mutado Local</span>
         </div>
         <div class="tile-status-icons">
           <!-- Botão para reabrir transmissão caso o espectador tenha fechado localmente -->
           <button class="tile-stream-reopen-btn hidden" id="btn-stream-reopen-${peerId}" title="Abrir transmissão de tela" type="button">👁️ Ver Tela</button>
-
-          <!-- Botão para Mutar Transmissão Localmente (Apenas para este espectador) -->
-          <button class="tile-stream-mute-btn ${state.localStreamMutes[peerId] ? 'is-muted' : ''} ${peerInfo.isScreenSharing ? '' : 'hidden'}" id="btn-stream-mute-${peerId}" title="Mutar áudio da transmissão apenas para mim" type="button">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-              <line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
-            </svg>
-            <span id="txt-stream-mute-${peerId}">${state.localStreamMutes[peerId] ? 'Transmissão Mutada' : 'Mutar Transmissão'}</span>
-          </button>
 
           <!-- Controle de Volume Individual -->
           <div class="tile-volume-wrapper" id="vol-wrap-${peerId}">
@@ -3129,7 +3119,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       };
     }
 
-    // Eventos para reabrir transmissão fechada localmente e mutar áudio da transmissão
+    // Eventos para reabrir transmissão fechada localmente e mutar áudio da transmissão pelo popover
     const btnStreamReopen = tile.querySelector(`#btn-stream-reopen-${peerId}`);
     if (btnStreamReopen) {
       btnStreamReopen.onclick = (e) => {
@@ -3147,14 +3137,13 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       };
     }
 
-    const btnStreamMute = tile.querySelector(`#btn-stream-mute-${peerId}`);
     const btnPopoverStreamMute = tile.querySelector(`#btn-popover-stream-mute-${peerId}`);
-    const handleStreamMuteClick = (e) => {
-      e.stopPropagation();
-      toggleLocalStreamMute(peerId, peerInfo);
-    };
-    if (btnStreamMute) btnStreamMute.onclick = handleStreamMuteClick;
-    if (btnPopoverStreamMute) btnPopoverStreamMute.onclick = handleStreamMuteClick;
+    if (btnPopoverStreamMute) {
+      btnPopoverStreamMute.onclick = (e) => {
+        e.stopPropagation();
+        toggleLocalStreamMute(peerId, peerInfo);
+      };
+    }
 
     // Eventos exclusivos do Mestre para silenciar/desmutar o jogador
     if (state.userRole === 'mestre') {
@@ -3248,9 +3237,22 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
  * Permite ao espectador mutar a transmissão de outro usuário exclusivamente para si mesmo
  */
 function toggleLocalStreamMute(peerId, peerInfo) {
+  const peerObj = state.webrtc?.peers?.get(peerId);
+  const hasScreenTile = !!document.getElementById(`tile-${peerId}-screen`);
+  const hasLiveRemoteScreen = !!(peerObj?.remoteScreenStream?.getTracks?.().some(t => t.readyState === 'live'));
+  const isActivelySharing = hasScreenTile || !!peerObj?.peerInfo?.isScreenSharing || !!peerInfo?.isScreenSharing || hasLiveRemoteScreen;
+  if (!isActivelySharing) {
+    clearPeerStreamEndedState(peerId);
+    return;
+  }
+
   const isCurrentlyMuted = !!state.localStreamMutes[peerId];
   const nextMuted = !isCurrentlyMuted;
-  state.localStreamMutes[peerId] = nextMuted;
+  if (nextMuted) {
+    state.localStreamMutes[peerId] = true;
+  } else {
+    delete state.localStreamMutes[peerId];
+  }
 
   const tile = document.getElementById(`tile-${peerId}`);
   const screenTile = document.getElementById(`tile-${peerId}-screen`);
@@ -3268,14 +3270,20 @@ function toggleLocalStreamMute(peerId, peerInfo) {
     || 'Jogador';
 
   if (nextMuted) {
-    if (btn) btn.classList.add('is-muted');
-    if (txt) txt.textContent = 'Transmissão Mutada';
+    if (btn) {
+      btn.classList.add('is-muted');
+      btn.title = 'Desmutar áudio da transmissão';
+    }
+    if (txt) txt.textContent = 'Desmutar';
     if (popoverBtn) popoverBtn.textContent = '🔊 Desmutar Transmissão';
     if (badgeMuted) badgeMuted.classList.remove('hidden');
     showLayoutNotification(`🔇 Transmissão de ${escapeHtml(playerName)} mutada apenas para você.`);
   } else {
-    if (btn) btn.classList.remove('is-muted');
-    if (txt) txt.textContent = 'Mutar Transmissão';
+    if (btn) {
+      btn.classList.remove('is-muted');
+      btn.title = 'Mutar áudio da transmissão apenas para mim';
+    }
+    if (txt) txt.textContent = 'Mutar';
     if (popoverBtn) popoverBtn.textContent = '🔇 Mutar Transmissão para Mim';
     if (badgeMuted) badgeMuted.classList.add('hidden');
     showLayoutNotification(`🔊 Transmissão de ${escapeHtml(playerName)} desmutada.`);
@@ -3792,12 +3800,20 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
           <span class="participant-name">🖥️ ${escapeHtml(titleName)}</span>
           <span class="screen-audio-badge" id="badge-audio-screen-${peerId}"></span>
+          ${peerId !== 'local' ? `<span class="tile-stream-muted-badge ${state.localStreamMutes[peerId] ? '' : 'hidden'}" id="badge-stream-muted-${peerId}" title="Áudio da transmissão mutado apenas para você">🔇 Transmissão Mutada</span>` : ''}
           ${peerId === 'local' ? '<span id="screen-viewers-badge" style="font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; background: rgba(0,0,0,0.45); cursor: default;" title="Ninguém assistindo no momento">👁 0</span>' : ''}
         </div>
         <div class="tile-status-icons" style="display: flex; gap: 6px; align-items: center;">
           ${peerId !== 'local' ? `
             <button class="btn btn-unmute-screen hidden" id="btn-unmute-screen-${peerId}" title="Clique para ouvir o áudio transmitido" style="font-size: 11px; padding: 2px 8px; border-radius: 4px; cursor: pointer;" type="button">
               🔊 Ativar Som
+            </button>
+            <button class="tile-stream-mute-btn ${state.localStreamMutes[peerId] ? 'is-muted' : ''}" id="btn-stream-mute-${peerId}" title="${state.localStreamMutes[peerId] ? 'Desmutar áudio da transmissão' : 'Mutar áudio da transmissão apenas para mim'}" type="button">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
+              </svg>
+              <span id="txt-stream-mute-${peerId}">${state.localStreamMutes[peerId] ? 'Desmutar' : 'Mutar'}</span>
             </button>
           ` : ''}
           <div class="tile-volume-wrapper">
@@ -3823,6 +3839,14 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
       updateScreenViewerBadge();
     } else {
       notifyScreenViewing(peerId, true);
+    }
+
+    const btnStreamMute = tile.querySelector(`#btn-stream-mute-${peerId}`);
+    if (btnStreamMute) {
+      btnStreamMute.onclick = (e) => {
+        e.stopPropagation();
+        toggleLocalStreamMute(peerId, peerInfo);
+      };
     }
 
     const btnUnmute = tile.querySelector(`#btn-unmute-screen-${peerId}`);
@@ -3932,12 +3956,26 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
   const audio = tile.querySelector('audio');
   const btnUnmute = tile.querySelector(`#btn-unmute-screen-${peerId}`);
   const btnVolEl = tile.querySelector(`#btn-vol-screen-${peerId}`);
+  const btnStreamMuteEl = tile.querySelector(`#btn-stream-mute-${peerId}`);
+  const txtStreamMuteEl = tile.querySelector(`#txt-stream-mute-${peerId}`);
+  const badgeStreamMutedEl = tile.querySelector(`#badge-stream-muted-${peerId}`);
   const vol = state.peerVolumes[`${peerId}-screen`] !== undefined ? state.peerVolumes[`${peerId}-screen`] : 100;
-  const isMuted = (peerId === 'local' || vol === 0 || !!state.localStreamMutes[peerId]);
+  const isLocallyStreamMuted = !!state.localStreamMutes[peerId];
+  const isMuted = (peerId === 'local' || vol === 0 || isLocallyStreamMuted);
 
   if (btnVolEl) {
     if (isMuted) btnVolEl.classList.add('is-muted');
     else btnVolEl.classList.remove('is-muted');
+  }
+  if (btnStreamMuteEl) {
+    btnStreamMuteEl.classList.toggle('is-muted', isLocallyStreamMuted);
+    btnStreamMuteEl.title = isLocallyStreamMuted ? 'Desmutar áudio da transmissão' : 'Mutar áudio da transmissão apenas para mim';
+  }
+  if (txtStreamMuteEl) {
+    txtStreamMuteEl.textContent = isLocallyStreamMuted ? 'Desmutar' : 'Mutar';
+  }
+  if (badgeStreamMutedEl) {
+    badgeStreamMutedEl.classList.toggle('hidden', !isLocallyStreamMuted);
   }
 
   if (video) {
@@ -3978,11 +4016,35 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
   applyGridLayout(state.currentLayout);
 }
 
+function clearPeerStreamEndedState(peerId) {
+  if (!peerId || peerId === 'local') return;
+  delete state.localStreamMutes[peerId];
+
+  const cached = peerTileCache.get(peerId);
+  if (cached) cached.isScreenSharing = false;
+
+  const liveBadge = document.getElementById(`badge-live-${peerId}`);
+  if (liveBadge) {
+    liveBadge.classList.add('hidden');
+    liveBadge.classList.remove('is-reopenable');
+    liveBadge.removeAttribute('title');
+  }
+  const reopenBtn = document.getElementById(`btn-stream-reopen-${peerId}`);
+  if (reopenBtn) reopenBtn.classList.add('hidden');
+
+  const popoverStreamAction = document.getElementById(`popover-stream-action-${peerId}`);
+  if (popoverStreamAction) popoverStreamAction.classList.add('hidden');
+
+  const popoverStreamMuteBtn = document.getElementById(`btn-popover-stream-mute-${peerId}`);
+  if (popoverStreamMuteBtn) popoverStreamMuteBtn.textContent = '🔇 Mutar Transmissão para Mim';
+}
+
 function removeScreenTile(peerId, options = {}) {
   if (options.userClosed) {
     locallyClosedScreens.set(peerId, getScreenStreamIdentity(peerId));
   } else {
     locallyClosedScreens.delete(peerId);
+    clearPeerStreamEndedState(peerId);
   }
   cleanupRemoteAudioGain(`screen-${peerId}`);
   const tile = document.getElementById(`tile-${peerId}-screen`);
@@ -4139,19 +4201,22 @@ function updatePeerMetadata(peerId, peerInfo) {
     }
   }
 
-  // Indicador de transmissão de tela ao vivo e botão de mutar pelo espectador
+  // Indicador de transmissão de tela ao vivo (card do participante) e ações de transmissão no popover
   const liveBadge = document.getElementById(`badge-live-${peerId}`);
-  const streamMuteBtn = document.getElementById(`btn-stream-mute-${peerId}`);
   const popoverStreamAction = document.getElementById(`popover-stream-action-${peerId}`);
 
   if (peerInfo.isScreenSharing) {
     if (liveBadge) liveBadge.classList.remove('hidden');
-    if (streamMuteBtn) streamMuteBtn.classList.remove('hidden');
     if (popoverStreamAction) popoverStreamAction.classList.remove('hidden');
   } else {
     if (liveBadge) liveBadge.classList.add('hidden');
-    if (streamMuteBtn) streamMuteBtn.classList.add('hidden');
     if (popoverStreamAction) popoverStreamAction.classList.add('hidden');
+    const peerConnData = state.webrtc?.peers?.get(peerId);
+    const hasActiveGrace = !!peerConnData?.screenEndGraceTimer;
+    const hasLiveScreenTrack = !!(peerConnData?.remoteScreenStream?.getVideoTracks?.().some(t => t.readyState === 'live' && !t.muted));
+    if (!hasActiveGrace && !hasLiveScreenTrack) {
+      clearPeerStreamEndedState(peerId);
+    }
   }
   updatePeerScreenReopenUI(peerId);
 
