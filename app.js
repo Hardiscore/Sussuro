@@ -428,7 +428,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '1.2.10';
+export const APP_VERSION = '1.2.11';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -456,13 +456,49 @@ async function fetchLatestGithubReleaseInfo() {
   return { release, latestTag, releaseDate };
 }
 
-async function checkWindowsStoreUpdateOnStartup(installedVersion) {
+async function triggerWindowsStoreUpdateFlow(mode = 'winget', targetVersion = '', auto = false, reopenInTray = undefined) {
+  if (window.electronAPI && typeof window.electronAPI.triggerWindowsStoreUpdate === 'function') {
+    const payload = { mode, targetVersion, auto };
+    if (typeof reopenInTray === 'boolean') payload.reopenInTray = reopenInTray;
+    const res = await window.electronAPI.triggerWindowsStoreUpdate(payload);
+    if (res && res.ok) return true;
+  }
+  openMicrosoftStore(STORE_PDP_URI);
+  return false;
+}
+
+async function checkWindowsStoreUpdateOnStartup(installedVersion, options = {}) {
+  const silentBackgroundOnly = !!(options && options.silentBackgroundOnly);
   try {
     const ghInfo = await fetchLatestGithubReleaseInfo();
     if (!ghInfo || !ghInfo.latestTag) return;
     const baseVersion = installedVersion || APP_VERSION;
     if (compareVersions(ghInfo.latestTag, baseVersion) > 0) {
-      showAppUpdateReadyModal(ghInfo.latestTag, { isStore: true });
+      let hasWinget = false;
+      let canAutoTrigger = false;
+      let isInTray = false;
+      if (window.electronAPI && typeof window.electronAPI.getStoreUpdaterStatus === 'function') {
+        try {
+          const st = await window.electronAPI.getStoreUpdaterStatus(ghInfo.latestTag);
+          hasWinget = !!st?.hasWinget;
+          isInTray = !!st?.isInTray;
+          canAutoTrigger = !!st?.canAutoTrigger && !state.isInCall;
+        } catch (e) {}
+      }
+
+      // Minimizado na bandeja e fora de chamada: atualiza silenciosamente sem exibir aviso e reabre na bandeja
+      if (isInTray && !state.isInCall && canAutoTrigger && hasWinget) {
+        await triggerWindowsStoreUpdateFlow('winget', ghInfo.latestTag, true, true);
+        return;
+      }
+
+      if (silentBackgroundOnly || isInTray) return;
+
+      showAppUpdateReadyModal(ghInfo.latestTag, {
+        isStore: true,
+        hasWinget,
+        autoTrigger: canAutoTrigger
+      });
     }
   } catch (err) {
     console.warn('[StoreUpdate] Erro ao verificar versão na inicialização:', err);
@@ -1027,6 +1063,10 @@ function setupElectronTitlebar() {
 
     if (typeof window.electronAPI.onUpdateDownloaded === 'function') {
       window.electronAPI.onUpdateDownloaded((info) => {
+        if (info && info.inTray && !state.isInCall && typeof window.electronAPI.restartAndInstallUpdate === 'function') {
+          window.electronAPI.restartAndInstallUpdate({ reopenInTray: true });
+          return;
+        }
         // Exibe a janela modal bonita com cantos redondos no estilo do app
         showAppUpdateReadyModal(info?.version);
       });
@@ -1041,9 +1081,15 @@ function setupElectronTitlebar() {
     if (typeof window.electronAPI.getAppVersion === 'function') {
       window.electronAPI.getAppVersion().then((info) => {
         if (info && info.isWindowsStore) {
+          const installedVer = info.version || APP_VERSION;
           setTimeout(() => {
-            checkWindowsStoreUpdateOnStartup(info.version || APP_VERSION);
+            checkWindowsStoreUpdateOnStartup(installedVer);
           }, 2000);
+          setInterval(() => {
+            if (!state.isInCall) {
+              checkWindowsStoreUpdateOnStartup(installedVer, { silentBackgroundOnly: true });
+            }
+          }, 20 * 60 * 1000);
         }
       }).catch(() => {});
     }
@@ -7722,6 +7768,7 @@ function setupVersionSettingsTab(modal) {
   const btnCheckText = document.getElementById('btn-check-update-text');
   const btnInstallNow = document.getElementById('btn-install-update-now');
   const btnDirectDownloadExe = document.getElementById('btn-download-direct-exe');
+  const btnStoreWingetUpdate = document.getElementById('btn-store-winget-update');
   const btnOpenStoreUpdate = document.getElementById('btn-open-store-update');
   const btnOpenStoreDownloads = document.getElementById('btn-open-store-downloads');
   const btnForceRefreshWeb = document.getElementById('btn-force-refresh-web');
@@ -7737,11 +7784,30 @@ function setupVersionSettingsTab(modal) {
   const isElectronApp = !!(window.electronAPI && window.electronAPI.isElectron);
   let currentAppVersion = APP_VERSION;
   let isWindowsStoreApp = false;
+  let hasWingetUpdater = false;
   if (versionPill) versionPill.textContent = `v${currentAppVersion}`;
   if (versionText) versionText.innerHTML = `Versão atual: <strong>v${currentAppVersion}</strong>`;
 
+  if (btnStoreWingetUpdate) {
+    btnStoreWingetUpdate.onclick = async () => {
+      btnStoreWingetUpdate.disabled = true;
+      setFeedback('🔄', 'Fechando o Sussurro para atualizar via Microsoft Store (winget) e reabrir automaticamente...', 'info');
+      const ok = await triggerWindowsStoreUpdateFlow('winget', latestGhReleaseTag || currentAppVersion, false);
+      if (!ok) {
+        btnStoreWingetUpdate.disabled = false;
+        setFeedback('⚠️', 'Não foi possível iniciar a atualização automática via winget. Use o botão da Microsoft Store.', 'warn');
+      }
+    };
+  }
   if (btnOpenStoreUpdate) {
-    btnOpenStoreUpdate.onclick = () => openMicrosoftStore(STORE_PDP_URI);
+    btnOpenStoreUpdate.onclick = async () => {
+      btnOpenStoreUpdate.disabled = true;
+      setFeedback('🛍️', 'Fechando o Sussurro e abrindo a Microsoft Store para atualizar sem erro de arquivo em uso...', 'info');
+      const ok = await triggerWindowsStoreUpdateFlow('store', latestGhReleaseTag || currentAppVersion, false);
+      if (!ok) {
+        btnOpenStoreUpdate.disabled = false;
+      }
+    };
   }
   if (btnOpenStoreDownloads) {
     btnOpenStoreDownloads.onclick = () => openMicrosoftStore(STORE_DOWNLOADS_URI);
@@ -7749,7 +7815,7 @@ function setupVersionSettingsTab(modal) {
 
   // Obter versão instalada do Electron
   if (isElectronApp && typeof window.electronAPI.getAppVersion === 'function') {
-    window.electronAPI.getAppVersion().then(info => {
+    window.electronAPI.getAppVersion().then(async (info) => {
       if (info && info.version) {
         currentAppVersion = info.version;
         isWindowsStoreApp = !!info.isWindowsStore;
@@ -7763,6 +7829,15 @@ function setupVersionSettingsTab(modal) {
         if (isWindowsStoreApp) {
           if (statusIndicator) {
             statusIndicator.textContent = '🛍️ Microsoft Store';
+          }
+          if (typeof window.electronAPI.getStoreUpdaterStatus === 'function') {
+            try {
+              const st = await window.electronAPI.getStoreUpdaterStatus(currentAppVersion);
+              hasWingetUpdater = !!st?.hasWinget;
+            } catch (e) {}
+          }
+          if (btnStoreWingetUpdate) {
+            btnStoreWingetUpdate.classList.toggle('hidden', !hasWingetUpdater);
           }
           if (btnOpenStoreUpdate) btnOpenStoreUpdate.classList.remove('hidden');
           if (btnOpenStoreDownloads) btnOpenStoreDownloads.classList.remove('hidden');
@@ -7876,12 +7951,15 @@ function setupVersionSettingsTab(modal) {
           if (ghInfo) {
             if (updatedAtText) updatedAtText.textContent = ghInfo.releaseDate;
             if (ghInfo.latestTag && compareVersions(ghInfo.latestTag, currentAppVersion) > 0) {
-              setFeedback('🚀', `Nova versão <strong>v${escapeHtml(ghInfo.latestTag)}</strong> disponível! Clique em <strong>Atualizar na Microsoft Store</strong> para abrir a página do app na Loja (ou em <strong>Downloads da Loja</strong> caso ela não mostre o botão Atualizar imediatamente).`, 'success');
+              latestGhReleaseTag = ghInfo.latestTag;
+              setFeedback('🚀', `Nova versão <strong>v${escapeHtml(ghInfo.latestTag)}</strong> disponível! Use <strong>Atualizar Automático (winget)</strong> ou <strong>Fechar e Atualizar na Store</strong> (o app precisa fechar para a Loja concluir sem erros).`, 'success');
+              if (btnStoreWingetUpdate) btnStoreWingetUpdate.classList.toggle('hidden', !hasWingetUpdater);
               if (btnOpenStoreUpdate) btnOpenStoreUpdate.classList.remove('hidden');
               if (btnOpenStoreDownloads) btnOpenStoreDownloads.classList.remove('hidden');
-              showAppUpdateReadyModal(ghInfo.latestTag, { isStore: true });
+              showAppUpdateReadyModal(ghInfo.latestTag, { isStore: true, hasWinget: hasWingetUpdater, autoTrigger: false });
             } else {
               setFeedback('✅', `Seu Sussurro da Microsoft Store já está na versão mais recente (<strong>v${escapeHtml(currentAppVersion)}</strong>).`, 'success');
+              if (btnStoreWingetUpdate) btnStoreWingetUpdate.classList.toggle('hidden', !hasWingetUpdater);
               if (btnOpenStoreUpdate) btnOpenStoreUpdate.classList.remove('hidden');
               if (btnOpenStoreDownloads) btnOpenStoreDownloads.classList.remove('hidden');
             }
@@ -8095,8 +8173,21 @@ function setupVersionSettingsTab(modal) {
  * Exibe a janela modal moderna com as cores do Sussurro (azul e branco) avisando
  * que a atualização foi baixada e só precisa reiniciar para aplicar tudo sozinho.
  */
+let storeAutoCountdownTimer = null;
+
+function clearStoreAutoCountdown() {
+  if (storeAutoCountdownTimer) {
+    clearInterval(storeAutoCountdownTimer);
+    storeAutoCountdownTimer = null;
+  }
+}
+
 export function showAppUpdateReadyModal(newVersion = '', options = {}) {
   const isStore = !!(options && options.isStore);
+  const hasWinget = !!(options && options.hasWinget);
+  const autoTrigger = !!(options && options.autoTrigger);
+  const cleanVer = String(newVersion || '').replace(/^v/i, '').trim();
+
   const modal = document.getElementById('app-update-ready-modal');
   const titleEl = document.getElementById('update-modal-title');
   const descEl = document.getElementById('update-modal-desc');
@@ -8104,37 +8195,116 @@ export function showAppUpdateReadyModal(newVersion = '', options = {}) {
   const tag = document.getElementById('update-modal-version-tag');
   const btnRestart = document.getElementById('btn-update-modal-restart');
   const btnRestartText = document.getElementById('btn-update-modal-restart-text');
+  const btnStoreOpen = document.getElementById('btn-update-modal-store-open');
   const btnStoreDownloads = document.getElementById('btn-update-modal-store-downloads');
   const btnDismiss = document.getElementById('btn-update-modal-dismiss');
 
   if (!modal) return;
-  if (tag && newVersion) {
-    tag.textContent = `v${newVersion.replace(/^v/, '')}`;
+  clearStoreAutoCountdown();
+  if (tag && cleanVer) {
+    tag.textContent = `v${cleanVer}`;
   }
 
   if (btnRestart) btnRestart.disabled = false;
+  if (btnStoreOpen) btnStoreOpen.disabled = false;
+
+  const closeUpdateModal = (markCancelled = false) => {
+    clearStoreAutoCountdown();
+    if (markCancelled && isStore && cleanVer && window.electronAPI && typeof window.electronAPI.markStoreAutoAttempted === 'function') {
+      window.electronAPI.markStoreAutoAttempted(cleanVer).catch(() => {});
+    }
+    modal.classList.add('hidden');
+  };
 
   if (isStore) {
+    const startStoreFlow = async (mode, isAuto = false) => {
+      clearStoreAutoCountdown();
+      if (btnRestart) btnRestart.disabled = true;
+      if (btnStoreOpen) btnStoreOpen.disabled = true;
+      if (btnRestartText) {
+        btnRestartText.textContent = mode === 'winget'
+          ? 'Fechando e atualizando via winget...'
+          : 'Fechando e abrindo Microsoft Store...';
+      }
+      if (infoTextEl) {
+        infoTextEl.textContent = mode === 'winget'
+          ? 'O Sussurro está fechando para rodar o winget sem bloqueio e reabrir sozinho na versão nova.'
+          : 'O Sussurro está fechando para a Microsoft Store instalar sem erro e reabrirá automaticamente quando terminar.';
+      }
+      const ok = await triggerWindowsStoreUpdateFlow(mode, cleanVer, isAuto);
+      if (!ok) {
+        if (btnRestart) btnRestart.disabled = false;
+        if (btnStoreOpen) btnStoreOpen.disabled = false;
+        closeUpdateModal(false);
+      }
+    };
+
     if (titleEl) titleEl.textContent = 'Nova Versão Disponível';
-    if (descEl) descEl.innerHTML = 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como você instalou pela Microsoft Store, atualize diretamente pela Loja do Windows.';
-    if (infoTextEl) infoTextEl.textContent = 'Se o botão da loja mostrar "Abrir" em vez de "Atualizar", clique em "Abrir Downloads da Microsoft Store" e depois em "Verificar atualizações" no canto superior direito.';
-    if (btnRestartText) btnRestartText.textContent = 'Atualizar na Microsoft Store';
+    if (descEl) {
+      descEl.innerHTML = hasWinget
+        ? 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como o app veio da Microsoft Store, ele precisa fechar por completo para atualizar sem erro.'
+        : 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como você instalou pela Microsoft Store, o app precisa fechar para a Loja concluir a atualização.';
+    }
+
+    if (hasWinget) {
+      if (btnRestartText) btnRestartText.textContent = 'Atualizar Agora (winget)';
+      if (btnRestart) btnRestart.onclick = () => startStoreFlow('winget', false);
+      if (btnStoreOpen) {
+        btnStoreOpen.classList.remove('hidden');
+        btnStoreOpen.onclick = () => startStoreFlow('store', false);
+      }
+    } else {
+      if (btnRestartText) btnRestartText.textContent = 'Fechar e Atualizar na Store';
+      if (btnRestart) btnRestart.onclick = () => startStoreFlow('store', false);
+      if (btnStoreOpen) {
+        btnStoreOpen.classList.add('hidden');
+        btnStoreOpen.onclick = null;
+      }
+    }
+
     if (btnStoreDownloads) {
       btnStoreDownloads.classList.remove('hidden');
       btnStoreDownloads.onclick = () => openMicrosoftStore(STORE_DOWNLOADS_URI);
     }
-    if (btnDismiss) btnDismiss.textContent = 'Depois';
-    if (btnRestart) {
-      btnRestart.onclick = () => {
-        openMicrosoftStore(STORE_PDP_URI);
-        modal.classList.add('hidden');
+
+    if (autoTrigger && hasWinget) {
+      let secondsLeft = 4;
+      const updateAutoNotice = () => {
+        if (infoTextEl) {
+          infoTextEl.textContent = `Atualizando automaticamente via winget em ${secondsLeft}s... O Sussurro vai fechar, atualizar e reabrir sozinho.`;
+        }
+        if (btnRestartText) {
+          btnRestartText.textContent = `Atualizar Agora (${secondsLeft}s)`;
+        }
       };
+      updateAutoNotice();
+      if (btnDismiss) btnDismiss.textContent = 'Cancelar / Depois';
+      storeAutoCountdownTimer = setInterval(() => {
+        secondsLeft -= 1;
+        if (secondsLeft <= 0) {
+          clearStoreAutoCountdown();
+          startStoreFlow('winget', true);
+        } else {
+          updateAutoNotice();
+        }
+      }, 1000);
+    } else {
+      if (infoTextEl) {
+        infoTextEl.textContent = hasWinget
+          ? 'Clique em "Atualizar Agora (winget)" para fechar o app, baixar/instalar pela Microsoft Store e reabrir sozinho automaticamente.'
+          : 'Clique em "Fechar e Atualizar na Store" para encerrar o app, abrir a Loja sem erro de arquivo em uso e reabrir automaticamente após atualizar.';
+      }
+      if (btnDismiss) btnDismiss.textContent = 'Depois';
     }
   } else {
     if (titleEl) titleEl.textContent = 'Atualização Pronta';
     if (descEl) descEl.innerHTML = 'Uma nova versão do <strong>Sussurro RPG</strong> foi baixada com sucesso e está pronta para uso!';
     if (infoTextEl) infoTextEl.textContent = 'O aplicativo só precisa reiniciar rapidinho. Ao confirmar, o app atualiza silenciosamente em segundo plano e reabre sozinho!';
     if (btnRestartText) btnRestartText.textContent = 'Reiniciar e Atualizar';
+    if (btnStoreOpen) {
+      btnStoreOpen.classList.add('hidden');
+      btnStoreOpen.onclick = null;
+    }
     if (btnStoreDownloads) {
       btnStoreDownloads.classList.add('hidden');
       btnStoreDownloads.onclick = null;
@@ -8153,11 +8323,10 @@ export function showAppUpdateReadyModal(newVersion = '', options = {}) {
 
   modal.classList.remove('hidden');
 
-  const closeUpdateModal = () => modal.classList.add('hidden');
-  bindBackdropClose(modal, closeUpdateModal);
+  bindBackdropClose(modal, () => closeUpdateModal(autoTrigger));
 
   if (btnDismiss) {
-    btnDismiss.onclick = closeUpdateModal;
+    btnDismiss.onclick = () => closeUpdateModal(autoTrigger);
   }
 }
 

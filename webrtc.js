@@ -219,7 +219,7 @@ export class TavernWebRTC {
     this.micCompressor = null;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '1.2.10';
+    this.appVersion = options.appVersion || '1.2.11';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI

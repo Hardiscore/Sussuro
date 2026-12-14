@@ -10,6 +10,8 @@ const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShor
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
+const os = require('os');
+const { execFile, spawn } = require('child_process');
 
 // Garante instância única do Sussurro RPG (evita múltiplas janelas abertas pelo .exe ou MS Store)
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -266,6 +268,8 @@ function createWindow() {
     ? path.join(__dirname, 'icon.ico')
     : undefined;
 
+  const startHiddenInTray = !pendingDeepLinkInvite && !pendingBringToFront && consumePendingReopenInTray();
+
   mainWindow = new BrowserWindow({
     title: 'Sussurro - RPG Voice & Video',
     icon: iconPath,
@@ -273,6 +277,7 @@ function createWindow() {
     height: 800,
     minWidth: 860,
     minHeight: 580,
+    show: !startHiddenInTray,
     backgroundColor: '#1e1f22', // Discord Dark
     frame: false, // Permite barra de título customizada estilo Discord
     titleBarStyle: 'hidden',
@@ -810,7 +815,7 @@ if (gotSingleInstanceLock) {
 
       autoUpdater.on('update-downloaded', (info) => {
         console.log('[AutoUpdater] Atualização baixada com sucesso:', info.version);
-        sendToRenderer('app-update-downloaded', info);
+        sendToRenderer('app-update-downloaded', { ...info, inTray: isWindowInTray() });
       });
 
       autoUpdater.on('error', (err) => {
@@ -828,6 +833,12 @@ if (gotSingleInstanceLock) {
           }, 1500);
         });
       }
+
+      setInterval(() => {
+        if (!isQuitting) {
+          autoUpdater.checkForUpdatesAndNotify().catch(() => {});
+        }
+      }, 30 * 60 * 1000);
     } catch (updateErr) {
       console.warn('[AutoUpdater] Erro ao buscar atualizações:', updateErr);
     }
@@ -846,6 +857,10 @@ if (gotSingleInstanceLock) {
 app.on('before-quit', () => {
   isQuitting = true;
   destroyTrayMenuWindow();
+  if (tray) {
+    try { tray.destroy(); } catch (e) {}
+    tray = null;
+  }
 });
 
 app.on('window-all-closed', () => {
@@ -951,13 +966,318 @@ ipcMain.on('open-updater-log', () => {
   } catch (e) {}
 });
 
-ipcMain.on('restart-and-install-update', () => {
+ipcMain.on('restart-and-install-update', (_event, opts = {}) => {
   if (autoUpdater) {
+    const reopenInTray = opts && typeof opts.reopenInTray === 'boolean' ? opts.reopenInTray : isWindowInTray();
+    if (reopenInTray) {
+      writeStoreUpdaterState({ reopenInTray: true, reopenInTrayAt: Date.now() });
+    }
     console.log('[AutoUpdater] Executando quitAndInstall(true, true) modo silencioso...');
     // isSilent: true (não exibe janela feia/quadrada do Windows, atualiza silenciosamente)
     // isForceRunAfter: true (reabre o app automaticamente logo após atualizar)
     autoUpdater.quitAndInstall(true, true);
   }
+});
+
+// ============================================================================
+// ATUALIZAÇÃO AUTOMÁTICA E MANUAL PARA MICROSOFT STORE (MSIX + WINGET)
+// ============================================================================
+const STORE_PRODUCT_ID = '9N16VHNVZF6P';
+const STORE_PACKAGE_NAME = 'Hardiscore.Sussurro';
+const STORE_APP_ID = 'SussurroRPG';
+const STORE_PDP_URI = `ms-windows-store://pdp/?productid=${STORE_PRODUCT_ID}`;
+const STORE_AUTO_ATTEMPT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const REOPEN_IN_TRAY_TTL_MS = 15 * 60 * 1000;
+let cachedWingetAvailable = null;
+
+function isWindowInTray() {
+  return !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible();
+}
+
+function getStoreUpdaterStatePath() {
+  try {
+    return path.join(app.getPath('userData'), 'store-updater-state.json');
+  } catch (e) {
+    return null;
+  }
+}
+
+function readStoreUpdaterState() {
+  const p = getStoreUpdaterStatePath();
+  if (!p) return {};
+  try {
+    if (!fs.existsSync(p)) return {};
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeStoreUpdaterState(patch) {
+  const p = getStoreUpdaterStatePath();
+  if (!p) return;
+  try {
+    const next = { ...readStoreUpdaterState(), ...patch };
+    fs.writeFileSync(p, JSON.stringify(next), 'utf8');
+  } catch (e) {}
+}
+
+function consumePendingReopenInTray() {
+  const st = readStoreUpdaterState();
+  if (!st || !st.reopenInTray) return false;
+  const age = Date.now() - Number(st.reopenInTrayAt || 0);
+  writeStoreUpdaterState({ reopenInTray: false, reopenInTrayAt: 0 });
+  return age >= 0 && age < REOPEN_IN_TRAY_TTL_MS;
+}
+
+function checkWingetAvailable() {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  if (cachedWingetAvailable !== null) return Promise.resolve(cachedWingetAvailable);
+  return new Promise((resolve) => {
+    execFile('winget.exe', ['--version'], { timeout: 3500, windowsHide: true }, (err, stdout) => {
+      const ok = !err && Boolean(String(stdout || '').trim());
+      cachedWingetAvailable = ok;
+      resolve(ok);
+    });
+  });
+}
+
+function psSingleQuote(str) {
+  return `'${String(str || '').replace(/'/g, "''")}'`;
+}
+
+function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath }) {
+  const safePid = Math.max(0, Number(appPid) || 0);
+  const safeMode = mode === 'store' ? 'store' : 'winget';
+  const safeFallback = openStoreFallback ? '$true' : '$false';
+  const safeLogPath = psSingleQuote(logPath || path.join(os.tmpdir(), 'sussurro-store-updater.log'));
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$appPid = ${safePid}`,
+    `$pkgName = ${psSingleQuote(STORE_PACKAGE_NAME)}`,
+    `$appId = ${psSingleQuote(STORE_APP_ID)}`,
+    `$storeId = ${psSingleQuote(STORE_PRODUCT_ID)}`,
+    `$storeUri = ${psSingleQuote(STORE_PDP_URI)}`,
+    `$mode = ${psSingleQuote(safeMode)}`,
+    `$openStoreFallback = ${safeFallback}`,
+    `$logPath = ${safeLogPath}`,
+    'function Write-UpdLog([string]$msg) {',
+    '  try { Add-Content -Path $logPath -Value "[$(Get-Date -Format o)] [StoreHelper] $msg" } catch {}',
+    '}',
+    '$deadline = (Get-Date).AddSeconds(20)',
+    'while ((Get-Date) -lt $deadline) {',
+    '  $pMain = if ($appPid -gt 0) { Get-Process -Id $appPid -ErrorAction SilentlyContinue } else { $null }',
+    "  $pSibs = Get-Process -Name 'Sussurro RPG' -ErrorAction SilentlyContinue",
+    '  if (-not $pMain -and -not $pSibs) { break }',
+    '  Start-Sleep -Milliseconds 300',
+    '}',
+    "Get-Process -Name 'Sussurro RPG' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
+    'Start-Sleep -Milliseconds 800',
+    '$pkgBefore = Get-AppxPackage -Name $pkgName | Select-Object -First 1',
+    '$verBefore = if ($pkgBefore) { [string]$pkgBefore.Version } else { "" }',
+    '$familyBefore = if ($pkgBefore) { [string]$pkgBefore.PackageFamilyName } else { "" }',
+    'Write-UpdLog "Iniciado mode=$mode verBefore=$verBefore family=$familyBefore"',
+    '$needStoreFallback = $false',
+    "if ($mode -eq 'winget') {",
+    '  $wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue',
+    '  if ($wingetCmd) {',
+    '    Write-UpdLog "Executando winget upgrade --id $storeId --source msstore"',
+    "    $proc = Start-Process -FilePath $wingetCmd.Source -ArgumentList @('upgrade', '--id', $storeId, '--exact', '--source', 'msstore', '--silent', '--accept-package-agreements', '--accept-source-agreements') -WindowStyle Hidden -Wait -PassThru",
+    '    $exitCode = if ($proc) { [int]$proc.ExitCode } else { -1 }',
+    '    Write-UpdLog "winget ExitCode=$exitCode"',
+    '    $pkgMid = Get-AppxPackage -Name $pkgName | Select-Object -First 1',
+    '    $verMid = if ($pkgMid) { [string]$pkgMid.Version } else { "" }',
+    '    if ($exitCode -ne 0 -and $exitCode -ne -1978335189 -and ($verMid -eq $verBefore) -and $openStoreFallback) {',
+    '      $needStoreFallback = $true',
+    '    }',
+    '  } else {',
+    '    Write-UpdLog "winget.exe nao encontrado"',
+    '    if ($openStoreFallback) { $needStoreFallback = $true }',
+    '  }',
+    '} else {',
+    '  $needStoreFallback = $true',
+    '}',
+    'if ($needStoreFallback) {',
+    '  Write-UpdLog "Abrindo Microsoft Store e aguardando atualizacao..."',
+    '  Start-Process $storeUri',
+    '  $pollUntil = (Get-Date).AddMinutes(4)',
+    '  while ((Get-Date) -lt $pollUntil) {',
+    '    Start-Sleep -Seconds 2',
+    '    $pkgCur = Get-AppxPackage -Name $pkgName | Select-Object -First 1',
+    '    if ($pkgCur -and ([string]$pkgCur.Version -ne $verBefore)) {',
+    '      Write-UpdLog "Store concluiu atualizacao para $($pkgCur.Version)"',
+    '      break',
+    '    }',
+    '  }',
+    '}',
+    '$pkgFinal = Get-AppxPackage -Name $pkgName | Select-Object -First 1',
+    '$familyFinal = if ($pkgFinal) { [string]$pkgFinal.PackageFamilyName } else { $familyBefore }',
+    'if ($familyFinal) {',
+    '  $verFinal = if ($pkgFinal) { [string]$pkgFinal.Version } else { "" }',
+    '  Write-UpdLog "Reabrindo app via AppsFolder (${familyFinal}!${appId}, version=$verFinal)"',
+    '  Start-Sleep -Milliseconds 600',
+    '  Start-Process -FilePath "explorer.exe" -ArgumentList "shell:AppsFolder\\${familyFinal}!${appId}"',
+    '}',
+    'try { Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue } catch {}'
+  ].join('\r\n');
+}
+
+function launchUnpackagedPowerShellScript(scriptPath) {
+  return new Promise((resolve) => {
+    const tmpDir = os.tmpdir();
+    const psExe = 'powershell.exe';
+    const targetCmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath}"`;
+
+    // 1. WMI Win32_Process.Create executa via WmiPrvSE.exe (totalmente fora do Job Object / pacote MSIX)
+    const wmiCommand = [
+      "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
+      '$startup.ShowWindow = 0',
+      `$res = ([wmiclass]'Win32_Process').Create(${psSingleQuote(targetCmd)}, ${psSingleQuote(tmpDir)}, $startup)`,
+      'if (-not $res -or $res.ReturnValue -ne 0) { exit 1 }'
+    ].join('; ');
+
+    execFile(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', wmiCommand], {
+      cwd: tmpDir,
+      timeout: 5000,
+      windowsHide: true
+    }, (wmiErr) => {
+      if (!wmiErr) {
+        updaterLog('info', '[StoreUpdater] Helper iniciado via WMI fora do pacote MSIX.');
+        return resolve({ ok: true, launcher: 'wmi' });
+      }
+      updaterLog('warn', '[StoreUpdater] WMI indisponivel, tentando schtasks:', wmiErr.message);
+
+      // 2. Fallback: Agendador de Tarefas do Windows (também roda fora da identidade MSIX)
+      const taskName = 'SussurroStoreUpdateHelper';
+      execFile('schtasks.exe', [
+        '/Create', '/F', '/TN', taskName,
+        '/SC', 'ONCE', '/ST', '23:59',
+        '/TR', targetCmd
+      ], { cwd: tmpDir, timeout: 4000, windowsHide: true }, (createErr) => {
+        if (!createErr) {
+          execFile('schtasks.exe', ['/Run', '/TN', taskName], { cwd: tmpDir, timeout: 4000, windowsHide: true }, (runErr) => {
+            if (!runErr) {
+              updaterLog('info', '[StoreUpdater] Helper iniciado via schtasks fora do pacote MSIX.');
+              return resolve({ ok: true, launcher: 'schtasks' });
+            }
+            fallbackSpawn();
+          });
+        } else {
+          fallbackSpawn();
+        }
+      });
+
+      function fallbackSpawn() {
+        try {
+          const child = spawn(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath], {
+            cwd: tmpDir,
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true
+          });
+          child.unref();
+          updaterLog('info', '[StoreUpdater] Helper iniciado via spawn detached.');
+          resolve({ ok: true, launcher: 'spawn' });
+        } catch (spawnErr) {
+          updaterLog('error', '[StoreUpdater] Falha ao iniciar helper:', spawnErr);
+          resolve({ ok: false, error: spawnErr.message });
+        }
+      }
+    });
+  });
+}
+
+ipcMain.handle('get-store-updater-status', async (_event, targetVersion) => {
+  const hasWinget = await checkWingetAvailable();
+  const cleanTarget = String(targetVersion || '').replace(/^v/i, '').trim();
+  const st = readStoreUpdaterState();
+  const lastAt = Number(st.lastAutoAt || 0);
+  const sameVersionRecently = Boolean(
+    cleanTarget &&
+    st.lastAutoVersion === cleanTarget &&
+    (Date.now() - lastAt) < STORE_AUTO_ATTEMPT_COOLDOWN_MS
+  );
+  return {
+    isWindowsStore: !!process.windowsStore,
+    hasWinget,
+    isInTray: isWindowInTray(),
+    canAutoTrigger: process.platform === 'win32' && !!process.windowsStore && hasWinget && Boolean(cleanTarget) && !sameVersionRecently
+  };
+});
+
+ipcMain.handle('mark-store-auto-attempted', (_event, targetVersion) => {
+  const cleanTarget = String(targetVersion || '').replace(/^v/i, '').trim();
+  if (cleanTarget) {
+    writeStoreUpdaterState({ lastAutoVersion: cleanTarget, lastAutoAt: Date.now() });
+  }
+  return true;
+});
+
+ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
+  if (process.platform !== 'win32') {
+    return { ok: false, reason: 'platform' };
+  }
+  const mode = opts?.mode === 'store' ? 'store' : 'winget';
+  const isAuto = !!opts?.auto;
+  const targetVersion = String(opts?.targetVersion || '').replace(/^v/i, '').trim();
+  const reopenInTray = typeof opts?.reopenInTray === 'boolean' ? opts.reopenInTray : isWindowInTray();
+
+  const patch = {};
+  if (targetVersion) {
+    patch.lastAutoVersion = targetVersion;
+    patch.lastAutoAt = Date.now();
+  }
+  if (reopenInTray) {
+    patch.reopenInTray = true;
+    patch.reopenInTrayAt = Date.now();
+  }
+  if (Object.keys(patch).length > 0) {
+    writeStoreUpdaterState(patch);
+  }
+
+  const scriptPath = path.join(os.tmpdir(), 'sussurro-store-updater.ps1');
+  const logPath = getUpdaterLogPath() || path.join(os.tmpdir(), 'sussurro-store-updater.log');
+  try {
+    const psContent = buildStoreUpdaterPsScript({
+      appPid: process.pid,
+      mode,
+      openStoreFallback: !isAuto,
+      logPath
+    });
+    fs.writeFileSync(scriptPath, psContent, 'utf8');
+  } catch (err) {
+    updaterLog('error', '[StoreUpdater] Erro ao gravar script PowerShell:', err);
+    return { ok: false, error: err.message };
+  }
+
+  const launched = await launchUnpackagedPowerShellScript(scriptPath);
+  if (!launched.ok) {
+    return launched;
+  }
+
+  // Encerra completamente o Sussurro (inclusive da bandeja) para a Microsoft Store não bloquear a atualização
+  isQuitting = true;
+  minimizeToTray = false;
+  destroyTrayMenuWindow();
+  if (tray) {
+    try { tray.destroy(); } catch (e) {}
+    tray = null;
+  }
+  if (instancePipeServer) {
+    try { instancePipeServer.close(); } catch (e) {}
+    instancePipeServer = null;
+  }
+  stopAppAudioCapture();
+
+  setTimeout(() => {
+    try { app.quit(); } catch (e) {}
+    setTimeout(() => {
+      try { app.exit(0); } catch (e) {}
+    }, 1200);
+  }, 150);
+
+  return { ok: true, mode, launcher: launched.launcher };
 });
 
 // ==========================================

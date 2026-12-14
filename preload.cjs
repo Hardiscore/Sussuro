@@ -105,8 +105,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('app-update-error', handler);
     return () => ipcRenderer.removeListener('app-update-error', handler);
   },
-  restartAndInstallUpdate: () => ipcRenderer.send('restart-and-install-update'),
+  restartAndInstallUpdate: (opts) => ipcRenderer.send('restart-and-install-update', opts),
   openUpdaterLog: () => ipcRenderer.send('open-updater-log'),
+  getStoreUpdaterStatus: (targetVersion) => ipcRenderer.invoke('get-store-updater-status', targetVersion),
+  markStoreAutoAttempted: (targetVersion) => ipcRenderer.invoke('mark-store-auto-attempted', targetVersion),
+  triggerWindowsStoreUpdate: (opts) => ipcRenderer.invoke('trigger-windows-store-update', opts),
 
   // Configurações de Desktop (Bandeja do Sistema e Inicialização com Windows)
   getDesktopSettings: () => ipcRenderer.invoke('get-desktop-settings'),
