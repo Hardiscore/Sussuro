@@ -5,7 +5,7 @@
  *    Outros arquivos NÃO são permitidos aqui.
  *  - Notificações (aviso no ícone do app e som) podem ser desligadas separadamente nas Configurações > Geral.
  */
-import { initFirebase, ref, set, get, remove, onChildAdded, onChildRemoved, queryLast } from './firebase-config.js';
+import { initFirebase, ref, set, get, remove, onChildAdded, onChildRemoved, queryLast, getStoredFirebaseConfig, BUILTIN_FIREBASE_CONFIG } from './firebase-config.js';
 
 const MAX_MESSAGES = 50;
 const MAX_TEXT = 1000;
@@ -19,31 +19,31 @@ function lsGet(k, def) { try { const v = localStorage.getItem(k); return v === n
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 
 const STYLE = `
-#lobby-chat { display: flex; flex-direction: column; height: 340px; min-height: 260px; background: #111214;
-  border: 1px solid var(--border-subtle, #3f4147); border-radius: var(--radius-md, 10px); overflow: hidden; }
-#lobby-chat .lc-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px;
-  background: var(--bg-card, #313338); font-size: 13px; font-weight: 700; color: var(--text-bright, #f2f3f5); }
-#lobby-chat .lc-head small { font-weight: 500; color: var(--text-muted, #949ba4); font-size: 11px; }
-#lobby-chat-list { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
-#lobby-chat-list .lc-empty { color: var(--text-muted, #949ba4); font-size: 12px; text-align: center; margin-top: 16px; }
-.lc-msg .lc-meta { font-size: 11px; color: var(--text-muted, #949ba4); margin-bottom: 1px; }
-.lc-msg .lc-meta b { color: var(--text-bright, #f2f3f5); }
+#lobby-chat { display: flex; flex-direction: column; flex: 1; height: 100%; min-height: 400px; background: rgba(11, 13, 18, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.22); border-radius: 14px; overflow: hidden; }
+#lobby-chat .lc-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px;
+  background: rgba(17, 20, 28, 0.92); border-bottom: 1px solid rgba(56, 189, 248, 0.16);
+  font-size: 13px; font-weight: 700; color: var(--text-bright, #f8fafc); }
+#lobby-chat .lc-head small { font-weight: 500; color: var(--text-muted, #94a3b8); font-size: 11px; }
+#lobby-chat-list { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; font-size: 13px; }
+#lobby-chat-list .lc-empty { color: var(--text-muted, #94a3b8); font-size: 12px; text-align: center; margin-top: 24px; }
+.lc-msg .lc-meta { font-size: 11px; color: var(--text-muted, #94a3b8); margin-bottom: 2px; }
+.lc-msg .lc-meta b { color: var(--text-bright, #f8fafc); }
 .lc-msg.mine .lc-meta b { color: var(--accent-gold, #f0b232); }
-.lc-msg .lc-text { color: var(--text-normal, #dbdee1); white-space: pre-wrap; word-break: break-word; }
-.lc-msg .lc-text a { color: var(--accent-blurple, #7289ff); text-decoration: underline; }
-.lc-msg img.lc-img { display: block; max-width: 100%; max-height: 200px; border-radius: 6px; margin-top: 4px; cursor: zoom-in; object-fit: contain; }
-#lobby-chat-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border-subtle, #3f4147); align-items: center; }
-#lobby-chat-input { flex: 1; min-width: 0; background: var(--bg-input, #1e1f22); color: var(--text-bright, #f2f3f5);
-  border: 1px solid var(--border-subtle, #3f4147); border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none; }
-#lobby-chat-input:focus { border-color: var(--border-focus, #5865f2); }
-#lobby-chat-form button { background: var(--bg-card, #313338); color: var(--text-bright, #f2f3f5); border: 1px solid var(--border-subtle, #3f4147);
-  border-radius: 8px; padding: 6px 10px; cursor: pointer; font-size: 14px; }
-#lobby-chat-send { background: var(--accent-blurple, #5865f2) !important; border-color: transparent !important; }
-#lobby-chat.lc-drop { outline: 2px dashed var(--accent-blurple, #5865f2); outline-offset: -6px; }
-#lobby-chat .lc-status { font-size: 11px; color: var(--text-muted, #949ba4); padding: 0 12px 6px; min-height: 0; }
-/* A prévia da câmera do lobby fica oculta; só aparece se precisar pedir permissão do microfone */
-#lobby-preview-box { display: none !important; }
-#lobby-preview-box:has(#lobby-permission-prompt:not(.hidden)) { display: flex !important; }
+.lc-msg .lc-text { color: var(--text-normal, #cbd5e1); white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+.lc-msg .lc-text a { color: #38bdf8; text-decoration: underline; }
+.lc-msg img.lc-img { display: block; max-width: 100%; max-height: 210px; border-radius: 8px; margin-top: 4px; cursor: zoom-in; object-fit: contain; border: 1px solid rgba(255, 255, 255, 0.08); }
+#lobby-chat-form { display: flex; gap: 6px; padding: 10px; border-top: 1px solid rgba(56, 189, 248, 0.16); background: rgba(13, 15, 20, 0.85); align-items: center; }
+#lobby-chat-input { flex: 1; min-width: 0; background: var(--bg-input, #0d0f14); color: var(--text-bright, #f8fafc);
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; padding: 8px 11px; font-size: 13px; outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
+#lobby-chat-input:focus { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18); }
+#lobby-chat-form button { background: rgba(255, 255, 255, 0.05); color: var(--text-bright, #f8fafc); border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px; padding: 7px 10px; cursor: pointer; font-size: 14px; transition: all 0.15s ease; }
+#lobby-chat-form button:hover { background: rgba(255, 255, 255, 0.1); }
+#lobby-chat-send { background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%) !important; border-color: transparent !important; color: #ffffff !important; box-shadow: 0 3px 10px rgba(37, 99, 235, 0.35); }
+#lobby-chat-send:hover { filter: brightness(1.12); }
+#lobby-chat.lc-drop { outline: 2px dashed #38bdf8; outline-offset: -6px; }
+#lobby-chat .lc-status { font-size: 11px; color: var(--text-muted, #94a3b8); padding: 0 12px 6px; min-height: 0; }
 `;
 
 function linkify(container, text) {
@@ -290,13 +290,25 @@ export class LobbyChat {
     }
   }
 
-  // Remove mensagens além das 50 mais recentes
+  // Remove mensagens além das 50 mais recentes sem baixar fotos inteiras
   async trim() {
     try {
-      const snap = await get(ref(this.db, 'lobby/chat'));
-      const val = snap && snap.val ? snap.val() : null;
-      if (!val) return;
-      const keys = Object.keys(val).sort();
+      let keys = null;
+      const cfg = getStoredFirebaseConfig();
+      const dbUrl = (cfg?.databaseURL || BUILTIN_FIREBASE_CONFIG?.databaseURL || '').replace(/\/$/, '');
+      if (dbUrl) {
+        const res = await fetch(`${dbUrl}/lobby/chat.json?shallow=true`, { cache: 'no-store' }).catch(() => null);
+        if (res && res.ok) {
+          const obj = await res.json().catch(() => null);
+          if (obj && typeof obj === 'object') keys = Object.keys(obj).sort();
+        }
+      }
+      if (!keys) {
+        const snap = await get(queryLast(ref(this.db, 'lobby/chat'), MAX_MESSAGES + 15));
+        const val = snap && snap.val ? snap.val() : null;
+        if (!val) return;
+        keys = Object.keys(val).sort();
+      }
       const extra = keys.length - MAX_MESSAGES;
       for (let i = 0; i < extra; i++) remove(ref(this.db, `lobby/chat/${keys[i]}`));
     } catch (e) {}

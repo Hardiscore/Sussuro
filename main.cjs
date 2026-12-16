@@ -96,6 +96,9 @@ let trayMenuShownAt = 0;
 let lastTrayRightClickAt = 0;
 let trayAudioState = { muted: false, deafened: false };
 let powerSaveBlockerId = null;
+let presenceOverlayWindow = null;
+let presenceOverlayReadyPromise = null;
+let presenceOverlayHideTimer = null;
 
 
 // Suporte a Atualização Automática via GitHub Releases (electron-updater)
@@ -373,8 +376,26 @@ function createWindow() {
     }
   }
 
-  // Abre links externos no navegador padrão do sistema
+  // Permite pop-up de login Google quando rodando em origem HTTP (dev); demais links abrem no navegador externo
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const currentUrl = mainWindow.webContents.getURL() || '';
+    const isHttpOrigin = currentUrl.startsWith('http://') || currentUrl.startsWith('https://');
+    const isFirebaseAuthPopup =
+      url.startsWith('https://sussurro-rpg.web.app/__/auth/') ||
+      url.startsWith('https://sussurro-4ef44.firebaseapp.com/__/auth/') ||
+      url.startsWith('https://accounts.google.com/') ||
+      url === 'about:blank';
+    if (isHttpOrigin && isFirebaseAuthPopup) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 660,
+          autoHideMenuBar: true,
+          parent: mainWindow
+        }
+      };
+    }
     if (url.startsWith('https://') || url.startsWith('http://')) {
       shell.openExternal(url);
     }
@@ -604,6 +625,248 @@ function destroyTrayMenuWindow() {
   trayMenuReadyPromise = null;
 }
 
+const PRESENCE_OVERLAY_WIDTH = 340;
+const PRESENCE_OVERLAY_HEIGHT = 240;
+
+function getPresenceOverlayHtml() {
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  #stack {
+    width: 100%;
+    height: 100%;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .p-toast {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 190px;
+    max-width: 316px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: rgba(22, 24, 31, 0.72);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    color: rgba(248, 250, 252, 0.96);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    opacity: 0;
+    transform: translateX(26px) scale(0.97);
+    transition: opacity 0.24s cubic-bezier(0.16, 1, 0.3, 1), transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .p-toast.show {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  .p-toast.hide {
+    opacity: 0;
+    transform: translateX(22px) scale(0.97);
+  }
+  .p-toast.join {
+    border-color: rgba(74, 222, 128, 0.28);
+  }
+  .p-toast.leave {
+    border-color: rgba(248, 113, 113, 0.28);
+  }
+  .p-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .p-toast.join .p-dot {
+    background: rgba(74, 222, 128, 0.16);
+    color: #4ade80;
+  }
+  .p-toast.leave .p-dot {
+    background: rgba(248, 113, 113, 0.16);
+    color: #f87171;
+  }
+  .p-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.3;
+  }
+</style>
+</head>
+<body>
+  <div id="stack"></div>
+  <script>
+    window.__clearPresenceNotices = function() {
+      var stack = document.getElementById('stack');
+      if (stack) stack.innerHTML = '';
+    };
+    window.__pushPresenceNotice = function(message, type) {
+      var stack = document.getElementById('stack');
+      if (!stack || !message) return;
+      while (stack.children.length >= 4) {
+        stack.removeChild(stack.firstElementChild);
+      }
+      var kind = type === 'leave' ? 'leave' : 'join';
+      var card = document.createElement('div');
+      card.className = 'p-toast ' + kind;
+      var dot = document.createElement('span');
+      dot.className = 'p-dot';
+      dot.innerHTML = kind === 'join'
+        ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>'
+        : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
+      var text = document.createElement('span');
+      text.className = 'p-text';
+      text.textContent = String(message);
+      card.appendChild(dot);
+      card.appendChild(text);
+      stack.appendChild(card);
+
+      requestAnimationFrame(function() {
+        requestAnimationFrame(function() {
+          card.classList.add('show');
+        });
+      });
+
+      setTimeout(function() {
+        card.classList.remove('show');
+        card.classList.add('hide');
+        setTimeout(function() {
+          if (card.parentNode) card.parentNode.removeChild(card);
+        }, 260);
+      }, 3000);
+    };
+  </script>
+</body>
+</html>`;
+}
+
+function ensurePresenceOverlayWindow() {
+  if (presenceOverlayWindow && !presenceOverlayWindow.isDestroyed()) {
+    return presenceOverlayReadyPromise || Promise.resolve(presenceOverlayWindow);
+  }
+
+  presenceOverlayWindow = new BrowserWindow({
+    width: PRESENCE_OVERLAY_WIDTH,
+    height: PRESENCE_OVERLAY_HEIGHT,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    focusable: false,
+    alwaysOnTop: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false
+    }
+  });
+
+  presenceOverlayWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  try { presenceOverlayWindow.setIgnoreMouseEvents(true); } catch (e) {}
+  try { presenceOverlayWindow.setAlwaysOnTop(true, 'screen-saver'); } catch (e) {}
+  try { presenceOverlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch (e) {}
+
+  presenceOverlayWindow.on('closed', () => {
+    presenceOverlayWindow = null;
+    presenceOverlayReadyPromise = null;
+  });
+
+  const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(getPresenceOverlayHtml())}`;
+  presenceOverlayReadyPromise = new Promise((resolve) => {
+    if (!presenceOverlayWindow || presenceOverlayWindow.isDestroyed()) return resolve(null);
+    const finish = () => resolve(presenceOverlayWindow);
+    presenceOverlayWindow.webContents.once('did-finish-load', finish);
+    presenceOverlayWindow.loadURL(dataUrl).catch(() => finish());
+  });
+
+  return presenceOverlayReadyPromise;
+}
+
+function destroyPresenceOverlayWindow() {
+  if (presenceOverlayHideTimer) {
+    clearTimeout(presenceOverlayHideTimer);
+    presenceOverlayHideTimer = null;
+  }
+  if (presenceOverlayWindow && !presenceOverlayWindow.isDestroyed()) {
+    try { presenceOverlayWindow.destroy(); } catch (e) {}
+  }
+  presenceOverlayWindow = null;
+  presenceOverlayReadyPromise = null;
+}
+
+async function showPresenceOverlayNotification(message, type = 'join') {
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg) return;
+  try {
+    const win = await ensurePresenceOverlayWindow();
+    if (!win || win.isDestroyed()) return;
+
+    const targetDisplay = (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible())
+      ? screen.getDisplayMatching(mainWindow.getBounds())
+      : screen.getPrimaryDisplay();
+    const area = targetDisplay?.workArea || targetDisplay?.bounds || { x: 0, y: 0, width: 1280, height: 720 };
+
+    const x = Math.round(area.x + area.width - PRESENCE_OVERLAY_WIDTH - 14);
+    const y = Math.round(area.y + area.height - PRESENCE_OVERLAY_HEIGHT - 14);
+
+    win.setBounds({
+      x,
+      y,
+      width: PRESENCE_OVERLAY_WIDTH,
+      height: PRESENCE_OVERLAY_HEIGHT
+    });
+    try { win.setIgnoreMouseEvents(true); } catch (e) {}
+    try { win.setAlwaysOnTop(true, 'screen-saver'); } catch (e) {}
+    if (!win.isVisible()) {
+      win.showInactive();
+    }
+
+    await win.webContents.executeJavaScript(
+      `window.__pushPresenceNotice && window.__pushPresenceNotice(${JSON.stringify(cleanMsg)}, ${JSON.stringify(type === 'leave' ? 'leave' : 'join')});`
+    ).catch(() => {});
+
+    if (presenceOverlayHideTimer) clearTimeout(presenceOverlayHideTimer);
+    presenceOverlayHideTimer = setTimeout(() => {
+      presenceOverlayHideTimer = null;
+      if (presenceOverlayWindow && !presenceOverlayWindow.isDestroyed() && presenceOverlayWindow.isVisible()) {
+        presenceOverlayWindow.hide();
+      }
+    }, 3550);
+  } catch (err) {
+    console.warn('[PresenceOverlay] Erro ao exibir notificação flutuante:', err.message);
+  }
+}
+
 async function showTrayMenuAtCursor() {
   const now = Date.now();
   if (now - lastTrayRightClickAt < 150) return;
@@ -751,6 +1014,7 @@ if (gotSingleInstanceLock) {
 
     createWindow();
     createTray(iconPath);
+    ensurePresenceOverlayWindow().catch(() => {});
     if (pendingBringToFront) {
       bringMainWindowToFront();
     }
@@ -1260,6 +1524,7 @@ ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
   isQuitting = true;
   minimizeToTray = false;
   destroyTrayMenuWindow();
+  destroyPresenceOverlayWindow();
   if (tray) {
     try { tray.destroy(); } catch (e) {}
     tray = null;
@@ -1310,6 +1575,113 @@ ipcMain.on('open-external', (event, url) => {
       shell.openExternal('https://apps.microsoft.com/detail/9N16VHNVZF6P').catch(() => {});
     });
   }
+});
+
+// Ponte segura via loopback local (127.0.0.1) para Login Google no app Desktop empacotado (file://)
+let activeDesktopAuthServer = null;
+ipcMain.handle('start-desktop-google-auth', async () => {
+  if (activeDesktopAuthServer) {
+    try { activeDesktopAuthServer.close(); } catch (e) {}
+    activeDesktopAuthServer = null;
+  }
+
+  const http = require('http');
+  const crypto = require('crypto');
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const currentUrl = (mainWindow && !mainWindow.isDestroyed()) ? (mainWindow.webContents.getURL() || '') : '';
+  const baseAuthOrigin = (!app.isPackaged && currentUrl.startsWith('http://localhost:3000'))
+    ? 'http://localhost:3000'
+    : 'https://sussurro-rpg.web.app';
+  const allowedOrigins = new Set(['https://sussurro-rpg.web.app', 'http://localhost:3000']);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timeoutId = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (activeDesktopAuthServer === server) activeDesktopAuthServer = null;
+      try { server.close(); } catch (e) {}
+      resolve(result);
+    };
+
+    const server = http.createServer((req, res) => {
+      const origin = String(req.headers.origin || '');
+      if (allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+      }
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (req.method === 'POST' && req.url && req.url.startsWith('/auth-callback')) {
+        let rawBody = '';
+        req.on('data', (chunk) => {
+          rawBody += chunk;
+          if (rawBody.length > 65536) {
+            try { req.destroy(); } catch (e) {}
+          }
+        });
+        req.on('end', () => {
+          try {
+            const payload = JSON.parse(rawBody || '{}');
+            if (!payload || payload.nonce !== nonce) {
+              res.writeHead(403, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: 'invalid_nonce' }));
+              return;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+            bringMainWindowToFront();
+            if (payload.error) {
+              finish({ ok: false, error: String(payload.error) });
+            } else if (payload.idToken || payload.accessToken) {
+              finish({
+                ok: true,
+                idToken: payload.idToken || null,
+                accessToken: payload.accessToken || null
+              });
+            } else {
+              finish({ ok: false, error: 'missing_tokens' });
+            }
+          } catch (e) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false }));
+          }
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    activeDesktopAuthServer = server;
+    server.on('error', (err) => finish({ ok: false, error: err?.message || 'server_error' }));
+
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      if (!port) {
+        finish({ ok: false, error: 'port_error' });
+        return;
+      }
+      const authUrl = `${baseAuthOrigin}/?desktop_google_auth=1&port=${port}&nonce=${encodeURIComponent(nonce)}`;
+      shell.openExternal(authUrl).catch((err) => {
+        finish({ ok: false, error: err?.message || 'open_external_failed' });
+      });
+    });
+
+    timeoutId = setTimeout(() => {
+      finish({ ok: false, error: 'timeout' });
+    }, 3 * 60 * 1000);
+  });
 });
 
 // Suporte para capturar janelas/telas no Electron
@@ -1419,12 +1791,169 @@ ipcMain.handle('get-desktop-sources', async () => {
 // ============================================================================
 // CONFIGURAÇÕES GERAIS DE DESKTOP (Bandeja do Sistema e Inicialização com Windows)
 // ============================================================================
-ipcMain.handle('get-desktop-settings', () => {
-  let openAtLogin = false;
+function getEffectiveOpenAtLoginSync() {
   try {
+    if (process.platform === 'win32') {
+      const loginWithPath = app.getLoginItemSettings({ path: process.execPath, args: [] });
+      const loginDefault = app.getLoginItemSettings();
+      const activeWithPath = Boolean(loginWithPath.openAtLogin && loginWithPath.executableWillLaunchAtLogin !== false);
+      const activeDefault = Boolean(loginDefault.openAtLogin && loginDefault.executableWillLaunchAtLogin !== false);
+      return activeWithPath || activeDefault;
+    }
     const loginItem = app.getLoginItemSettings();
-    openAtLogin = !!loginItem.openAtLogin;
-  } catch (e) {}
+    return !!loginItem.openAtLogin;
+  } catch (e) {
+    return false;
+  }
+}
+
+function getWindowsLoginRegistryNames() {
+  const appName = String(app.getName() || 'Sussurro RPG').trim();
+  return Array.from(new Set([
+    `electron.app.${appName}`,
+    appName,
+    'electron.app.Sussurro RPG',
+    'Sussurro RPG',
+    'Sussurro',
+    'com.sussurro.rpg'
+  ].filter(Boolean)));
+}
+
+function syncWindowsStartupRegistry(wantEnabled) {
+  if (process.platform !== 'win32') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const names = getWindowsLoginRegistryNames();
+    const namesArrayLiteral = names.map(n => psSingleQuote(n)).join(', ');
+    const execPathQuoted = psSingleQuote(process.execPath);
+    const appNameQuoted = psSingleQuote(`electron.app.${app.getName() || 'Sussurro RPG'}`);
+    const isStore = !!process.windowsStore;
+
+    const psLines = [
+      `$ErrorActionPreference = 'SilentlyContinue'`,
+      `$enable = ${wantEnabled ? '$true' : '$false'}`,
+      `$isStore = ${isStore ? '$true' : '$false'}`,
+      `$execPath = ${execPathQuoted}`,
+      `$primaryKey = ${appNameQuoted}`,
+      `$names = @(${namesArrayLiteral})`,
+      `$runPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'`,
+      `$approvedRunPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'`,
+      `$approvedFolderPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder'`,
+      `$startupDir = [Environment]::GetFolderPath('Startup')`,
+      `$lnkName = 'Sussurro RPG.lnk'`,
+      `$lnkPath = if ($startupDir) { Join-Path $startupDir $lnkName } else { $null }`,
+      `function Clear-DisabledStartup($regPath, $keys) {`,
+      `  if (-not (Test-Path $regPath)) { return }`,
+      `  foreach ($k in $keys) {`,
+      `    if (Get-ItemProperty -Path $regPath -Name $k -ErrorAction SilentlyContinue) {`,
+      `      Remove-ItemProperty -Path $regPath -Name $k -ErrorAction SilentlyContinue`,
+      `    }`,
+      `  }`,
+      `}`,
+      `$matchedRunKeys = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)`,
+      `foreach ($n in $names) { [void]$matchedRunKeys.Add($n) }`,
+      `if (Test-Path $runPath) {`,
+      `  $props = Get-ItemProperty -Path $runPath`,
+      `  if ($props) {`,
+      `    foreach ($p in $props.PSObject.Properties) {`,
+      `      if ($p.Name -like 'PS*') { continue }`,
+      `      $valStr = [string]$p.Value`,
+      `      if ($valStr -and ($valStr.IndexOf($execPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $valStr -match 'Sussurro(\s*RPG)?\.exe')) {`,
+      `        [void]$matchedRunKeys.Add($p.Name)`,
+      `      }`,
+      `    }`,
+      `  }`,
+      `}`,
+      `if ($isStore) {`,
+      `  Clear-DisabledStartup $approvedRunPath $matchedRunKeys`,
+      `  Clear-DisabledStartup $runPath $matchedRunKeys`,
+      `  if ($enable -and $lnkPath) {`,
+      `    Clear-DisabledStartup $approvedFolderPath @($lnkName, 'Sussurro.lnk')`,
+      `    $pkg = Get-AppxPackage -Name ${psSingleQuote(STORE_PACKAGE_NAME)} | Select-Object -First 1`,
+      `    if ($pkg -and $pkg.PackageFamilyName) {`,
+      `      $wsh = New-Object -ComObject WScript.Shell`,
+      `      $sc = $wsh.CreateShortcut($lnkPath)`,
+      `      $sc.TargetPath = 'explorer.exe'`,
+      `      $sc.Arguments = "shell:AppsFolder\\$($pkg.PackageFamilyName)!${STORE_APP_ID}"`,
+      `      $sc.Description = 'Sussurro RPG'`,
+      `      $sc.Save()`,
+      `    }`,
+      `    Write-Output ($lnkPath -and (Test-Path $lnkPath))`,
+      `  } else {`,
+      `    if ($lnkPath -and (Test-Path $lnkPath)) { Remove-Item -Path $lnkPath -Force -ErrorAction SilentlyContinue }`,
+      `    Clear-DisabledStartup $approvedFolderPath @($lnkName, 'Sussurro.lnk')`,
+      `    Write-Output $false`,
+      `  }`,
+      `} else {`,
+      `  if ($enable) {`,
+      `    if (-not (Test-Path $runPath)) { New-Item -Path $runPath -Force | Out-Null }`,
+      `    # Limpa chaves antigas duplicadas/desativadas do Sussurro no StartupApproved e Run`,
+      `    Clear-DisabledStartup $approvedRunPath $matchedRunKeys`,
+      `    foreach ($k in @($matchedRunKeys)) {`,
+      `      if ($k -ne $primaryKey -and (Get-ItemProperty -Path $runPath -Name $k -ErrorAction SilentlyContinue)) {`,
+      `        Remove-ItemProperty -Path $runPath -Name $k -ErrorAction SilentlyContinue`,
+      `      }`,
+      `    }`,
+      `    Set-ItemProperty -Path $runPath -Name $primaryKey -Value ('"' + $execPath + '"') -Type String`,
+      `    $curVal = (Get-ItemProperty -Path $runPath -Name $primaryKey -ErrorAction SilentlyContinue).$primaryKey`,
+      `    Write-Output ([bool]$curVal)`,
+      `  } else {`,
+      `    Clear-DisabledStartup $runPath $matchedRunKeys`,
+      `    Clear-DisabledStartup $approvedRunPath $matchedRunKeys`,
+      `    if ($lnkPath -and (Test-Path $lnkPath)) { Remove-Item -Path $lnkPath -Force -ErrorAction SilentlyContinue }`,
+      `    Clear-DisabledStartup $approvedFolderPath @($lnkName, 'Sussurro.lnk')`,
+      `    Write-Output $false`,
+      `  }`,
+      `}`
+    ];
+
+    const encoded = Buffer.from(psLines.join('\r\n'), 'utf16le').toString('base64');
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], { timeout: 6000, windowsHide: true }, (err, stdout) => {
+      if (err) {
+        console.warn('[LoginSettings] Aviso ao sincronizar registro de inicialização:', err.message);
+        resolve(null);
+        return;
+      }
+      const out = String(stdout || '').trim().toLowerCase();
+      if (out === 'true') resolve(true);
+      else if (out === 'false') resolve(false);
+      else resolve(null);
+    });
+  });
+}
+
+function queryWindowsStoreStartupEnabled() {
+  if (process.platform !== 'win32' || !process.windowsStore) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const psLines = [
+      `$ErrorActionPreference = 'SilentlyContinue'`,
+      `$startupDir = [Environment]::GetFolderPath('Startup')`,
+      `$lnkName = 'Sussurro RPG.lnk'`,
+      `$lnkPath = if ($startupDir) { Join-Path $startupDir $lnkName } else { $null }`,
+      `if (-not $lnkPath -or -not (Test-Path $lnkPath)) { Write-Output 'false'; exit }`,
+      `$approvedFolderPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder'`,
+      `if (Test-Path $approvedFolderPath) {`,
+      `  $val = (Get-ItemProperty -Path $approvedFolderPath -Name $lnkName -ErrorAction SilentlyContinue).$lnkName`,
+      `  if ($val -is [byte[]] -and $val.Length -gt 0 -and ($val[0] -band 1) -eq 1) {`,
+      `    Write-Output 'false'; exit`,
+      `  }`,
+      `}`,
+      `Write-Output 'true'`
+    ];
+    const encoded = Buffer.from(psLines.join('\r\n'), 'utf16le').toString('base64');
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], { timeout: 4000, windowsHide: true }, (err, stdout) => {
+      if (err) return resolve(null);
+      const out = String(stdout || '').trim().toLowerCase();
+      resolve(out === 'true' ? true : (out === 'false' ? false : null));
+    });
+  });
+}
+
+ipcMain.handle('get-desktop-settings', async () => {
+  let openAtLogin = getEffectiveOpenAtLoginSync();
+  if (process.platform === 'win32' && process.windowsStore) {
+    const storeState = await queryWindowsStoreStartupEnabled();
+    if (typeof storeState === 'boolean') openAtLogin = storeState;
+  }
   return {
     minimizeToTray,
     openAtLogin
@@ -1451,21 +1980,62 @@ ipcMain.on('set-unread-badge', (_event, payload) => {
   }
 });
 
+ipcMain.on('show-presence-overlay', (_event, payload) => {
+  if (!payload || !payload.message) return;
+  showPresenceOverlayNotification(payload.message, payload.type === 'leave' ? 'leave' : 'join');
+});
+
+ipcMain.on('clear-presence-overlay', () => {
+  if (presenceOverlayHideTimer) {
+    clearTimeout(presenceOverlayHideTimer);
+    presenceOverlayHideTimer = null;
+  }
+  if (presenceOverlayWindow && !presenceOverlayWindow.isDestroyed()) {
+    presenceOverlayWindow.webContents.executeJavaScript('window.__clearPresenceNotices && window.__clearPresenceNotices();').catch(() => {});
+    if (presenceOverlayWindow.isVisible()) presenceOverlayWindow.hide();
+  }
+});
+
 ipcMain.on('set-minimize-to-tray', (_event, enabled) => {
   minimizeToTray = !!enabled;
   console.log('[Desktop] Minimizar para a bandeja configurado como:', minimizeToTray);
 });
 
-ipcMain.on('set-open-at-login', (_event, enabled) => {
+async function applyOpenAtLoginSetting(enabled) {
+  const want = !!enabled;
   try {
     app.setLoginItemSettings({
-      openAtLogin: !!enabled,
-      path: process.execPath
+      openAtLogin: want,
+      enabled: want,
+      path: process.execPath,
+      args: []
     });
-    console.log('[Desktop] Iniciar com o Windows configurado como:', enabled);
+    if (!want) {
+      // Garante remoção também de registros sem args/path explícito criados por versões antigas
+      app.setLoginItemSettings({ openAtLogin: false });
+    }
   } catch (e) {
     console.warn('[LoginSettings] Erro ao configurar login item:', e);
   }
+
+  let registryConfirmed = null;
+  if (process.platform === 'win32') {
+    registryConfirmed = await syncWindowsStartupRegistry(want);
+  }
+
+  const effective = typeof registryConfirmed === 'boolean'
+    ? registryConfirmed
+    : getEffectiveOpenAtLoginSync();
+  console.log('[Desktop] Iniciar com o Windows configurado como:', want, '(efetivo:', effective, ')');
+  return { ok: true, openAtLogin: effective };
+}
+
+ipcMain.handle('set-open-at-login', async (_event, enabled) => {
+  return applyOpenAtLoginSetting(enabled);
+});
+
+ipcMain.on('set-open-at-login', (_event, enabled) => {
+  applyOpenAtLoginSetting(enabled).catch(() => {});
 });
 
 // Escaneamento de imagens em pastas locais no Electron (file:// protocol)
@@ -2034,6 +2604,7 @@ ipcMain.on('unregister-global-hotkey', () => {
 
 app.on('will-quit', () => {
   destroyTrayMenuWindow();
+  destroyPresenceOverlayWindow();
   unregisterActiveHotkey();
   globalShortcut.unregisterAll();
   if (instancePipeServer) {

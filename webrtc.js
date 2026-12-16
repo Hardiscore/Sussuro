@@ -10,6 +10,7 @@ import {
   initFirebase, 
   ref, 
   set, 
+  update,
   onValue, 
   onChildAdded, 
   onChildChanged,
@@ -140,6 +141,11 @@ export class TavernWebRTC {
       role: options.role || 'jogador', // 'mestre' ou 'jogador'
       classIcon: options.classIcon || '⚔️',
       customAvatar: options.customAvatar || null,
+      accountUid: options.accountUid || null,
+      accountHandle: options.accountHandle || null,
+      accountUsername: options.accountUsername || null,
+      clientOwnerId: options.clientOwnerId || null,
+      isAdmin: !!options.isAdmin,
       audioMuted: false,
       videoOff: false,
       isScreenSharing: false,
@@ -151,6 +157,7 @@ export class TavernWebRTC {
     };
     this.isObserver = !!options.observer;
     this.isPrivate = !!options.isPrivate;
+    this.isPermanent = !!options.isPermanent;
     // Todos os registros da sala no Firebase (inclui quem foi ignorado), usado no limite de 15 pessoas
     this.roomRoster = new Map();
     this.capacityCheckTimer = null;
@@ -169,6 +176,7 @@ export class TavernWebRTC {
     this.selectedAudioDeviceId = options.audioDeviceId || null;
     this.selectedVideoDeviceId = options.videoDeviceId || null;
     this.hayfaPcMode = options.hayfaPcMode || false;
+    this.audioOnlyDataSaver = !!options.audioOnlyDataSaver;
 
     // Conexões Mesh: peerId -> { connection: RTCPeerConnection, dataChannel, remoteStream, pendingCandidates: [], isPolite: boolean }
     this.peers = new Map();
@@ -201,6 +209,9 @@ export class TavernWebRTC {
     this.hasAudioDevice = true;
     this._signalSeq = 0;
     this._hbSeq = 0;
+    this._lastRtdbMetaWriteAt = 0;
+    this._avatarTransferSeq = 0;
+    this._incomingAvatarChunks = new Map();
     this._leftRoom = false;
     this._tabId = getLocalTabId();
     this.peerQueues = new Map();
@@ -219,7 +230,7 @@ export class TavernWebRTC {
     this.micCompressor = null;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '1.2.11';
+    this.appVersion = options.appVersion || '2.0.0';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -236,8 +247,8 @@ export class TavernWebRTC {
     this.onDataMessage = options.onDataMessage || (() => {});
     this.onStatusChange = options.onStatusChange || (() => {});
     this.onNoAudioWarning = options.onNoAudioWarning || (() => {});
-    this.onMicSilenceState = options.onMicSilenceState || (() => {});
     this.onRoomPrivacyChanged = options.onRoomPrivacyChanged || (() => {});
+    this.onRoomMetaLoaded = options.onRoomMetaLoaded || (() => {});
     this.onFirebaseRoomReady = options.onFirebaseRoomReady || null;
     this.onVersionMismatch = options.onVersionMismatch || (() => {});
     this.onDiceBlockedStateChange = options.onDiceBlockedStateChange || (() => {});
@@ -250,28 +261,21 @@ export class TavernWebRTC {
     this.onWhisperTargetChanged = options.onWhisperTargetChanged || (() => {});
     // Chamado quando o áudio de um peer parou de chegar (passo 1 do reparo: reanexar na tela)
     this.onPeerMediaStalled = options.onPeerMediaStalled || (() => {});
+    this.onTelemetryLog = options.onTelemetryLog || (() => {});
     this._actionSeq = 0;
     this._seenActionIds = new Set();
-    this._micSilenceActive = false;
-    this._micSilenceReason = null;
-    this._micSilenceElapsedMs = 0;
-    this._micZeroElapsedMs = 0;
-    this._micTrackMutedElapsedMs = 0;
-    this._micSilenceLastTick = 0;
   }
 
-  _resetMicSilenceTracker(notifyClear = true) {
-    this._micSilenceElapsedMs = 0;
-    this._micZeroElapsedMs = 0;
-    this._micTrackMutedElapsedMs = 0;
-    this._micSilenceLastTick = Date.now();
-    if (this._micSilenceActive) {
-      this._micSilenceActive = false;
-      this._micSilenceReason = null;
-      if (notifyClear) {
-        this.onMicSilenceState(false, null);
-      }
-    }
+  _emitTelemetry(level, category, message, details = null) {
+    try {
+      this.onTelemetryLog({
+        level: level || 'error',
+        category: category || 'webrtc',
+        message: String(message || '').slice(0, 220),
+        details: details ? String(details).slice(0, 400) : null,
+        roomId: this.roomId || null
+      });
+    } catch (e) {}
   }
 
   /**
@@ -724,21 +728,16 @@ export class TavernWebRTC {
       let lastSpokeTime = 0;
 
       if (this.audioMeterInterval) clearInterval(this.audioMeterInterval);
-      this._resetMicSilenceTracker(true);
 
       this.audioMeterInterval = setInterval(() => {
         const now = Date.now();
-        const prevTick = this._micSilenceLastTick || now;
-        const elapsedMs = Math.min(250, Math.max(0, now - prevTick));
-        this._micSilenceLastTick = now;
 
         if (!this.localStream || this.userInfo.audioMuted || !this.hasAudioDevice || this.userInfo.noAudioDevice) {
           gateIsOpen = false;
-          this._resetMicSilenceTracker(true);
           if (wasSpeaking) {
             wasSpeaking = false;
             this.userInfo.isSpeaking = false;
-            this.broadcastMetadata();
+            this.broadcastMetadata(false, { skipFirebase: true });
             this.onSpeakingState('local', false, 0);
             this.onNoiseGateState(false, 0, this.noiseGateThreshold);
           }
@@ -756,51 +755,6 @@ export class TavernWebRTC {
         }
         const rms = Math.sqrt(sumSquares / timeData.length);
         const level = rms * 100; // Precisão contínua em ponto flutuante (0 a 100+)
-
-        const isHidden = typeof document !== 'undefined' && document.hidden;
-        const isContextRunning = !!(this.audioContext && this.audioContext.state === 'running');
-        if (isContextRunning && !isHidden) {
-          const trackDeadOrMuted = !this.rawAudioTrack || this.rawAudioTrack.readyState !== 'live' || this.rawAudioTrack.muted;
-          const isDigitalZero = rms < 0.00002;
-          const isSilentLevel = level < 0.25;
-
-          if (!trackDeadOrMuted && !isSilentLevel) {
-            this._resetMicSilenceTracker(true);
-          } else {
-            if (trackDeadOrMuted) {
-              this._micTrackMutedElapsedMs += elapsedMs;
-            } else {
-              this._micTrackMutedElapsedMs = 0;
-            }
-
-            if (isDigitalZero) {
-              this._micZeroElapsedMs += elapsedMs;
-            } else {
-              this._micZeroElapsedMs = 0;
-            }
-
-            if (isSilentLevel) {
-              this._micSilenceElapsedMs += elapsedMs;
-            } else {
-              this._micSilenceElapsedMs = 0;
-            }
-
-            let nextReason = null;
-            if (this._micTrackMutedElapsedMs >= 12000) {
-              nextReason = 'track-muted';
-            } else if (this._micZeroElapsedMs >= 35000) {
-              nextReason = 'digital-zero';
-            } else if (this._micSilenceElapsedMs >= 60000) {
-              nextReason = 'prolonged-silence';
-            }
-
-            if (nextReason && (!this._micSilenceActive || this._micSilenceReason !== nextReason)) {
-              this._micSilenceActive = true;
-              this._micSilenceReason = nextReason;
-              this.onMicSilenceState(true, nextReason);
-            }
-          }
-        }
 
         const isGateMode = this.noiseSuppressionMode === 'noisegate';
         const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
@@ -855,7 +809,7 @@ export class TavernWebRTC {
         if (voiceActive !== wasSpeaking) {
           wasSpeaking = voiceActive;
           this.userInfo.isSpeaking = voiceActive;
-          this.broadcastMetadata();
+          this.broadcastMetadata(false, { skipFirebase: true });
           this.onSpeakingState('local', voiceActive, Math.round(level));
         }
       }, 50);
@@ -981,6 +935,7 @@ export class TavernWebRTC {
       return true;
     } catch (err) {
       console.error('[WebRTC] Erro ao trocar microfone:', err);
+      this._emitTelemetry('error', 'media', 'Erro ao trocar microfone', err?.message || String(err));
       return false;
     }
   }
@@ -1029,6 +984,7 @@ export class TavernWebRTC {
       return true;
     } catch (err) {
       console.error('[WebRTC] Erro ao trocar câmera:', err);
+      this._emitTelemetry('error', 'media', 'Erro ao trocar câmera', err?.message || String(err));
       return false;
     }
   }
@@ -1038,11 +994,6 @@ export class TavernWebRTC {
    */
   setAudioEnabled(enabled) {
     this.userInfo.audioMuted = !enabled;
-    if (!enabled) {
-      this._resetMicSilenceTracker(true);
-    } else {
-      this._micSilenceLastTick = Date.now();
-    }
     if (enabled && this.audioContext && this.audioContext.state === 'suspended') {
       this.audioContext.resume().catch(() => {});
     }
@@ -1152,7 +1103,7 @@ export class TavernWebRTC {
 
         // Anexa ou substitui a faixa de câmera sem nunca tocar nos transceivers de transmissão de tela
         const screenTracks = this.screenStream ? this.screenStream.getTracks() : [];
-        await Promise.all(Array.from(this.peers.keys()).map(peerId =>
+        await Promise.allSettled(Array.from(this.peers.keys()).map(peerId =>
           this.enqueuePeerSignaling(peerId, async () => {
             const peer = this.peers.get(peerId);
             if (!peer || !peer.connection || peer.connection.connectionState === 'closed' || this._leftRoom) return;
@@ -1173,7 +1124,7 @@ export class TavernWebRTC {
               if (vt && vt.sender) {
                 await vt.sender.replaceTrack(videoTrack);
                 try { if (this.localStream && typeof vt.sender.setStreams === 'function') vt.sender.setStreams(this.localStream); } catch (e) {}
-                vt.direction = 'sendrecv';
+                vt.direction = this.audioOnlyDataSaver ? 'sendonly' : 'sendrecv';
                 peer.cameraTransceiver = vt;
                 videoSender = vt.sender;
               } else {
@@ -1188,8 +1139,9 @@ export class TavernWebRTC {
             } else {
               await videoSender.replaceTrack(videoTrack);
               try { if (this.localStream && typeof videoSender.setStreams === 'function') videoSender.setStreams(this.localStream); } catch (e) {}
-              if (peer.cameraTransceiver && peer.cameraTransceiver.direction !== 'sendrecv') {
-                peer.cameraTransceiver.direction = 'sendrecv';
+              const targetCamDir = this.audioOnlyDataSaver ? 'sendonly' : 'sendrecv';
+              if (peer.cameraTransceiver && peer.cameraTransceiver.direction !== targetCamDir) {
+                peer.cameraTransceiver.direction = targetCamDir;
               }
             }
 
@@ -1471,14 +1423,14 @@ export class TavernWebRTC {
       this.broadcastMetadata();
 
       // 2. Adiciona faixas de tela aos peers conectados em transceivers próprios e renegocia com identificação explícita
-      await Promise.all(Array.from(this.peers.keys()).map(peerId =>
+      await Promise.allSettled(Array.from(this.peers.keys()).map(peerId =>
         this.enqueuePeerSignaling(peerId, async () => {
           const peer = this.peers.get(peerId);
           if (!peer || !peer.connection || peer.connection.connectionState === 'closed' || this._leftRoom) return;
           const pc = peer.connection;
           try {
             this.ensureScreenTracksAttached(peer);
-            this.applyQualityProfileToConnection(pc);
+            this.applyQualityProfileToConnection(pc, peer.adaptiveProfile || 'balanced');
             if (pc.signalingState !== 'stable') {
               setTimeout(() => this.retryNegotiation(peerId, 'screen-start', false), 600);
               return;
@@ -1518,6 +1470,7 @@ export class TavernWebRTC {
       return true;
     } catch (err) {
       console.error('[WebRTC] Erro ao iniciar compartilhamento de tela:', err);
+      this._emitTelemetry('error', 'media', 'Erro ao compartilhar tela', err?.message || String(err));
       this.teardownAppAudio();
       if (typeof showLayoutNotification === 'function') {
         showLayoutNotification('Erro ao iniciar transmissão: ' + (err.message || 'Permissão negada ou não suportada'));
@@ -1646,7 +1599,7 @@ export class TavernWebRTC {
     // 2. Encerra faixas da tela local e remove dos RTCPeerConnections
     if (this.screenStream) {
       const screenTracks = this.screenStream.getTracks();
-      await Promise.all(Array.from(this.peers.keys()).map(peerId =>
+      await Promise.allSettled(Array.from(this.peers.keys()).map(peerId =>
         this.enqueuePeerSignaling(peerId, async () => {
           const peer = this.peers.get(peerId);
           if (!peer || !peer.connection || peer.connection.connectionState === 'closed' || this._leftRoom) return;
@@ -1784,6 +1737,7 @@ export class TavernWebRTC {
 
     // 3. Fallback para BroadcastChannel local
     console.warn(`[WebRTC] Usando BroadcastChannel local isolado (${firebaseFallbackReason || 'sem servidor'}).`);
+    this._emitTelemetry('warn', 'network', 'Sem sinalização Firebase/Servidor (Modo Local Mesh)', firebaseFallbackReason || 'fallback');
     this.onStatusChange({ 
       type: 'signaling', 
       mode: 'local_broadcast', 
@@ -1944,30 +1898,50 @@ export class TavernWebRTC {
     // Limpa imediatamente registros fantasmas de abas/janelas anteriores deste mesmo dispositivo que travaram/fecharam
     await this.cleanupCrashedLocalTabs();
 
-    // Se a sala está vazia, limpa restos antigos e grava privacidade (meta/isPrivate) ANTES de registrar o peer.
-    // Se já existem participantes, herda o estado privado da sala para ela nunca vazar na lista pública.
+    // Se a sala está vazia, limpa restos antigos e grava privacidade/permanência (meta) ANTES de registrar o peer.
+    // Se já existem participantes, herda o estado privado/permanente da sala.
     const metaRef = ref(this.firebaseDb, `rooms/${this.roomId}/meta`);
     try {
       const [existingPeers, existingMeta] = await Promise.all([
         get(ref(this.firebaseDb, `rooms/${this.roomId}/peers`)),
         get(metaRef).catch(() => null)
       ]);
+      const metaVal = existingMeta && existingMeta.exists() ? existingMeta.val() : null;
+      const isPerm = !!(metaVal?.isPermanent || this.isPermanent);
+      this.isPermanent = isPerm;
+      if (metaVal && typeof metaVal === 'object') {
+        try { this.onRoomMetaLoaded(metaVal); } catch (e) {}
+      }
+
       if (!existingPeers.exists()) {
         await remove(ref(this.firebaseDb, `rooms/${this.roomId}/chat`));
         await remove(ref(this.firebaseDb, `rooms/${this.roomId}/observerChat`));
-        if (this.isPrivate) {
+        if (isPerm) {
+          const preservedMeta = {
+            ...(metaVal && typeof metaVal === 'object' ? metaVal : {}),
+            isPermanent: true,
+            isPrivate: metaVal && typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!this.isPrivate,
+            updatedAt: Date.now()
+          };
+          this.isPrivate = !!preservedMeta.isPrivate;
+          await set(metaRef, removeUndefined(preservedMeta)).catch(() => {});
+        } else if (this.isPrivate) {
           await set(metaRef, { isPrivate: true, updatedAt: Date.now() });
         } else {
           await remove(metaRef).catch(() => {});
         }
       } else {
-        const metaVal = existingMeta && existingMeta.exists() ? existingMeta.val() : null;
         const peersObj = existingPeers.val() || {};
         const anyPrivatePeer = Object.values(peersObj).some(p => p && p.roomPrivate === true);
         if (metaVal?.isPrivate === true || anyPrivatePeer) {
           this.isPrivate = true;
           if (metaVal?.isPrivate !== true) {
-            await set(metaRef, { isPrivate: true, updatedAt: Date.now() }).catch(() => {});
+            const nextMeta = {
+              ...(metaVal && typeof metaVal === 'object' ? metaVal : {}),
+              isPrivate: true,
+              updatedAt: Date.now()
+            };
+            await set(metaRef, removeUndefined(nextMeta)).catch(() => {});
           }
         } else {
           this.isPrivate = false;
@@ -1982,26 +1956,63 @@ export class TavernWebRTC {
     const now = Date.now();
     this.userInfo.joinedAt = now;
     this._hbSeq = 1;
+    this._lastRtdbMetaWriteAt = now;
+    const mySignalsRef = ref(this.firebaseDb, `rooms/${this.roomId}/signals/${this.myPeerId}`);
+    const buildPresencePayload = () => {
+      this._hbSeq = (this._hbSeq || 0) + 1;
+      const ts = Date.now();
+      this._lastRtdbMetaWriteAt = ts;
+      return removeUndefined({
+        id: this.myPeerId,
+        ...this.getRtdbSafeUserInfo(),
+        hb: this._hbSeq,
+        updatedAt: ts,
+        serverUpdatedAt: serverTimestamp()
+      });
+    };
+
     await set(myPeerRef, removeUndefined({
       id: this.myPeerId,
-      name: this.userInfo.name,
-      role: this.userInfo.role,
-      audioMuted: this.userInfo.audioMuted,
-      videoOff: this.userInfo.videoOff,
-      appVersion: this.appVersion,
-      observer: !!this.userInfo.observer,
-      roomPrivate: !!this.isPrivate,
-      joinedAt: this.userInfo.joinedAt,
+      ...this.getRtdbSafeUserInfo(),
+      hb: this._hbSeq,
       updatedAt: now,
-      serverUpdatedAt: serverTimestamp(),
-      hb: this._hbSeq
+      serverUpdatedAt: serverTimestamp()
     }));
 
-    // Remove do banco ao desconectar
-    onDisconnect(myPeerRef).remove();
+    const armOnDisconnect = () => {
+      if (this._leftRoom) return;
+      try { onDisconnect(myPeerRef).remove(); } catch (e) {}
+      try { onDisconnect(mySignalsRef).remove(); } catch (e) {}
+    };
+
+    // Remove do banco ao desconectar e re-arma automaticamente em qualquer reconexão do RTDB
+    armOnDisconnect();
+    let initialConnectedHandled = false;
+    let sawRtdbDisconnect = false;
+    const connectedRef = ref(this.firebaseDb, '.info/connected');
+    const unsubscribeConnected = onValue(connectedRef, (snap) => {
+      if (this._leftRoom) return;
+      const isConnected = snap.val() === true;
+      if (!isConnected) {
+        if (initialConnectedHandled) {
+          sawRtdbDisconnect = true;
+          this._emitTelemetry('disconnect', 'network', 'Queda de conexão com o Firebase RTDB durante a chamada');
+        }
+        return;
+      }
+      armOnDisconnect();
+      if (!initialConnectedHandled) {
+        initialConnectedHandled = true;
+        return;
+      }
+      if (sawRtdbDisconnect) {
+        sawRtdbDisconnect = false;
+        this._emitTelemetry('warn', 'network', 'Conexão com o Firebase RTDB restaurada');
+        set(myPeerRef, buildPresencePayload()).catch(() => {});
+      }
+    });
+
     if (typeof this.onFirebaseRoomReady === 'function') { try { this.onFirebaseRoomReady(this.firebaseDb, this.roomId); } catch (e) {} }
-    // Também limpa a caixa de sinais deste peer para não deixar a sala "fantasma" no Firebase
-    try { onDisconnect(ref(this.firebaseDb, `rooms/${this.roomId}/signals/${this.myPeerId}`)).remove(); } catch (e) {}
 
     // Mantém presença local e heartbeat no Firebase para detectar quedas/travamentos rapidamente
     this.startFirebasePresenceMaintenance();
@@ -2010,27 +2021,37 @@ export class TavernWebRTC {
     const peersRef = ref(this.firebaseDb, `rooms/${this.roomId}/peers`);
     const unsubscribePeers = onChildAdded(peersRef, (snapshot) => {
       const peerData = snapshot.val();
-      if (peerData && peerData.id !== this.myPeerId) {
-        this.roomRoster.set(peerData.id, peerData);
-        this.peerLocalHeartbeats.set(peerData.id, { hb: peerData.hb, localAt: Date.now() });
-        this.scheduleObserverCapacityCheck();
-        this.handlePeerDiscovered(peerData.id, peerData);
-      }
+      const peerId = (peerData && peerData.id) || snapshot.key;
+      if (!peerId || peerId === this.myPeerId) return;
+      // Ignora nós parciais sem identificação completa (evita criar chave undefined ou falso aviso de versão)
+      if (!peerData || !peerData.id || !peerData.name) return;
+
+      this.roomRoster.set(peerId, peerData);
+      this.peerLocalHeartbeats.set(peerId, { hb: peerData.hb, updatedAt: peerData.updatedAt, localAt: Date.now() });
+      this.scheduleObserverCapacityCheck();
+      this.handlePeerDiscovered(peerId, peerData);
     });
 
     const unsubscribePeerChanged = onChildChanged(peersRef, (snapshot) => {
       const peerData = snapshot.val();
-      if (peerData && peerData.id !== this.myPeerId) {
-        this.roomRoster.set(peerData.id, peerData);
-        const prev = this.peerLocalHeartbeats.get(peerData.id);
-        if (!prev || peerData.hb !== prev.hb || peerData.updatedAt !== prev.updatedAt) {
-          this.peerLocalHeartbeats.set(peerData.id, {
-            hb: peerData.hb,
-            updatedAt: peerData.updatedAt,
-            localAt: Date.now()
-          });
-        }
-        this.handlePeerMetaReceived(peerData.id, peerData);
+      const peerId = (peerData && peerData.id) || snapshot.key;
+      if (!peerId || peerId === this.myPeerId) return;
+      if (!peerData || !peerData.id || !peerData.name) return;
+
+      this.roomRoster.set(peerId, peerData);
+      const prev = this.peerLocalHeartbeats.get(peerId);
+      if (!prev || peerData.hb !== prev.hb || peerData.updatedAt !== prev.updatedAt) {
+        this.peerLocalHeartbeats.set(peerId, {
+          hb: peerData.hb,
+          updatedAt: peerData.updatedAt,
+          localAt: Date.now()
+        });
+      }
+      if (!this.peers.has(peerId)) {
+        this.scheduleObserverCapacityCheck();
+        this.handlePeerDiscovered(peerId, peerData);
+      } else {
+        this.handlePeerMetaReceived(peerId, peerData);
       }
     });
 
@@ -2050,10 +2071,13 @@ export class TavernWebRTC {
       const signal = snapshot.val();
       const signalKey = snapshot.key;
       if (signal) {
-        await this.handleIncomingSignal(signal);
-        // Remove sinal processado para não acumular
         const signalItemRef = ref(this.firebaseDb, `rooms/${this.roomId}/signals/${this.myPeerId}/${signalKey}`);
-        remove(signalItemRef).catch(() => {});
+        try {
+          await this.handleIncomingSignal(signal);
+        } finally {
+          // Remove sinal processado mesmo se houver erro para não acumular lixo
+          remove(signalItemRef).catch(() => {});
+        }
       }
     });
 
@@ -2064,6 +2088,7 @@ export class TavernWebRTC {
     this.signalingCleanups.push(() => {
       this.stopFirebasePresenceMaintenance();
       this.clearLocalActiveTab();
+      unsubscribeConnected();
       unsubscribePeers();
       unsubscribePeerChanged();
       unsubscribePeerRemoved();
@@ -2071,9 +2096,15 @@ export class TavernWebRTC {
       Promise.resolve(remove(myPeerRef))
         .then(() => remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals/${myPeerIdSnapshot}`)))
         .then(() => get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/peers`)))
-        .then((snap) => {
-          // Se ninguém sobrou, apaga a sala inteira
-          if (!snap.exists()) return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}`));
+        .then(async (snap) => {
+          // Se ninguém sobrou, preserva salas permanentes e apaga apenas salas temporárias
+          if (!snap.exists()) {
+            const metaSnap = await get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta`)).catch(() => null);
+            if (metaSnap && metaSnap.exists() && metaSnap.val()?.isPermanent === true) {
+              return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals`)).catch(() => {});
+            }
+            return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}`));
+          }
         })
         .catch(() => {});
     });
@@ -2092,7 +2123,10 @@ export class TavernWebRTC {
       const seq = String(++this._signalSeq).padStart(6, '0');
       const sigKey = `${Date.now()}_${seq}_${this.myPeerId}`;
       const newSignalRef = ref(this.firebaseDb, `rooms/${this.roomId}/signals/${toPeerId}/${sigKey}`);
-      await set(newSignalRef, sanitized);
+      await Promise.race([
+        set(newSignalRef, sanitized),
+        new Promise((resolve) => setTimeout(resolve, 6000))
+      ]);
     } catch (err) {
       console.warn('[WebRTC] Erro ao gravar sinal no Firebase:', err);
     }
@@ -2177,6 +2211,11 @@ export class TavernWebRTC {
       const wasMuted = !!p.peerInfo?.audioMuted;
       const prevVideoOff = p.peerInfo?.videoOff;
       const nextInfo = { ...p.peerInfo, ...userInfo };
+      if (!Object.prototype.hasOwnProperty.call(userInfo, 'customAvatar') || userInfo.customAvatar === undefined) {
+        if (p.peerInfo && p.peerInfo.customAvatar !== undefined) {
+          nextInfo.customAvatar = p.peerInfo.customAvatar;
+        }
+      }
 
       // Evita desligar câmera por pacote desatualizado/oscilação se ainda houver vídeo ativo ou ICE recuperando
       if (userInfo.videoOff === true && prevVideoOff !== true) {
@@ -2351,7 +2390,11 @@ export class TavernWebRTC {
       const existing = this.peers.get(peerId);
       const wasObserver = !!existing.peerInfo?.observer;
       const nowObserver = !!(peerInfo && peerInfo.observer);
-      existing.peerInfo = { ...existing.peerInfo, ...peerInfo, _isPlaceholder: false };
+      const mergedPeerInfo = { ...existing.peerInfo, ...peerInfo, _isPlaceholder: false };
+      if (peerInfo && peerInfo.customAvatar === undefined && existing.peerInfo?.customAvatar !== undefined) {
+        mergedPeerInfo.customAvatar = existing.peerInfo.customAvatar;
+      }
+      existing.peerInfo = mergedPeerInfo;
       if (nowObserver !== wasObserver) {
         // Tipo de participante mudou em relação ao placeholder: recria com trilhas corretas
         this.closePeer(peerId);
@@ -2380,11 +2423,9 @@ export class TavernWebRTC {
           const hbSilentMs = hbRec ? (Date.now() - hbRec.localAt) : 0;
           const isOldDead = !pc ||
             pc.connectionState === 'failed' ||
-            pc.connectionState === 'disconnected' ||
             pc.connectionState === 'closed' ||
             pc.iceConnectionState === 'failed' ||
-            pc.iceConnectionState === 'disconnected' ||
-            hbSilentMs > 12000;
+            hbSilentMs > 15000;
           if (isOldDead) {
             console.warn(`[WebRTC] Substituindo sessão fantasma anterior de ${peerInfo.name} (${oldId} -> ${peerId}).`);
             this.removeGhostPeerEverywhere(oldId);
@@ -2492,6 +2533,8 @@ export class TavernWebRTC {
       cameraEndGraceExtends: 0,
       audioEndGraceTimer: null,
       audioEndGraceExtends: 0,
+      adaptiveProfile: 'balanced',
+      _adaptiveStats: { prevPacketsSent: 0, prevPacketsLost: 0 },
       // Estado do vigia de áudio e das tentativas de reparo (ver checkPeerMedia)
       health: { lastBytes: 0, lastProgress: Date.now(), lastAction: 0, next: 0, cycles: 0, waits: 0, gaveUp: false, checking: false }
     };
@@ -2526,6 +2569,7 @@ export class TavernWebRTC {
       if (!hasVideoTr) {
         peerData.cameraTransceiver = pc.addTransceiver('video', { direction: 'sendrecv', streams: localStreams });
       }
+      this.applyVideoReceivePreference(pc, peerData);
     } catch (e) {}
 
     // Se estiver transmitindo tela ao conectar novo participante, anexa faixas da tela em transceivers sendonly próprios
@@ -2580,6 +2624,7 @@ export class TavernWebRTC {
         }
         // restartIce() sozinho não renegocia (não há handler de negotiationneeded): renegocia de verdade
         console.warn(`[WebRTC][ICE] Conexão com ${peerId} falhou. Renegociando.`);
+        this._emitTelemetry('error', 'webrtc', `Falha ICE com ${peerData.peerInfo?.name || peerId}`, `peerId=${peerId}`);
         this.retryNegotiation(peerId, 'ice-failed');
       } else if (pc.iceConnectionState === 'disconnected') {
         // Oscilações curtas (ex.: abrir um jogo em tela cheia) costumam voltar sozinhas em poucos segundos.
@@ -2593,6 +2638,7 @@ export class TavernWebRTC {
             const p = this.peers.get(peerId);
             if (p && p.connection === pc && pc.iceConnectionState === 'disconnected') {
               console.warn(`[WebRTC][ICE] ${peerId} continua desconectado após 10s. Renegociando.`);
+              this._emitTelemetry('disconnect', 'webrtc', `ICE desconectado (>10s) com ${peerData.peerInfo?.name || peerId}`, `peerId=${peerId}`);
               this.retryNegotiation(peerId, 'ice-disconnected');
             }
           }, 10000);
@@ -2606,13 +2652,14 @@ export class TavernWebRTC {
         peerData.health.gaveUp = false;
         peerData.health.cycles = 0;
         peerData.health.lastProgress = Date.now();
-        this.applyQualityProfileToConnection(pc);
+        this.applyQualityProfileToConnection(pc, peerData.adaptiveProfile || 'balanced');
         if (!peerData._tileNotified && !peerData.peerInfo?.observer) {
           peerData._tileNotified = true;
           this.onPeerStreamAdded(peerId, peerData.peerInfo || peerInfo, peerData.remoteStream);
         }
       } else if (pc.connectionState === 'failed') {
         console.warn(`[WebRTC][conexão] Conexão com ${peerId} falhou. Renegociando.`);
+        this._emitTelemetry('error', 'webrtc', `Conexão WebRTC falhou com ${peerData.peerInfo?.name || peerId}`, `peerId=${peerId}`);
         this.retryNegotiation(peerId, 'conn-failed');
       }
     };
@@ -2844,6 +2891,77 @@ export class TavernWebRTC {
   }
 
   /**
+   * Retorna metadados leves sem customAvatar para economizar banda do Firebase RTDB
+   */
+  getRtdbSafeUserInfo() {
+    const safe = { ...this.userInfo };
+    delete safe.customAvatar;
+    return safe;
+  }
+
+  /**
+   * Envia avatar customizado exclusivamente via WebRTC DataChannel (zero tráfego no Firebase)
+   */
+  sendAvatarToChannel(channel) {
+    if (!channel || channel.readyState !== 'open' || this.isObserver) return;
+    const avatar = this.userInfo?.customAvatar || null;
+    try {
+      if (!avatar || avatar.length <= 24000) {
+        channel.send(JSON.stringify({
+          type: 'peer-meta',
+          userInfo: { customAvatar: avatar }
+        }));
+        return;
+      }
+      const chunkSize = 16000;
+      const total = Math.ceil(avatar.length / chunkSize);
+      const transferId = ++this._avatarTransferSeq;
+      for (let idx = 0; idx < total; idx++) {
+        if (channel.readyState !== 'open') break;
+        channel.send(JSON.stringify({
+          type: 'peer-avatar-chunk',
+          transferId,
+          idx,
+          total,
+          data: avatar.slice(idx * chunkSize, (idx + 1) * chunkSize)
+        }));
+      }
+    } catch (e) {}
+  }
+
+  broadcastAvatarViaDataChannel() {
+    if (this.isObserver || this._leftRoom) return;
+    for (const peer of this.peers.values()) {
+      if (peer?.dataChannel && peer.dataChannel.readyState === 'open') {
+        this.sendAvatarToChannel(peer.dataChannel);
+      }
+    }
+  }
+
+  handleIncomingAvatarChunk(peerId, msg) {
+    if (!peerId || !msg || typeof msg.data !== 'string') return;
+    const total = Number(msg.total) || 0;
+    const idx = Number(msg.idx);
+    if (total <= 0 || total > 600 || !Number.isInteger(idx) || idx < 0 || idx >= total) return;
+    let entry = this._incomingAvatarChunks.get(peerId);
+    if (!entry || entry.transferId !== msg.transferId || entry.total !== total) {
+      entry = { transferId: msg.transferId, total, parts: new Array(total), received: 0 };
+      this._incomingAvatarChunks.set(peerId, entry);
+    }
+    if (entry.parts[idx] === undefined) {
+      entry.parts[idx] = msg.data;
+      entry.received++;
+    }
+    if (entry.received >= total) {
+      this._incomingAvatarChunks.delete(peerId);
+      const fullAvatar = entry.parts.join('');
+      if (fullAvatar.startsWith('data:image/')) {
+        this.handlePeerMetaReceived(peerId, { customAvatar: fullAvatar });
+      }
+    }
+  }
+
+  /**
    * Configura eventos do DataChannel (mensagens, rolagens de dados de RPG)
    */
   setupDataChannel(channel, peerId) {
@@ -2855,6 +2973,9 @@ export class TavernWebRTC {
           peerData.dataChannel = channel;
         }
         this.notifyDcWaiters(peerData, peerData.dataChannel);
+      }
+      if (this.userInfo?.customAvatar) {
+        this.sendAvatarToChannel(channel);
       }
     };
     channel.onclose = () => {
@@ -2873,6 +2994,14 @@ export class TavernWebRTC {
           console.log(`[WebRTC] Sinal de tela encerrada via DataChannel de ${peerId}`);
           const peerData = this.peers.get(peerId);
           this.finalizeRemoteScreenEnd(peerId, peerData);
+          return;
+        }
+        if (data && data.type === 'peer-meta' && data.userInfo) {
+          this.handlePeerMetaReceived(peerId, data.userInfo);
+          return;
+        }
+        if (data && data.type === 'peer-avatar-chunk') {
+          this.handleIncomingAvatarChunk(peerId, data);
           return;
         }
 
@@ -3400,6 +3529,8 @@ export class TavernWebRTC {
             }
           }
 
+          this.applyVideoReceivePreference(pc, peerObj);
+
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
 
@@ -3525,8 +3656,9 @@ export class TavernWebRTC {
   /**
    * Notifica peers sobre alteração de metadata local (mute, nome, etc)
    */
-  broadcastMetadata(isHeartbeat = false) {
+  broadcastMetadata(isHeartbeat = false, options = {}) {
     if (this._leftRoom) return;
+    const skipFirebase = !!(options && options.skipFirebase);
     const meta = {
       type: 'meta',
       userInfo: this.userInfo
@@ -3562,17 +3694,24 @@ export class TavernWebRTC {
       });
     }
 
-    // Se estiver no Firebase
-    if (this.isFirebaseMode && this.firebaseDb && this.roomId && !this._leftRoom) {
+    // Se estiver no Firebase (customAvatar fica apenas no P2P DataChannel e isSpeaking não grava no RTDB para economizar banda)
+    if (!skipFirebase && this.isFirebaseMode && this.firebaseDb && this.roomId && !this._leftRoom) {
       const myPeerRef = ref(this.firebaseDb, `rooms/${this.roomId}/peers/${this.myPeerId}`);
+      const now = Date.now();
+      if (isHeartbeat) {
+        // Se acabou de atualizar metadados recentemente, pula o heartbeat redundante
+        if (this._lastRtdbMetaWriteAt && (now - this._lastRtdbMetaWriteAt < 5000)) return;
+      }
       this._hbSeq = (this._hbSeq || 0) + 1;
+      this._lastRtdbMetaWriteAt = now;
+      // Usa set() com payload completo mesmo no heartbeat para nunca ressuscitar nó parcial sem id/name/appVersion
       set(myPeerRef, removeUndefined({
         id: this.myPeerId,
-        ...this.userInfo,
+        ...this.getRtdbSafeUserInfo(),
         hb: this._hbSeq,
-        updatedAt: Date.now(),
+        updatedAt: now,
         serverUpdatedAt: serverTimestamp()
-      })).catch(err => console.warn('[WebRTC] Erro ao atualizar status no Firebase:', err));
+      })).catch(err => console.warn('[WebRTC] Erro ao atualizar presença no Firebase:', err));
     }
   }
 
@@ -3604,19 +3743,11 @@ export class TavernWebRTC {
     }
 
     if (this.isFirebaseMode && this.firebaseDb && this.roomId && !this._leftRoom) {
-      const alwaysRelayTypes = new Set([
-        'rpg-dice-roll',
-        'gm-toggle-dice-rolling',
-        'gm-mute-player',
-        'gm-unmute-player',
-        'chat-msg',
-        'chat-file-offer'
-      ]);
-      const shouldAlwaysRelay = alwaysRelayTypes.has(rawObj.type);
+      // Só usa sinalização Firebase para quem ainda não está com DataChannel P2P aberto
       const targetPeerIds = new Set([...this.peers.keys(), ...this.roomRoster.keys()]);
       for (const peerId of targetPeerIds) {
         if (!peerId || peerId === this.myPeerId) continue;
-        if (shouldAlwaysRelay || !openChannelPeers.has(peerId)) {
+        if (!openChannelPeers.has(peerId)) {
           this.sendFirebaseSignal(peerId, {
             type: 'rpg-action',
             data: rawObj
@@ -3994,6 +4125,7 @@ export class TavernWebRTC {
   closePeer(peerId) {
     this.cleanupRemoteAudioAnalyser(peerId);
     this.peerQueues.delete(peerId);
+    if (this._incomingAvatarChunks) this._incomingAvatarChunks.delete(peerId);
     const peerObj = this.peers.get(peerId);
     if (peerObj) {
       this.notifyDcWaiters(peerObj, null);
@@ -4182,12 +4314,12 @@ export class TavernWebRTC {
     this.heartbeatInterval = setInterval(() => {
       if (this._leftRoom || !this.isFirebaseMode || !this.firebaseDb || !this.roomId) return;
       this.broadcastMetadata(true);
-    }, 10000);
+    }, 30000);
 
     this.pruneInterval = setInterval(() => {
       if (this._leftRoom || !this.isFirebaseMode || !this.firebaseDb || !this.roomId) return;
       this.pruneStalePeers();
-    }, 6000);
+    }, 8000);
   }
 
   stopFirebasePresenceMaintenance() {
@@ -4232,14 +4364,21 @@ export class TavernWebRTC {
       const silentMs = now - rec.localAt;
       const p = this.peers.get(peerId);
       const pc = p && p.connection;
-      const connDead = pc && (
+      const isActivelyConnected = !!(
+        pc &&
+        pc.connectionState === 'connected' &&
+        (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')
+      );
+      const connDead = !isActivelyConnected && !!(pc && (
         pc.connectionState === 'failed' ||
+        pc.connectionState === 'closed' ||
         pc.connectionState === 'disconnected' ||
         pc.iceConnectionState === 'failed' ||
         pc.iceConnectionState === 'disconnected'
-      );
+      ));
 
-      if (silentMs > 32000 || (connDead && silentMs > 18000)) {
+      // Nunca remove um peer com mídia P2P ativa por atraso de RTDB, e dá tolerância para lag momentâneo
+      if ((connDead && silentMs > 50000) || (!isActivelyConnected && silentMs > 75000) || silentMs > 110000) {
         console.warn(`[WebRTC] Participante fantasma detectado sem heartbeat há ${Math.round(silentMs / 1000)}s: ${rosterData.name || peerId}. Removendo da sala.`);
         this.removeGhostPeerEverywhere(peerId);
       }
@@ -4346,6 +4485,8 @@ export class TavernWebRTC {
     this.peerQueues.clear();
     this.roomRoster.clear();
     this.peerLocalHeartbeats.clear();
+    if (this._incomingAvatarChunks) this._incomingAvatarChunks.clear();
+    this._lastRtdbMetaWriteAt = 0;
     if (this._seenActionIds) this._seenActionIds.clear();
     if (this.capacityCheckTimer) {
       clearTimeout(this.capacityCheckTimer);
@@ -4404,61 +4545,95 @@ export class TavernWebRTC {
     this.adaptiveInterval = setInterval(async () => {
       if (!this.peers || this.peers.size === 0) return;
 
-      let totalRtt = 0;
-      let rttCount = 0;
-      let totalPacketsLost = 0;
-      let totalPacketsSent = 0;
+      let summaryRttSum = 0;
+      let summaryRttCount = 0;
+      let summaryDeltaLost = 0;
+      let summaryDeltaSent = 0;
+      let worstProfile = 'high';
 
       for (const peer of this.peers.values()) {
         const pc = peer.connection;
         if (!pc || pc.connectionState !== 'connected') continue;
+
+        let peerRttSum = 0;
+        let peerRttCount = 0;
+        let peerPacketsLost = 0;
+        let peerPacketsSent = 0;
 
         try {
           const stats = await pc.getStats();
           stats.forEach(report => {
             if (report.type === 'candidate-pair' && (report.state === 'succeeded' || report.nominated)) {
               if (typeof report.currentRoundTripTime === 'number') {
-                totalRtt += report.currentRoundTripTime * 1000;
-                rttCount++;
+                peerRttSum += report.currentRoundTripTime * 1000;
+                peerRttCount++;
               }
             }
             if (report.type === 'outbound-rtp' && report.kind === 'video') {
               if (typeof report.packetsSent === 'number') {
-                totalPacketsSent += report.packetsSent;
+                peerPacketsSent += report.packetsSent;
               }
             }
             if (report.type === 'remote-inbound-rtp' && report.kind === 'video') {
               if (typeof report.packetsLost === 'number') {
-                totalPacketsLost += report.packetsLost;
+                peerPacketsLost += report.packetsLost;
               }
             }
           });
-        } catch (err) {}
+        } catch (err) {
+          continue;
+        }
+
+        if (!peer._adaptiveStats) {
+          peer._adaptiveStats = { prevPacketsSent: peerPacketsSent, prevPacketsLost: peerPacketsLost };
+        }
+        const prev = peer._adaptiveStats;
+        const deltaSent = Math.max(0, peerPacketsSent >= prev.prevPacketsSent ? peerPacketsSent - prev.prevPacketsSent : peerPacketsSent);
+        const deltaLost = Math.max(0, peerPacketsLost >= prev.prevPacketsLost ? peerPacketsLost - prev.prevPacketsLost : peerPacketsLost);
+        prev.prevPacketsSent = peerPacketsSent;
+        prev.prevPacketsLost = peerPacketsLost;
+
+        const peerRtt = peerRttCount > 0 ? (peerRttSum / peerRttCount) : 0;
+        const peerLossRatio = (deltaSent + deltaLost) > 15
+          ? (deltaLost / (deltaSent + deltaLost))
+          : 0;
+
+        if (peerRttCount > 0) {
+          summaryRttSum += peerRtt;
+          summaryRttCount++;
+        }
+        summaryDeltaSent += deltaSent;
+        summaryDeltaLost += deltaLost;
+
+        // Regula qualidade INDIVIDUALMENTE por conexão para um colega lagado nunca reduzir a qualidade dos demais
+        let peerTargetProfile = 'balanced';
+        if (peerRtt > 280 || peerLossRatio > 0.05) {
+          peerTargetProfile = 'low';
+        } else if (peerRtt > 0 && peerRtt < 120 && peerLossRatio < 0.015) {
+          peerTargetProfile = 'high';
+        }
+
+        if (peerTargetProfile === 'low') worstProfile = 'low';
+        else if (peerTargetProfile === 'balanced' && worstProfile === 'high') worstProfile = 'balanced';
+
+        if (peerTargetProfile !== peer.adaptiveProfile) {
+          peer.adaptiveProfile = peerTargetProfile;
+          this.applyQualityProfileToConnection(pc, peerTargetProfile);
+        }
       }
 
-      const avgRtt = rttCount > 0 ? (totalRtt / rttCount) : 0;
-      const packetLossRatio = (totalPacketsSent + totalPacketsLost) > 40
-        ? (totalPacketsLost / (totalPacketsSent + totalPacketsLost))
+      const avgRtt = summaryRttCount > 0 ? (summaryRttSum / summaryRttCount) : 0;
+      const avgLoss = (summaryDeltaSent + summaryDeltaLost) > 15
+        ? (summaryDeltaLost / (summaryDeltaSent + summaryDeltaLost))
         : 0;
-
-      let targetProfile = 'balanced';
-      if (avgRtt > 280 || packetLossRatio > 0.05) {
-        targetProfile = 'low';
-      } else if (avgRtt > 0 && avgRtt < 120 && packetLossRatio < 0.015) {
-        targetProfile = 'high';
-      }
-
+      const summaryProfile = summaryRttCount === 0 ? (this.adaptiveProfile || 'balanced') : worstProfile;
+      this.adaptiveProfile = summaryProfile;
       this.adaptiveMetrics = {
         rtt: Math.round(avgRtt),
-        packetLoss: +(packetLossRatio * 100).toFixed(1),
-        profile: targetProfile,
+        packetLoss: +(avgLoss * 100).toFixed(1),
+        profile: summaryProfile,
         lastCheck: Date.now()
       };
-
-      if (targetProfile !== this.adaptiveProfile) {
-        this.adaptiveProfile = targetProfile;
-        this.applyQualityProfileToAllSenders(targetProfile);
-      }
     }, 3500);
   }
 
@@ -4469,21 +4644,81 @@ export class TavernWebRTC {
     }
   }
 
-  applyQualityProfileToConnection(pc, profile = this.adaptiveProfile || 'balanced') {
+  applyQualityProfileToConnection(pc, profile = null) {
     if (!pc) return;
+    let resolvedProfile = profile;
+    if (!resolvedProfile && this.peers) {
+      for (const peer of this.peers.values()) {
+        if (peer.connection === pc) {
+          resolvedProfile = peer.adaptiveProfile;
+          break;
+        }
+      }
+    }
+    resolvedProfile = resolvedProfile || this.adaptiveProfile || 'balanced';
     try {
       const senders = pc.getSenders();
       senders.forEach(sender => {
-        this.applySenderQualityParameters(sender, profile);
+        this.applySenderQualityParameters(sender, resolvedProfile);
       });
     } catch (e) {}
   }
 
-  applyQualityProfileToAllSenders(profile = this.adaptiveProfile || 'balanced') {
+  applyQualityProfileToAllSenders(profile = null) {
     if (!this.peers) return;
     for (const peer of this.peers.values()) {
       if (peer.connection) {
-        this.applyQualityProfileToConnection(peer.connection, profile);
+        this.applyQualityProfileToConnection(peer.connection, profile || peer.adaptiveProfile || 'balanced');
+      }
+    }
+  }
+
+  applyVideoReceivePreference(pc, peerData = null) {
+    if (!pc) return;
+    try {
+      const screenTracks = this.screenStream ? this.screenStream.getTracks() : [];
+      const transceivers = pc.getTransceivers();
+      for (const tr of transceivers) {
+        if (!tr || tr.direction === 'stopped') continue;
+        const senderKind = tr.sender?.track?.kind;
+        const receiverKind = tr.receiver?.track?.kind;
+        if (senderKind !== 'video' && receiverKind !== 'video') continue;
+
+        // Transmissao de tela enviada por este aparelho continua sendonly
+        if (tr.sender?.track && screenTracks.includes(tr.sender.track)) {
+          continue;
+        }
+
+        const isCameraTr = (peerData && tr === peerData.cameraTransceiver) || !!(tr.sender?.track && tr.sender.track.kind === 'video');
+        if (this.audioOnlyDataSaver) {
+          if (isCameraTr && !this.isObserver && !this.userInfo.videoOff && tr.sender?.track) {
+            if (tr.direction !== 'sendonly') tr.direction = 'sendonly';
+          } else {
+            if (tr.direction !== 'inactive') tr.direction = 'inactive';
+          }
+        } else {
+          if (isCameraTr) {
+            const desired = this.isObserver ? 'recvonly' : 'sendrecv';
+            if (tr.direction !== desired) tr.direction = desired;
+          } else {
+            // Transceiver de tela remota recebida
+            if (tr.direction === 'inactive') tr.direction = 'recvonly';
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  setAudioOnlyDataSaver(enabled) {
+    const next = !!enabled;
+    const changed = (this.audioOnlyDataSaver !== next);
+    this.audioOnlyDataSaver = next;
+    if (!this.peers) return;
+    for (const [peerId, peer] of this.peers.entries()) {
+      if (!peer || !peer.connection || peer.connection.connectionState === 'closed') continue;
+      this.applyVideoReceivePreference(peer.connection, peer);
+      if (changed) {
+        this.retryNegotiation(peerId, next ? 'data-saver-on' : 'data-saver-off', false);
       }
     }
   }

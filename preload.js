@@ -103,7 +103,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Configurações de Desktop (Bandeja do Sistema e Inicialização com Windows)
   getDesktopSettings: () => ipcRenderer.invoke('get-desktop-settings'),
   setMinimizeToTray: (enabled) => ipcRenderer.send('set-minimize-to-tray', enabled),
-  setOpenAtLogin: (enabled) => ipcRenderer.send('set-open-at-login', enabled),
+  setOpenAtLogin: (enabled) => ipcRenderer.invoke('set-open-at-login', enabled),
   getCustomAssets: () => ipcRenderer.invoke('get-custom-assets')
 });
 

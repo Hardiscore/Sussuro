@@ -8,7 +8,62 @@
 import { RoomChat } from './chat.js';
 import { ObserverChat } from './observer-chat.js';
 import { TavernWebRTC, getSavedIceServers, saveIceServers, DEFAULT_ICE_SERVERS } from './webrtc.js';
-import { getStoredFirebaseConfig, saveFirebaseConfig, resetFirebaseConfig, BUILTIN_FIREBASE_CONFIG } from './firebase-config.js';
+import {
+  getStoredFirebaseConfig,
+  saveFirebaseConfig,
+  resetFirebaseConfig,
+  BUILTIN_FIREBASE_CONFIG,
+  subscribeAuthState,
+  registerAccountWithEmail,
+  loginAccountWithIdentifier,
+  loginAccountWithGooglePopup,
+  loginAccountWithGoogleTokens,
+  sendAccountPasswordReset,
+  updateAccountDisplayName,
+  logoutAccount,
+  formatFirebaseAuthError,
+  loadUserAccountDataFromRtdb,
+  saveUserAccountRoomsToRtdb,
+  syncUserProfileToRtdb,
+  claimFixedAccountUsername,
+  normalizeUsernameHandle,
+  searchUsersByHandle,
+  sendFriendRequest,
+  acceptFriendRequest,
+  declineFriendRequest,
+  cancelOutgoingFriendRequest,
+  removeFriendAccount,
+  updateAccountPresence,
+  subscribeSocialState,
+  subscribeFriendsPresence,
+  subscribeDmThread,
+  sendDmMessage,
+  clearDmAlert,
+  sendRoomInviteToFriend,
+  dismissRoomInvite,
+  checkUserAdminStatus,
+  checkUserModerationBan,
+  subscribeUserModeration,
+  ackUserModerationCommand,
+  saveUserLogsToRtdb,
+  adminFetchDashboardData,
+  adminFetchUserLogs,
+  adminClearUserLogs,
+  adminSetUserAdminRole,
+  adminResetUserAccount,
+  adminDeleteUserAccount,
+  adminDeleteRoom,
+  updatePermanentRoomModerators,
+  sendRoomKickToRtdb,
+  subscribeRoomModeration,
+  checkActiveKickInRoom,
+  trackRtdbTraffic,
+  getLocalRtdbUsageSummary,
+  syncUserUsageToRtdb,
+  adminFetchUsageAlerts,
+  adminDismissUsageAlert,
+  RTDB_SPARK_MONTHLY_LIMIT_BYTES
+} from './firebase-config.js';
 // Importação resiliente de efeitos de vídeo (se o módulo falhar ou faltar, não derruba o app)
 let videoEffects;
 try {
@@ -44,6 +99,8 @@ const STORAGE_KEYS = {
   FIXED_GRID_LOCK: 'tavern_fixed_grid_lock',
   SOUND_FEEDBACK: 'tavern_sound_feedback',
   SAVED_ROOMS: 'tavern_saved_rooms',
+  OWNED_PERMANENT_ROOMS: 'tavern_owned_permanent_rooms',
+  CLIENT_OWNER_ID: 'tavern_client_owner_id',
   // Filtros, Cenários e Avatar Reativo (PNGTuber)
   CUSTOM_AVATAR: 'tavern_custom_avatar',
   PNGTUBER_BOUNCE: 'tavern_pngtuber_bounce',
@@ -56,8 +113,15 @@ const STORAGE_KEYS = {
   COLOR_FILTER: 'tavern_color_filter',
   RPG_GESTURE_MODE: 'tavern_rpg_gesture_mode',
   HAYFA_PC_MODE: 'tavern_hayfa_pc_mode',
-  SAVED_PEER_VOLUMES: 'tavern_saved_peer_volumes'
+  SAVED_PEER_VOLUMES: 'tavern_saved_peer_volumes',
+  MOBILE_WAKELOCK: 'tavern_mobile_wakelock',
+  MOBILE_AUDIO_ONLY: 'tavern_mobile_audio_only',
+  MOBILE_VIBRATE_PRESENCE: 'tavern_mobile_vibrate_presence',
+  MOBILE_VIBRATE_PTT: 'tavern_mobile_vibrate_ptt',
+  MOBILE_VIBRATE_DICE: 'tavern_mobile_vibrate_dice'
 };
+
+const MAX_PERMANENT_ROOMS = 2;
 
 // ============================================================================
 // COFRE PERSISTENTE DE MÍDIAS DE RPG (INDEXEDDB SEGURO ANTI-RESET)
@@ -318,7 +382,12 @@ const StorageService = {
       accessoryConfig: accCfg,
       colorFilter: this.get(STORAGE_KEYS.COLOR_FILTER, 'none'),
       rpgGestureMode: this.get(STORAGE_KEYS.RPG_GESTURE_MODE, 'true') !== 'false',
-      hayfaPcMode: this.get(STORAGE_KEYS.HAYFA_PC_MODE, 'false') === 'true'
+      hayfaPcMode: this.get(STORAGE_KEYS.HAYFA_PC_MODE, 'false') === 'true',
+      mobileWakeLockEnabled: this.get(STORAGE_KEYS.MOBILE_WAKELOCK, 'true') !== 'false',
+      mobileAudioOnlyMode: this.get(STORAGE_KEYS.MOBILE_AUDIO_ONLY, 'false') === 'true',
+      mobileVibratePresence: this.get(STORAGE_KEYS.MOBILE_VIBRATE_PRESENCE, 'true') !== 'false',
+      mobileVibratePtt: this.get(STORAGE_KEYS.MOBILE_VIBRATE_PTT, 'true') !== 'false',
+      mobileVibrateDice: this.get(STORAGE_KEYS.MOBILE_VIBRATE_DICE, 'true') !== 'false'
     };
   },
 
@@ -382,42 +451,209 @@ const StorageService = {
     return this.set(STORAGE_KEYS.FIXED_GRID_LOCK, enabled);
   },
 
-  getSavedRooms() {
-    try {
-      const data = safeStorage.getItem(STORAGE_KEYS.SAVED_ROOMS);
-      if (data) {
-        const parsed = JSON.parse(data);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {}
-    // Salas padrão para mesa de RPG se o usuário ainda não tiver nenhuma salva
-    return [
-      { id: 'taverna-do-dragao', name: 'Taverna do Dragão', createdAt: Date.now() - 3600000 },
-      { id: 'masmorra-antiga', name: 'Masmorra Antiga', createdAt: Date.now() - 7200000 }
-    ];
+  _activeUid: null,
+  _activeUser: null,
+
+  hasActiveAccount() {
+    return !!(this._activeUid && this._activeUser);
   },
 
-  saveRoom(roomId) {
+  setActiveAccount(user) {
+    this._activeUid = (user && user.uid) ? String(user.uid) : null;
+    this._activeUser = (user && user.uid) ? user : null;
+    // Remove chaves antigas sem UID para que visitantes locais nunca herdem salas antigas
+    safeStorage.removeItem(STORAGE_KEYS.SAVED_ROOMS);
+    safeStorage.removeItem(STORAGE_KEYS.OWNED_PERMANENT_ROOMS);
+  },
+
+  getScopedKey(baseKey) {
+    return this._activeUid ? `${baseKey}_${this._activeUid}` : baseKey;
+  },
+
+  getClientOwnerId() {
+    if (this._activeUid) return this._activeUid;
+    let existing = this.get(STORAGE_KEYS.CLIENT_OWNER_ID, '');
+    if (existing && typeof existing === 'string') return existing;
+    const generated = `usr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+    this.set(STORAGE_KEYS.CLIENT_OWNER_ID, generated);
+    return generated;
+  },
+
+  syncRoomsToRemoteAccount() {
+    if (!this._activeUser || !this._activeUid) return;
+    saveUserAccountRoomsToRtdb(this._activeUser, {
+      savedRooms: this.getSavedRooms(),
+      ownedPermanentRooms: this.getOwnedPermanentRooms()
+    }).catch(() => {});
+  },
+
+  _normalizeRoomEntry(r) {
+    if (!r) return null;
+    const id = typeof r === 'string' ? r.trim() : String(r.id || '').trim();
+    if (!id) return null;
+    const fallbackName = id.replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+    if (typeof r === 'string') {
+      return {
+        id,
+        name: fallbackName,
+        isPrivate: false,
+        isPermanent: false,
+        ownerClientId: null,
+        createdAt: Date.now(),
+        lastJoinedAt: Date.now()
+      };
+    }
+    return {
+      id,
+      name: (r.name && String(r.name).trim()) || fallbackName,
+      isPrivate: !!r.isPrivate,
+      isPermanent: !!r.isPermanent,
+      ownerClientId: r.ownerClientId || null,
+      createdAt: r.createdAt || Date.now(),
+      lastJoinedAt: r.lastJoinedAt || r.createdAt || Date.now()
+    };
+  },
+
+  applyRemoteAccountRooms(remoteData) {
+    if (!this._activeUid) return;
+    try {
+      const remoteSavedRaw = (remoteData && Array.isArray(remoteData.savedRooms)) ? remoteData.savedRooms : [];
+      const remoteOwnedRaw = (remoteData && Array.isArray(remoteData.ownedPermanentRooms)) ? remoteData.ownedPermanentRooms : [];
+
+      const savedById = new Map();
+      for (const r of remoteSavedRaw) {
+        const norm = this._normalizeRoomEntry(r);
+        if (norm) savedById.set(norm.id, norm);
+      }
+      const nextSaved = [...savedById.values()].slice(0, 25);
+      safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.SAVED_ROOMS), JSON.stringify(nextSaved));
+
+      const ownedById = new Map();
+      for (const r of remoteOwnedRaw) {
+        if (r && typeof r.id === 'string' && r.id.trim()) {
+          const id = r.id.trim();
+          ownedById.set(id, {
+            id,
+            name: (r.name && String(r.name).trim()) || id,
+            isPrivate: !!r.isPrivate,
+            ownerClientId: r.ownerClientId || this._activeUid,
+            createdAt: r.createdAt || Date.now()
+          });
+        }
+      }
+      const nextOwned = [...ownedById.values()].slice(0, MAX_PERMANENT_ROOMS);
+      safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.OWNED_PERMANENT_ROOMS), JSON.stringify(nextOwned));
+    } catch (e) {}
+  },
+
+  getSavedRooms() {
+    if (!this._activeUid) return [];
+    try {
+      const data = safeStorage.getItem(this.getScopedKey(STORAGE_KEYS.SAVED_ROOMS));
+      if (data) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map(r => this._normalizeRoomEntry(r))
+            .filter(Boolean);
+        }
+      }
+    } catch (e) {}
+    return [];
+  },
+
+  saveRoom(roomIdOrObj, extra = {}) {
+    if (!this._activeUid) return;
+    const roomId = typeof roomIdOrObj === 'string' ? roomIdOrObj.trim() : String(roomIdOrObj?.id || '').trim();
     if (!roomId) return;
     try {
       let rooms = this.getSavedRooms();
-      rooms = rooms.filter(r => (typeof r === 'string' ? r !== roomId : r.id !== roomId));
-      rooms.unshift({
+      const prevIndex = rooms.findIndex(r => r.id === roomId);
+      const prev = prevIndex >= 0 ? rooms[prevIndex] : {};
+      const opts = typeof roomIdOrObj === 'object' && roomIdOrObj !== null ? { ...roomIdOrObj, ...extra } : extra;
+      const now = Date.now();
+      const fallbackName = roomId.replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+      const nextEntry = {
         id: roomId,
-        name: roomId.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
-        createdAt: Date.now()
-      });
-      if (rooms.length > 20) rooms = rooms.slice(0, 20);
-      safeStorage.setItem(STORAGE_KEYS.SAVED_ROOMS, JSON.stringify(rooms));
+        name: (opts.name && String(opts.name).trim()) || prev.name || fallbackName,
+        isPrivate: typeof opts.isPrivate === 'boolean' ? opts.isPrivate : !!prev.isPrivate,
+        isPermanent: typeof opts.isPermanent === 'boolean' ? opts.isPermanent : !!prev.isPermanent,
+        ownerClientId: opts.ownerClientId || prev.ownerClientId || null,
+        createdAt: prev.createdAt || opts.createdAt || now,
+        lastJoinedAt: now
+      };
+
+      const metaUnchanged = prevIndex >= 0
+        && prev.name === nextEntry.name
+        && !!prev.isPrivate === nextEntry.isPrivate
+        && !!prev.isPermanent === nextEntry.isPermanent
+        && (prev.ownerClientId || null) === (nextEntry.ownerClientId || null);
+      const recentlySynced = metaUnchanged && (now - (prev.lastJoinedAt || 0) < 10 * 60 * 1000);
+
+      rooms = rooms.filter(r => r.id !== roomId);
+      rooms.unshift(nextEntry);
+      if (rooms.length > 25) rooms = rooms.slice(0, 25);
+      safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.SAVED_ROOMS), JSON.stringify(rooms));
+      if (!opts.skipRemoteSync && !recentlySynced) this.syncRoomsToRemoteAccount();
     } catch (e) {}
   },
 
-  deleteRoom(roomId) {
+  deleteRoom(roomId, opts = {}) {
+    if (!this._activeUid) return [];
     try {
       let rooms = this.getSavedRooms();
-      rooms = rooms.filter(r => (typeof r === 'string' ? r !== roomId : r.id !== roomId));
-      safeStorage.setItem(STORAGE_KEYS.SAVED_ROOMS, JSON.stringify(rooms));
-      return rooms;
+      const next = rooms.filter(r => r.id !== roomId);
+      safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.SAVED_ROOMS), JSON.stringify(next));
+      if (!opts.skipRemoteSync && next.length !== rooms.length) this.syncRoomsToRemoteAccount();
+      return next;
+    } catch (e) {
+      return [];
+    }
+  },
+
+  getOwnedPermanentRooms() {
+    if (!this._activeUid) return [];
+    try {
+      const data = safeStorage.getItem(this.getScopedKey(STORAGE_KEYS.OWNED_PERMANENT_ROOMS));
+      if (data) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed)) {
+          return parsed.filter(r => r && typeof r.id === 'string');
+        }
+      }
+    } catch (e) {}
+    return [];
+  },
+
+  addOwnedPermanentRoom(roomObj, opts = {}) {
+    if (!this._activeUid) return [];
+    if (!roomObj || !roomObj.id) return this.getOwnedPermanentRooms();
+    try {
+      let owned = this.getOwnedPermanentRooms().filter(r => r.id !== roomObj.id);
+      owned.unshift({
+        id: roomObj.id,
+        name: roomObj.name || roomObj.id,
+        isPrivate: !!roomObj.isPrivate,
+        ownerClientId: roomObj.ownerClientId || this.getClientOwnerId(),
+        createdAt: roomObj.createdAt || Date.now()
+      });
+      if (owned.length > MAX_PERMANENT_ROOMS) owned = owned.slice(0, MAX_PERMANENT_ROOMS);
+      safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.OWNED_PERMANENT_ROOMS), JSON.stringify(owned));
+      if (!opts.skipRemoteSync) this.syncRoomsToRemoteAccount();
+      return owned;
+    } catch (e) {
+      return [];
+    }
+  },
+
+  removeOwnedPermanentRoom(roomId, opts = {}) {
+    if (!this._activeUid) return [];
+    try {
+      const prev = this.getOwnedPermanentRooms();
+      const owned = prev.filter(r => r.id !== roomId);
+      safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.OWNED_PERMANENT_ROOMS), JSON.stringify(owned));
+      if (!opts.skipRemoteSync && owned.length !== prev.length) this.syncRoomsToRemoteAccount();
+      return owned;
     } catch (e) {
       return [];
     }
@@ -428,7 +664,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '1.2.11';
+export const APP_VERSION = '2.0.0';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -570,7 +806,37 @@ const state = {
   colorFilter: savedPrefs.colorFilter,
   rpgGestureMode: savedPrefs.rpgGestureMode,
   // Modo econômico "Pc da Hayfa" (salvo apenas localmente)
-  hayfaPcMode: savedPrefs.hayfaPcMode
+  hayfaPcMode: savedPrefs.hayfaPcMode,
+  // Preferências exclusivas do celular (Android / iOS PWA)
+  mobileWakeLockEnabled: savedPrefs.mobileWakeLockEnabled,
+  mobileAudioOnlyMode: savedPrefs.mobileAudioOnlyMode,
+  mobileVibratePresence: savedPrefs.mobileVibratePresence,
+  mobileVibratePtt: savedPrefs.mobileVibratePtt,
+  mobileVibrateDice: savedPrefs.mobileVibrateDice,
+  // Estado da conta autenticada e Sistema Social (Amigos / @usuário fixo)
+  authUser: null,
+  authReady: false,
+  isGuestSession: false,
+  accountUsername: null,
+  accountHandle: null,
+  usernameLocked: false,
+  friends: [],
+  friendUidSet: new Set(),
+  friendsPresence: {},
+  incomingRequests: [],
+  outgoingRequests: {},
+  dmAlerts: {},
+  incomingCallInvites: [],
+  activeDmFriendUid: null,
+  friendsPanelOpen: false,
+  activeFriendRooms: [],
+  // Administração, Telemetria e Moderação de Salas
+  isAdmin: false,
+  adminSource: null,
+  currentRoomMeta: null,
+  currentRoomModerators: {},
+  isCurrentRoomOwner: false,
+  isCurrentRoomModerator: false
 };
 
 // ============================================================================
@@ -669,9 +935,8 @@ function playMicFeedbackSound(type) {
 // ============================================================================
 function playDiceSound(isCritical = false) {
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getAudioFeedbackContext();
+    if (!ctx) return;
 
     // Simula o chocalho de dados rolando na mesa com ruído modulado
     const bufferSize = ctx.sampleRate * 0.25;
@@ -723,9 +988,8 @@ function playDiceSound(isCritical = false) {
 // ============================================================================
 function playPresenceSound(type = 'join') {
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getAudioFeedbackContext();
+    if (!ctx) return;
     const now = ctx.currentTime;
 
     if (type === 'join') {
@@ -772,23 +1036,54 @@ function playPresenceSound(type = 'join') {
   }
 }
 
-let presenceToastTimer = null;
 function showPresenceToast(message, type = 'join') {
-  const toast = document.getElementById('presence-toast');
-  const text = document.getElementById('presence-toast-text');
-  const icon = document.getElementById('presence-toast-icon');
-  if (!toast || !text) return;
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg) return;
+  const kind = type === 'leave' ? 'leave' : 'join';
 
-  text.textContent = message;
-  if (icon) {
-    icon.textContent = type === 'join' ? '👋' : '🚪';
+  // No Desktop (Windows), usa janela flutuante semitransparente no canto (funciona até minimizado/na bandeja ou em jogos)
+  if (window.electronAPI && typeof window.electronAPI.showPresenceOverlay === 'function') {
+    window.electronAPI.showPresenceOverlay({ message: cleanMsg, type: kind });
+    return;
   }
-  toast.className = `presence-toast ${type} show`;
 
-  if (presenceToastTimer) clearTimeout(presenceToastTimer);
-  presenceToastTimer = setTimeout(() => {
-    toast.className = 'presence-toast hidden';
-  }, 3200);
+  // Fallback para Web/PWA no canto inferior direito
+  const container = document.getElementById('presence-toast');
+  if (!container) return;
+  container.classList.remove('hidden');
+
+  while (container.children.length >= 4) {
+    container.firstElementChild?.remove();
+  }
+
+  const item = document.createElement('div');
+  item.className = `presence-toast-item ${kind}`;
+  const dot = document.createElement('span');
+  dot.className = 'presence-toast-dot';
+  dot.innerHTML = kind === 'join'
+    ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>'
+    : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
+  const text = document.createElement('span');
+  text.className = 'presence-toast-text';
+  text.textContent = cleanMsg;
+
+  item.append(dot, text);
+  container.appendChild(item);
+
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => item.classList.add('show'));
+  });
+
+  setTimeout(() => {
+    item.classList.remove('show');
+    item.classList.add('hide');
+    setTimeout(() => {
+      item.remove();
+      if (container.children.length === 0) {
+        container.classList.add('hidden');
+      }
+    }, 260);
+  }, 3000);
 }
 
 function showNoAudioWarning(msg) {
@@ -800,36 +1095,6 @@ function showNoAudioWarning(msg) {
   }
 }
 
-let micSilenceWarningDismissed = false;
-function setMicSilenceWarningVisible(isSilent, reason = null) {
-  const banner = document.getElementById('mic-silence-warning-banner');
-  const text = document.getElementById('mic-silence-warning-text');
-  if (!banner || !text) return;
-
-  if (!isSilent) {
-    micSilenceWarningDismissed = false;
-    banner.classList.add('hidden');
-    return;
-  }
-
-  if (state.isAudioMuted || state.isDeafened || !state.isInCall) {
-    banner.classList.add('hidden');
-    return;
-  }
-
-  if (micSilenceWarningDismissed) {
-    return;
-  }
-
-  if (reason === 'track-muted') {
-    text.textContent = 'Nenhum som detectado: seu microfone parece estar mutado no dispositivo ou sem sinal.';
-  } else if (reason === 'digital-zero') {
-    text.textContent = 'Nenhum som detectado no microfone. Verifique se ele não está mutado fisicamente ou com problema de captura.';
-  } else {
-    text.textContent = 'Nenhum som detectado no seu microfone há algum tempo. Verifique se o mic não está mutado fisicamente ou sem captura.';
-  }
-  banner.classList.remove('hidden');
-}
 
 // ============================================================================
 // GERADOR DE NOMES DE SALA DE RPG
@@ -899,9 +1164,23 @@ async function setupDesktopSettings() {
 
   if (toggleLogin) {
     toggleLogin.checked = !!settings.openAtLogin;
-    toggleLogin.addEventListener('change', () => {
-      api.setOpenAtLogin(toggleLogin.checked);
+    toggleLogin.addEventListener('change', async () => {
+      const desired = !!toggleLogin.checked;
       StorageService.set(KEY_AUTOSTART_ASKED, 'true');
+      toggleLogin.disabled = true;
+      try {
+        const res = await api.setOpenAtLogin(desired);
+        if (res && typeof res.openAtLogin === 'boolean') {
+          toggleLogin.checked = res.openAtLogin;
+        }
+        if (desired && res && res.openAtLogin === false) {
+          showLayoutNotification('⚠️ Não foi possível ativar a inicialização automática com o Windows.');
+        }
+      } catch (e) {
+        toggleLogin.checked = !desired;
+      } finally {
+        toggleLogin.disabled = false;
+      }
     });
   }
 
@@ -917,9 +1196,9 @@ function showAutostartPrompt(api, toggleLogin) {
   overlay.id = 'autostart-prompt';
   overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:3000;display:flex;align-items:center;justify-content:center;padding:16px;';
   overlay.innerHTML = `
-    <div style="background:var(--bg-sidebar,#2b2d31);border:1px solid var(--border-subtle,#3f4147);border-radius:12px;max-width:380px;width:100%;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.5);">
-      <div style="font-size:16px;font-weight:700;color:var(--text-bright,#f2f3f5);margin-bottom:8px;">Iniciar o Sussurro com o Windows?</div>
-      <div style="font-size:13px;color:var(--text-muted,#949ba4);line-height:1.5;margin-bottom:18px;">Assim o app já fica aberto quando você liga o computador, pronto para entrar nas chamadas.</div>
+    <div style="background:linear-gradient(155deg, #16181d 0%, #111216 100%);border:1px solid rgba(56,189,248,0.34);border-radius:18px;max-width:390px;width:100%;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,0.8), 0 0 36px rgba(56,189,248,0.14);">
+      <div style="font-size:16px;font-weight:800;color:#ffffff;margin-bottom:8px;">Iniciar o Sussurro com o Windows?</div>
+      <div style="font-size:13px;color:var(--text-muted,#94a3b8);line-height:1.5;margin-bottom:18px;">Assim o app já fica aberto quando você liga o computador, pronto para entrar nas chamadas.</div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button type="button" class="btn btn-secondary" id="autostart-no">Agora não</button>
         <button type="button" class="btn btn-primary" id="autostart-yes">Sim, iniciar</button>
@@ -928,11 +1207,16 @@ function showAutostartPrompt(api, toggleLogin) {
   document.body.appendChild(overlay);
   const close = () => { StorageService.set(KEY_AUTOSTART_ASKED, 'true'); overlay.remove(); };
   bindBackdropClose(overlay, close);
-  overlay.querySelector('#autostart-yes').onclick = () => {
-    api.setOpenAtLogin(true);
-    if (toggleLogin) toggleLogin.checked = true;
+  overlay.querySelector('#autostart-yes').onclick = async () => {
+    const res = await api.setOpenAtLogin(true).catch(() => null);
+    const active = res && typeof res.openAtLogin === 'boolean' ? res.openAtLogin : true;
+    if (toggleLogin) toggleLogin.checked = active;
     close();
-    showLayoutNotification('✅ O Sussurro vai iniciar junto com o Windows. Dá para mudar em Configurações > Geral.');
+    showLayoutNotification(
+      active
+        ? '✅ O Sussurro vai iniciar junto com o Windows. Dá para mudar em Configurações > Geral.'
+        : '⚠️ Não foi possível ativar a inicialização automática com o Windows.'
+    );
   };
   overlay.querySelector('#autostart-no').onclick = () => {
     close();
@@ -959,10 +1243,76 @@ function setupHayfaPcMode() {
   });
 }
 
+function triggerMobileHaptic(kind, options = {}) {
+  try {
+    const info = getSettingsPlatformInfo();
+    if (!info.isMobile) return;
+    if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+
+    if (kind === 'presence') {
+      if (!state.mobileVibratePresence) return;
+      navigator.vibrate(options.event === 'leave' ? [14, 30, 14] : 22);
+      return;
+    }
+    if (kind === 'ptt') {
+      if (!state.mobileVibratePtt) return;
+      navigator.vibrate(18);
+      return;
+    }
+    if (kind === 'dice') {
+      if (!state.mobileVibrateDice) return;
+      navigator.vibrate(options.critical ? [20, 32, 22, 32, 38] : [16, 26, 20]);
+    }
+  } catch (e) {}
+}
+
+function applyMobileAudioOnlyMode(enabled, options = {}) {
+  const next = !!enabled;
+  const changed = (state.mobileAudioOnlyMode !== next);
+  state.mobileAudioOnlyMode = next;
+  StorageService.set(STORAGE_KEYS.MOBILE_AUDIO_ONLY, next ? 'true' : 'false');
+
+  const toggle = document.getElementById('toggle-mobile-audio-only');
+  if (toggle) toggle.checked = next;
+
+  if (state.webrtc) {
+    if (typeof state.webrtc.setAudioOnlyDataSaver === 'function') {
+      state.webrtc.setAudioOnlyDataSaver(next);
+    }
+    if (state.webrtc.peers) {
+      for (const [peerId, peerObj] of state.webrtc.peers.entries()) {
+        if (!peerObj || peerObj.peerInfo?.observer) continue;
+        if (next) {
+          removeScreenTile(peerId);
+        } else if (peerObj.remoteScreenStream) {
+          const hasLiveScreen = peerObj.remoteScreenStream.getTracks?.().some(t => t.readyState === 'live');
+          if (hasLiveScreen) {
+            addOrUpdateScreenTile(peerId, peerObj.peerInfo || peerTileCache.get(peerId) || {}, peerObj.remoteScreenStream);
+          }
+        }
+        if (peerObj.remoteStream) {
+          addOrUpdatePeerTile(peerId, peerObj.peerInfo || peerTileCache.get(peerId) || {}, peerObj.remoteStream);
+        }
+        updatePeerScreenReopenUI(peerId);
+      }
+      updateParticipantCount();
+    }
+  }
+
+  if (options.notify && changed) {
+    showLayoutNotification(
+      next
+        ? '📶 Modo Economia de Dados ativado (Somente Áudio): câmeras e telas remotas pausadas.'
+        : '🎥 Modo Somente Áudio desativado: câmeras e transmissões de tela restauradas.'
+    );
+  }
+}
+
 async function initApp() {
   const initModules = [
     { name: 'setupElectronTitlebar', fn: setupElectronTitlebar },
     { name: 'setupPwaAndOfflineSupport', fn: setupPwaAndOfflineSupport },
+    { name: 'setupMobileDataNetworkMonitor', fn: setupMobileDataNetworkMonitor },
     { name: 'setupLobbyInputs', fn: setupLobbyInputs },
     { name: 'setupSettingsModal', fn: setupSettingsModal },
     { name: 'setupHayfaPcMode', fn: setupHayfaPcMode },
@@ -977,6 +1327,8 @@ async function initApp() {
     { name: 'setupKeyboardShortcuts', fn: setupKeyboardShortcuts },
     { name: 'setupTileContextMenu', fn: setupTileContextMenu },
     { name: 'setupGlobalDismissHandlers', fn: setupGlobalDismissHandlers },
+    { name: 'setupTelemetryErrorCapture', fn: setupTelemetryErrorCapture },
+    { name: 'setupAdminPanelUI', fn: setupAdminPanelUI },
     { name: 'applyGridLayout', fn: () => applyGridLayout(state.currentLayout) },
     { name: 'applyFiltersAndAvatarVisuals', fn: applyFiltersAndAvatarVisuals }
   ];
@@ -992,13 +1344,6 @@ async function initApp() {
   const lobbyEl = document.getElementById('lobby-screen');
   if (lobbyEl) lobbyEl.scrollTop = 0;
 
-  // Inicializa prévia local no Lobby (solicita permissão de Mic/Câmera) e depois enumera os dispositivos com nomes reais
-  try {
-    await initLobbyPreview(false);
-  } catch (e) {
-    console.warn('[Init] Erro ao inicializar prévia local:', e);
-  }
-
   try {
     await enumerateDevices();
   } catch (e) {
@@ -1011,6 +1356,13 @@ async function initApp() {
       await enumerateDevices().catch(() => {});
     });
   }
+
+  if (initDesktopGoogleAuthBridge()) {
+    window.__APP_INITIALIZED__ = true;
+    return;
+  }
+
+  setupAuthLifecycle();
 
   watchMicPermissionRecovery();
   await setupIncomingInviteHandling().catch((err) => {
@@ -1102,44 +1454,1128 @@ function setupElectronTitlebar() {
 }
 
 // ============================================================================
-// CONTROLE DO LOBBY
+// CONTROLE DO LOBBY (LOGIN), PÁGINA DO USUÁRIO E MODAL + DE SALAS
 // ============================================================================
-function setupLobbyInputs() {
+let createRoomModalMode = 'temporary'; // 'temporary' | 'permanent' (editar o código NUNCA promove temporária para permanente)
+let firebaseRoomsById = new Map();
+let pendingDeletePermRoom = null;
+
+function getFirebaseDbUrl() {
+  const cfg = getStoredFirebaseConfig();
+  return (cfg?.databaseURL || BUILTIN_FIREBASE_CONFIG.databaseURL || 'https://sussurro-4ef44-default-rtdb.firebaseio.com').replace(/\/$/, '');
+}
+
+function normalizeRoomSlug(rawInput) {
+  const cleaned = String(rawInput || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  return cleaned;
+}
+
+function sanitizeTempRoomId(rawInput) {
+  return String(rawInput || '')
+    .trim()
+    .replace(/[.#$\[\]/]/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 48);
+}
+
+function setLobbyAuthNotice(message = '', type = 'info') {
+  const notice = document.getElementById('lobby-auth-notice');
+  if (!notice) return;
+  notice.classList.remove('is-error', 'is-success', 'hidden');
+  if (!message) {
+    notice.textContent = '';
+    notice.classList.add('hidden');
+    return;
+  }
+  if (type === 'error') notice.classList.add('is-error');
+  else if (type === 'success') notice.classList.add('is-success');
+  notice.textContent = message;
+}
+
+function initDesktopGoogleAuthBridge() {
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    if (params.get('desktop_google_auth') !== '1') return false;
+
+    const port = parseInt(params.get('port') || '0', 10);
+    const nonce = String(params.get('nonce') || '').trim();
+    const accountSection = document.getElementById('lobby-account-section');
+    const desktopPanel = document.getElementById('desktop-google-auth-panel');
+    const statusEl = document.getElementById('desktop-google-auth-status');
+    const goBtn = document.getElementById('btn-desktop-google-auth-go');
+
+    if (accountSection) accountSection.classList.add('hidden');
+    if (desktopPanel) desktopPanel.classList.remove('hidden');
+    showLoginScreen();
+
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || nonce.length < 8) {
+      if (statusEl) statusEl.textContent = 'Link de autenticação inválido. Feche esta aba e tente novamente pelo app no seu computador.';
+      if (goBtn) goBtn.disabled = true;
+      return true;
+    }
+
+    if (goBtn) {
+      goBtn.addEventListener('click', async () => {
+        goBtn.disabled = true;
+        if (statusEl) statusEl.textContent = 'Abrindo janela do Google...';
+        try {
+          const { idToken, accessToken } = await loginAccountWithGooglePopup();
+          if (statusEl) statusEl.textContent = 'Enviando autorização para o Sussurro Desktop...';
+          const res = await fetch(`http://127.0.0.1:${port}/auth-callback`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nonce, idToken, accessToken })
+          });
+          if (!res.ok) throw new Error('Falha ao confirmar retorno no aplicativo.');
+          if (statusEl) statusEl.textContent = '✅ Conta Google conectada! Você já pode fechar esta aba e voltar para o Sussurro RPG.';
+          goBtn.classList.add('hidden');
+        } catch (err) {
+          goBtn.disabled = false;
+          if (statusEl) statusEl.textContent = formatFirebaseAuthError(err);
+        }
+      });
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+let lastAccountRoomsSyncAt = 0;
+let isSyncingAccountRooms = false;
+
+async function refreshAccountRoomsFromRtdb({ force = false } = {}) {
+  const user = state.authUser;
+  if (!user || !user.uid || !StorageService.hasActiveAccount()) return;
+  if (isSyncingAccountRooms) return;
+  if (!force && lastAccountRoomsSyncAt > 0 && (Date.now() - lastAccountRoomsSyncAt < 30000)) return;
+
+  isSyncingAccountRooms = true;
+  try {
+    const remoteRes = await loadUserAccountDataFromRtdb(user).catch(() => ({ ok: false, data: null }));
+    if (remoteRes && remoteRes.ok) {
+      lastAccountRoomsSyncAt = Date.now();
+      StorageService.applyRemoteAccountRooms(remoteRes.data);
+      renderUserSavedRooms();
+      updateCreateRoomModalModeUI();
+    }
+  } finally {
+    isSyncingAccountRooms = false;
+  }
+}
+
+let socialUnsub = null;
+let friendsPresenceUnsub = null;
+let activeDmUnsub = null;
+let subscribedSocialUid = null;
+let subscribedPresenceKey = '';
+let seenInviteIds = new Set();
+let seenRequestUids = new Set();
+let seenDmAlertSignatures = new Map();
+let pendingGoogleLoginFlow = false;
+
+function getMySocialProfile() {
+  return {
+    accountUsername: state.accountUsername || state.accountHandle || state.userName || 'Aventureiro',
+    accountHandle: state.accountHandle || normalizeUsernameHandle(state.accountUsername || ''),
+    nickname: state.userName || state.accountUsername || 'Aventureiro'
+  };
+}
+
+function cleanupSocialSubscriptions() {
+  if (typeof socialUnsub === 'function') {
+    try { socialUnsub(); } catch (e) {}
+  }
+  socialUnsub = null;
+  if (typeof friendsPresenceUnsub === 'function') {
+    try { friendsPresenceUnsub(); } catch (e) {}
+  }
+  friendsPresenceUnsub = null;
+  if (typeof activeDmUnsub === 'function') {
+    try { activeDmUnsub(); } catch (e) {}
+  }
+  activeDmUnsub = null;
+  subscribedSocialUid = null;
+  subscribedPresenceKey = '';
+  seenInviteIds.clear();
+  seenRequestUids.clear();
+  seenDmAlertSignatures.clear();
+
+  state.friends = [];
+  state.friendUidSet = new Set();
+  state.friendsPresence = {};
+  state.incomingRequests = [];
+  state.outgoingRequests = {};
+  state.dmAlerts = {};
+  state.incomingCallInvites = [];
+  state.activeDmFriendUid = null;
+  state.activeFriendRooms = [];
+  updateFriendsUnreadBadge();
+  renderFriendsPanel();
+  renderFriendRooms();
+}
+
+function syncMyPresenceToRtdb() {
+  if (!state.authUser || !state.authUser.uid || !StorageService.hasActiveAccount()) return;
+  updateAccountPresence(state.authUser, {
+    online: true,
+    inCall: !!state.isInCall,
+    isPrivate: !!state.currentRoomIsPrivate,
+    roomId: state.currentRoomId || null,
+    roomName: state.currentRoomId || null
+  }).catch(() => {});
+}
+
+async function initSocialSubscriptionsForUser(user) {
+  if (!user || !user.uid) return;
+  if (subscribedSocialUid === user.uid && socialUnsub) return;
+
+  cleanupSocialSubscriptions();
+  subscribedSocialUid = user.uid;
+
+  let initialInvitesLoaded = false;
+  let initialRequestsLoaded = false;
+  let initialAlertsLoaded = false;
+
+  socialUnsub = await subscribeSocialState(user, getMySocialProfile(), {
+    onFriendsChanged: async (list) => {
+      state.friends = Array.isArray(list) ? list : [];
+      state.friendUidSet = new Set(state.friends.map(f => f.uid).filter(Boolean));
+      const nextKey = [...state.friendUidSet].sort().join(',');
+      if (nextKey !== subscribedPresenceKey) {
+        subscribedPresenceKey = nextKey;
+        if (typeof friendsPresenceUnsub === 'function') {
+          try { friendsPresenceUnsub(); } catch (e) {}
+        }
+        friendsPresenceUnsub = await subscribeFriendsPresence([...state.friendUidSet], (presMap) => {
+          state.friendsPresence = presMap || {};
+          renderFriendsPanel();
+          updateDmHeaderStatus();
+          renderInviteModalFriends();
+          renderFriendRooms();
+        });
+      }
+      renderFriendsPanel();
+      renderInviteModalFriends();
+      renderFriendRooms();
+    },
+    onOutgoingChanged: (outgoingObj) => {
+      state.outgoingRequests = (outgoingObj && typeof outgoingObj === 'object') ? outgoingObj : {};
+      renderFriendSearchResults();
+    },
+    onIncomingRequestsChanged: (list) => {
+      const nextList = Array.isArray(list) ? list : [];
+      if (initialRequestsLoaded) {
+        for (const req of nextList) {
+          if (req?.fromUid && !seenRequestUids.has(req.fromUid)) {
+            showLayoutNotification(`👋 ${req.fromNickname || req.fromUsername || 'Alguém'} enviou um pedido de amizade!`);
+          }
+        }
+      }
+      seenRequestUids = new Set(nextList.map(r => r.fromUid).filter(Boolean));
+      initialRequestsLoaded = true;
+      state.incomingRequests = nextList;
+      updateFriendsUnreadBadge();
+      renderFriendsPanel();
+      renderFriendSearchResults();
+    },
+    onDmAlertsChanged: (alertsObj) => {
+      const nextAlerts = (alertsObj && typeof alertsObj === 'object') ? alertsObj : {};
+      if (state.activeDmFriendUid && nextAlerts[state.activeDmFriendUid] && state.friendsPanelOpen) {
+        clearDmAlert(user, state.activeDmFriendUid).catch(() => {});
+        delete nextAlerts[state.activeDmFriendUid];
+      }
+      if (initialAlertsLoaded) {
+        for (const [fromUid, alertInfo] of Object.entries(nextAlerts)) {
+          const sig = alertInfo?.msgId || String(alertInfo?.updatedAt || '');
+          if (sig && seenDmAlertSignatures.get(fromUid) !== sig && fromUid !== state.activeDmFriendUid) {
+            showLayoutNotification(`💬 ${alertInfo.fromNickname || alertInfo.fromUsername || 'Amigo'}: ${alertInfo.preview || 'Nova mensagem privada'}`);
+          }
+        }
+      }
+      seenDmAlertSignatures = new Map(
+        Object.entries(nextAlerts).map(([uid, info]) => [uid, info?.msgId || String(info?.updatedAt || '')])
+      );
+      initialAlertsLoaded = true;
+      state.dmAlerts = nextAlerts;
+      updateFriendsUnreadBadge();
+      renderFriendsPanel();
+    },
+    onInvitesChanged: (invites) => {
+      const nextInvites = Array.isArray(invites) ? invites : [];
+      if (initialInvitesLoaded) {
+        const fresh = nextInvites.find(inv => inv?.id && !seenInviteIds.has(inv.id) && (Date.now() - (inv.createdAt || 0) < 120000));
+        if (fresh) {
+          showLayoutNotification(`🔔 ${fresh.fromNickname || fresh.fromUsername || 'Amigo'} convidou você para ${fresh.isPrivate ? 'uma chamada privada' : `a sala ${fresh.roomName || fresh.roomId}`}!`);
+          if (!state.isInCall) {
+            showIncomingFriendCallInviteModal(fresh);
+          }
+        }
+      }
+      seenInviteIds = new Set(nextInvites.map(i => i.id).filter(Boolean));
+      initialInvitesLoaded = true;
+      state.incomingCallInvites = nextInvites;
+      updateFriendsUnreadBadge();
+      renderFriendsPanel();
+    }
+  });
+
+  syncMyPresenceToRtdb();
+}
+
+function openChooseUsernameModal(user) {
+  const modal = document.getElementById('choose-username-modal');
+  const input = document.getElementById('input-choose-username');
+  const errorEl = document.getElementById('choose-username-error');
+  if (!modal || !input) return;
+
+  if (errorEl) {
+    errorEl.textContent = '';
+    errorEl.classList.add('hidden');
+  }
+  const suggested = normalizeUsernameHandle(user?.displayName || (user?.email ? user.email.split('@')[0] : '') || '');
+  input.value = suggested.length >= 3 ? suggested.slice(0, 20) : '';
+  modal.classList.remove('hidden');
+  setTimeout(() => {
+    input.focus();
+    input.select();
+  }, 50);
+}
+
+function closeChooseUsernameModal() {
+  document.getElementById('choose-username-modal')?.classList.add('hidden');
+}
+
+function setupAuthLifecycle() {
+  let hadSignedInUser = false;
+  subscribeAuthState(async (user) => {
+    state.authReady = true;
+    state.authUser = user || null;
+
+    if (user && user.uid) {
+      // Verifica antes de tudo se a conta foi excluída ou banida pela administração
+      const banCheck = await checkUserModerationBan(user).catch(() => ({ blocked: false, info: null }));
+      if (banCheck?.blocked) {
+        state.isAdmin = false;
+        state.adminSource = null;
+        cleanupUserModerationSubscription();
+        cleanupSocialSubscriptions();
+        StorageService.setActiveAccount(null);
+        if (state.isInCall) leaveCall({ toLobby: true });
+        await logoutAccount().catch(() => {});
+        const reasonMsg = banCheck.info?.reason || 'Esta conta foi removida ou suspensa pela administração.';
+        setLobbyAuthNotice(reasonMsg, 'error');
+        showLoginScreen();
+        showLayoutNotification(`🚫 ${reasonMsg}`, 7000);
+        return;
+      }
+
+      hadSignedInUser = true;
+      state.isGuestSession = false;
+      StorageService.setActiveAccount(user);
+
+      const fallbackName = (user.displayName || (user.email ? user.email.split('@')[0] : '') || 'Aventureiro').trim().slice(0, 24);
+      state.userName = fallbackName || 'Aventureiro';
+      state.accountUsername = null;
+      state.accountHandle = null;
+      state.usernameLocked = false;
+
+      const [remoteRes, adminRes] = await Promise.all([
+        loadUserAccountDataFromRtdb(user).catch(() => ({ ok: false, data: null })),
+        checkUserAdminStatus(user).catch(() => ({ isAdmin: false, source: null }))
+      ]);
+      state.isAdmin = !!adminRes?.isAdmin;
+      state.adminSource = adminRes?.source || null;
+
+      const remoteData = remoteRes?.ok ? remoteRes.data : null;
+      if (remoteRes && remoteRes.ok) {
+        lastAccountRoomsSyncAt = Date.now();
+        StorageService.applyRemoteAccountRooms(remoteData);
+      }
+
+      const profile = (remoteData && typeof remoteData.profile === 'object') ? remoteData.profile : null;
+      const providerId = profile?.provider || user.providerData?.[0]?.providerId || 'password';
+
+      if (profile && profile.usernameLocked && profile.accountHandle) {
+        state.accountUsername = String(profile.accountUsername || profile.accountHandle).trim();
+        state.accountHandle = String(profile.accountHandle).trim().toLowerCase();
+        state.usernameLocked = true;
+      } else if (providerId !== 'google.com' && (profile?.usernameLower || profile?.username)) {
+        // Migração automática para contas antigas de E-mail/Senha que já tinham @usuário
+        const legacyRaw = profile.username || profile.usernameLower;
+        try {
+          const claimed = await claimFixedAccountUsername(user, legacyRaw, {
+            nickname: profile.nickname || user.displayName || legacyRaw
+          });
+          state.accountUsername = claimed.username;
+          state.accountHandle = claimed.handle;
+          state.usernameLocked = true;
+        } catch (e) {
+          state.usernameLocked = false;
+        }
+      }
+
+      const remoteNickname = profile?.nickname ? String(profile.nickname).trim().slice(0, 24) : '';
+      const legacyName = profile?.username ? String(profile.username).trim().slice(0, 24) : '';
+      state.userName = remoteNickname || fallbackName || legacyName || state.accountUsername || 'Aventureiro';
+      StorageService.saveUsername(state.userName);
+
+      if (!profile || !profile.uid) {
+        syncUserProfileToRtdb(user, { provider: providerId, nickname: state.userName }).catch(() => {});
+      }
+
+      initUserModerationSubscription(user).catch(() => {});
+      flushUserLogsToRtdb().catch(() => {});
+      syncCurrentUserUsage({ force: false }).catch(() => {});
+      startPeriodicUsageSync();
+      if (state.isAdmin) {
+        checkAdminUsageAlertsOnLogin(user).catch(() => {});
+      } else {
+        adminUiState.hasUsageAlert = false;
+      }
+
+      syncUserHomeProfileHeader();
+      updateAvatarVisuals();
+      renderUserSavedRooms();
+      updateCreateRoomModalModeUI();
+
+      if (!state.usernameLocked) {
+        pendingGoogleLoginFlow = false;
+        openChooseUsernameModal(user);
+        return;
+      }
+
+      closeChooseUsernameModal();
+      initSocialSubscriptionsForUser(user).catch(() => {});
+
+      if (!state.isInCall) {
+        showUserHomeScreen();
+      }
+      pendingGoogleLoginFlow = false;
+    } else {
+      pendingGoogleLoginFlow = false;
+      lastAccountRoomsSyncAt = 0;
+      stopPeriodicUsageSync();
+      adminUiState.hasUsageAlert = false;
+      state.isAdmin = false;
+      state.adminSource = null;
+      state.accountUsername = null;
+      state.accountHandle = null;
+      state.usernameLocked = false;
+      closeChooseUsernameModal();
+      closeAdminPanelModal();
+      setFriendsPanelOpen(false);
+      cleanupUserModerationSubscription();
+      cleanupSocialSubscriptions();
+      StorageService.setActiveAccount(null);
+      if (hadSignedInUser && !state.isGuestSession && !state.isInCall) {
+        hadSignedInUser = false;
+        showLoginScreen();
+      }
+      syncUserHomeProfileHeader();
+      renderUserSavedRooms();
+      updateCreateRoomModalModeUI();
+    }
+  }).catch((err) => {
+    state.authReady = true;
+    console.warn('[Auth] Falha ao iniciar observador de autenticação:', err);
+  });
+}
+
+function showLoginScreen() {
+  setFriendsPanelOpen(false);
+  document.getElementById('call-screen')?.classList.add('hidden');
+  document.getElementById('user-home-screen')?.classList.add('hidden');
+  const lobbyScreen = document.getElementById('lobby-screen');
+  if (lobbyScreen) {
+    lobbyScreen.classList.remove('hidden');
+    lobbyScreen.scrollTop = 0;
+  }
+}
+
+function syncUserHomeProfileHeader() {
+  const nameEl = document.getElementById('user-home-display-name');
+  const avatarEl = document.getElementById('user-home-avatar-badge');
+  const roleLabelEl = document.getElementById('user-home-role-label');
+  const handleBadgeEl = document.getElementById('user-home-handle-badge');
+  const accountBadgeEl = document.getElementById('user-home-account-badge');
+  const friendsHandleEl = document.getElementById('friends-panel-my-handle');
+  const addFriendHandleEl = document.getElementById('add-friend-my-handle');
+  const btnFriends = document.getElementById('btn-user-home-friends');
+  const btnAdmin = document.getElementById('btn-user-home-admin');
+  const btnBackToLogin = document.getElementById('btn-back-to-login');
   const nameInput = document.getElementById('input-user-name');
-  const roomInput = document.getElementById('input-room-id');
-  const btnGenerate = document.getElementById('btn-generate-room');
-  const btnJoin = document.getElementById('btn-join-room');
-  const roleJogador = document.getElementById('role-jogador');
-  const roleMestre = document.getElementById('role-mestre');
+  const savedSection = document.getElementById('user-saved-rooms-section');
+  const friendRoomsSection = document.getElementById('friend-rooms-section');
+  const btnOpenCreate = document.getElementById('btn-open-create-room-modal');
+  const btnOpenCreateLabel = document.getElementById('btn-open-create-room-label');
+  const hasAccount = StorageService.hasActiveAccount();
 
-  nameInput.value = state.userName;
-  roomInput.value = generateRpgRoomName();
+  const displayName = (state.userName || 'Aventureiro').trim() || 'Aventureiro';
+  if (nameEl) nameEl.textContent = displayName;
+  if (avatarEl) avatarEl.textContent = displayName[0].toUpperCase();
+  if (nameInput && document.activeElement !== nameInput) nameInput.value = displayName;
 
-  nameInput.addEventListener('input', (e) => {
-    state.userName = e.target.value.trim() || 'Aventureiro';
-    StorageService.saveUsername(state.userName);
-    updateAvatarVisuals();
-  });
+  if (roleLabelEl) {
+    const isMestre = state.userRole === 'mestre' && state.isMestreRoleUnlocked;
+    roleLabelEl.textContent = isMestre ? '👑 Mestre (GM)' : 'Jogador';
+    roleLabelEl.classList.toggle('is-mestre', isMestre);
+    roleLabelEl.style.cursor = state.isMestreRoleUnlocked ? 'pointer' : 'default';
+    roleLabelEl.title = state.isMestreRoleUnlocked ? 'Clique para alternar Jogador / Mestre' : '';
+  }
 
-  btnGenerate.addEventListener('click', () => {
-    roomInput.value = generateRpgRoomName();
-    roomInput.focus();
-  });
+  const formattedHandle = (state.accountUsername || state.accountHandle) ? `@${state.accountUsername || state.accountHandle}` : '';
+  if (handleBadgeEl) {
+    handleBadgeEl.textContent = formattedHandle;
+    handleBadgeEl.classList.toggle('hidden', !hasAccount || !formattedHandle);
+  }
+  if (friendsHandleEl) {
+    friendsHandleEl.textContent = formattedHandle || 'Conta conectada';
+  }
+  if (addFriendHandleEl) {
+    addFriendHandleEl.textContent = formattedHandle || '@sem_usuario';
+  }
 
+  if (accountBadgeEl) {
+    if (state.authUser && state.authUser.email) {
+      accountBadgeEl.textContent = formattedHandle ? '' : `• ${state.authUser.email}`;
+      accountBadgeEl.classList.toggle('hidden', !!formattedHandle);
+      accountBadgeEl.title = `Conectado como ${state.authUser.email}`;
+    } else if (state.authUser) {
+      accountBadgeEl.textContent = '• Conta conectada';
+      accountBadgeEl.classList.remove('hidden');
+      accountBadgeEl.title = 'Conta Sussurro conectada';
+    } else {
+      accountBadgeEl.textContent = '• Visitante local';
+      accountBadgeEl.classList.remove('hidden');
+      accountBadgeEl.title = 'Sessão local sem conta conectada (sem salas salvas)';
+    }
+  }
+
+  if (btnFriends) {
+    btnFriends.classList.toggle('hidden', !hasAccount);
+  }
+  if (btnAdmin) {
+    btnAdmin.classList.toggle('hidden', !(hasAccount && state.isAdmin));
+    btnAdmin.classList.toggle('has-alert', !!(hasAccount && state.isAdmin && adminUiState.hasUsageAlert));
+  }
+  if (friendRoomsSection) {
+    friendRoomsSection.classList.toggle('hidden', !hasAccount);
+  }
+  if (savedSection) {
+    savedSection.classList.toggle('hidden', !hasAccount);
+  }
+  if (btnOpenCreateLabel) {
+    btnOpenCreateLabel.textContent = hasAccount ? 'Criar ou Entrar em Sala' : 'Entrar em Sala por Código';
+  }
+  if (btnOpenCreate) {
+    const actionTitle = hasAccount ? 'Criar ou entrar em uma sala' : 'Entrar em uma sala por código';
+    btnOpenCreate.title = actionTitle;
+    btnOpenCreate.setAttribute('aria-label', actionTitle);
+  }
+
+  if (btnBackToLogin) {
+    const label = state.authUser ? 'Sair da Conta' : 'Voltar para Login / Conta';
+    btnBackToLogin.title = label;
+    btnBackToLogin.setAttribute('aria-label', label);
+  }
+}
+
+function showUserHomeScreen() {
+  document.getElementById('call-screen')?.classList.add('hidden');
+  document.getElementById('lobby-screen')?.classList.add('hidden');
+  const userHome = document.getElementById('user-home-screen');
+  if (userHome) {
+    userHome.classList.remove('hidden');
+    userHome.scrollTop = 0;
+  }
+  syncUserHomeProfileHeader();
+  renderUserSavedRooms();
+  renderFriendRooms();
+  if (StorageService.hasActiveAccount()) {
+    refreshAccountRoomsFromRtdb();
+    syncMyPresenceToRtdb();
+  }
+  fetchActiveRoomsFromFirebase();
+}
+
+function updatePrivateRoomBtnUI() {
   const btnTogglePrivate = document.getElementById('btn-toggle-private-room');
   const iconPrivateOpen = document.getElementById('icon-private-open');
   const iconPrivateClosed = document.getElementById('icon-private-closed');
-  const updatePrivateRoomBtnUI = () => {
-    if (!btnTogglePrivate) return;
-    const isPriv = !!state.isPrivateRoom;
-    const label = isPriv ? 'Sala privada fechada' : 'Sala privada aberta';
-    btnTogglePrivate.classList.toggle('active', isPriv);
-    btnTogglePrivate.setAttribute('aria-pressed', isPriv ? 'true' : 'false');
-    btnTogglePrivate.setAttribute('data-tooltip', label);
-    btnTogglePrivate.setAttribute('aria-label', label);
-    if (iconPrivateOpen) iconPrivateOpen.classList.toggle('hidden', isPriv);
-    if (iconPrivateClosed) iconPrivateClosed.classList.toggle('hidden', !isPriv);
+  if (!btnTogglePrivate) return;
+  const isPriv = !!state.isPrivateRoom;
+  const label = isPriv ? 'Sala privada' : 'Sala aberta';
+  btnTogglePrivate.classList.toggle('active', isPriv);
+  btnTogglePrivate.setAttribute('aria-pressed', isPriv ? 'true' : 'false');
+  btnTogglePrivate.setAttribute('data-tooltip', label);
+  btnTogglePrivate.setAttribute('aria-label', label);
+  if (iconPrivateOpen) iconPrivateOpen.classList.toggle('hidden', isPriv);
+  if (iconPrivateClosed) iconPrivateClosed.classList.toggle('hidden', !isPriv);
+}
+
+function updateCreateRoomModalModeUI() {
+  const modalTitle = document.getElementById('create-room-modal-title');
+  const modalSub = document.getElementById('create-room-modal-sub');
+  const btnTemp = document.getElementById('btn-create-mode-temp');
+  const btnPerm = document.getElementById('btn-create-mode-perm');
+  const permQuotaSub = document.getElementById('create-mode-perm-quota');
+  const inputLabel = document.getElementById('create-room-input-label');
+  const roomInput = document.getElementById('input-room-id');
+  const modeHint = document.getElementById('create-room-mode-hint');
+  const limitAlert = document.getElementById('create-room-limit-alert');
+  const guestAlert = document.getElementById('create-room-guest-alert');
+  const btnJoin = document.getElementById('btn-join-room');
+  const btnJoinLabel = document.getElementById('btn-join-room-label');
+  const btnCreateOnly = document.getElementById('btn-create-perm-only');
+  const btnObserver = document.getElementById('btn-join-observer');
+
+  const hasAccount = StorageService.hasActiveAccount();
+  const ownedCount = StorageService.getOwnedPermanentRooms().length;
+  const atLimit = hasAccount && ownedCount >= MAX_PERMANENT_ROOMS;
+  const isPerm = createRoomModalMode === 'permanent';
+
+  if (modalTitle) {
+    modalTitle.textContent = hasAccount ? 'Criar ou Entrar em Sala' : 'Entrar em Sala por Código';
+  }
+  if (modalSub) {
+    modalSub.textContent = hasAccount
+      ? 'Escolha entre sala temporária ou permanente.'
+      : 'Visitantes podem entrar por código (sala temporária) ou pelas Salas Públicas.';
+  }
+
+  if (btnTemp) {
+    btnTemp.classList.toggle('active', !isPerm);
+    btnTemp.setAttribute('aria-selected', !isPerm ? 'true' : 'false');
+  }
+  if (btnPerm) {
+    btnPerm.classList.toggle('active', isPerm);
+    btnPerm.setAttribute('aria-selected', isPerm ? 'true' : 'false');
+  }
+  if (permQuotaSub) {
+    permQuotaSub.textContent = hasAccount ? `${ownedCount}/${MAX_PERMANENT_ROOMS} criadas` : 'Conta necessária';
+  }
+  if (inputLabel) {
+    inputLabel.textContent = isPerm ? 'Nome ou Código da Sala Permanente' : 'Código ou ID da Sala Temporária';
+  }
+  if (roomInput) {
+    roomInput.placeholder = isPerm ? 'Ex: Mesa de Sexta ou taverna-lurya' : 'Ex: taverna-do-dragao-482';
+  }
+  if (modeHint) {
+    modeHint.textContent = isPerm
+      ? 'Fica sempre salva na sua conta mesmo vazia, até você apagar. Limite de 2 por conta.'
+      : (hasAccount
+        ? 'Alterar o código acima mantém a sala como temporária.'
+        : 'Digite o código da sala ou use um código aleatório (não fica salvo como visitante).');
+  }
+
+  const guestPermBlocked = isPerm && !hasAccount;
+  const permBlocked = guestPermBlocked || (isPerm && atLimit);
+  if (guestAlert) guestAlert.classList.toggle('hidden', !guestPermBlocked);
+  if (limitAlert) limitAlert.classList.toggle('hidden', !(isPerm && atLimit));
+  if (btnCreateOnly) {
+    btnCreateOnly.classList.toggle('hidden', !isPerm || !hasAccount);
+    btnCreateOnly.disabled = permBlocked;
+  }
+  if (btnJoinLabel) {
+    btnJoinLabel.textContent = isPerm ? 'Criar Permanente e Entrar' : 'Entrar na Sala';
+  }
+  if (btnJoin) btnJoin.disabled = permBlocked;
+  if (btnObserver) btnObserver.disabled = permBlocked;
+}
+
+function openCreateRoomModal(options = {}) {
+  const modal = document.getElementById('create-room-modal');
+  const roomInput = document.getElementById('input-room-id');
+  if (!modal) return;
+
+  createRoomModalMode = options.mode === 'permanent' ? 'permanent' : 'temporary';
+  state.isPrivateRoom = !!options.isPrivate;
+  updatePrivateRoomBtnUI();
+
+  if (roomInput) {
+    roomInput.value = options.roomId || generateRpgRoomName();
+  }
+
+  updateCreateRoomModalModeUI();
+  modal.classList.remove('hidden');
+  if (roomInput) {
+    setTimeout(() => {
+      roomInput.focus();
+      roomInput.select();
+    }, 40);
+  }
+}
+
+function closeCreateRoomModal() {
+  document.getElementById('create-room-modal')?.classList.add('hidden');
+}
+
+async function createPermanentRoomInFirebase(roomId, displayName, isPrivate) {
+  if (!StorageService.hasActiveAccount()) {
+    throw new Error('ACCOUNT_REQUIRED');
+  }
+  const dbUrl = getFirebaseDbUrl();
+  const ownerClientId = StorageService.getClientOwnerId();
+  const owned = StorageService.getOwnedPermanentRooms();
+
+  if (owned.length >= MAX_PERMANENT_ROOMS && !owned.some(r => r.id === roomId)) {
+    throw new Error('LIMIT_REACHED');
+  }
+
+  // Verifica se já existe uma sala permanente com este ID pertencente a outro usuário
+  const checkRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}/meta.json`, { cache: 'no-store' });
+  if (checkRes.ok) {
+    const existingMeta = await checkRes.json().catch(() => null);
+    if (existingMeta && existingMeta.isPermanent === true && existingMeta.ownerClientId && existingMeta.ownerClientId !== ownerClientId) {
+      throw new Error('ALREADY_OWNED_BY_OTHER');
+    }
+  }
+
+  const now = Date.now();
+  const metaPayload = {
+    isPermanent: true,
+    isPrivate: !!isPrivate,
+    name: displayName || roomId,
+    ownerClientId,
+    ownerUid: state.authUser?.uid || null,
+    ownerHandle: state.accountHandle || null,
+    ownerUsername: state.accountUsername || null,
+    ownerName: state.userName || 'Aventureiro',
+    moderators: {},
+    createdAt: now,
+    updatedAt: now
   };
+
+  const idToken = state.authUser && typeof state.authUser.getIdToken === 'function'
+    ? await state.authUser.getIdToken().catch(() => null)
+    : null;
+  const authSuffix = idToken ? `?auth=${encodeURIComponent(idToken)}` : '';
+
+  const putRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}/meta.json${authSuffix}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(metaPayload)
+  });
+
+  if (!putRes.ok) {
+    throw new Error(`HTTP_${putRes.status}`);
+  }
+
+  StorageService.addOwnedPermanentRoom({
+    id: roomId,
+    name: metaPayload.name,
+    isPrivate: !!isPrivate,
+    ownerClientId,
+    createdAt: now
+  }, { skipRemoteSync: true });
+  StorageService.saveRoom(roomId, {
+    name: metaPayload.name,
+    isPrivate: !!isPrivate,
+    isPermanent: true,
+    ownerClientId,
+    createdAt: now
+  });
+
+  return metaPayload;
+}
+
+async function deletePermanentRoomInFirebase(roomId) {
+  if (!roomId) return false;
+  const dbUrl = getFirebaseDbUrl();
+  const delRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}.json`, {
+    method: 'DELETE'
+  });
+  if (!delRes.ok) {
+    throw new Error(`HTTP_${delRes.status}`);
+  }
+  StorageService.removeOwnedPermanentRoom(roomId, { skipRemoteSync: true });
+  StorageService.deleteRoom(roomId);
+  firebaseRoomsById.delete(roomId);
+  renderUserSavedRooms();
+  fetchActiveRoomsFromFirebase({ force: true });
+  return true;
+}
+
+function openConfirmDeleteRoomModal(room) {
+  if (!room || !room.id) return;
+  pendingDeletePermRoom = room;
+  const modal = document.getElementById('confirm-delete-room-modal');
+  const nameEl = document.getElementById('confirm-delete-room-name');
+  if (nameEl) nameEl.textContent = room.name || room.id;
+  modal?.classList.remove('hidden');
+}
+
+function closeConfirmDeleteRoomModal() {
+  pendingDeletePermRoom = null;
+  document.getElementById('confirm-delete-room-modal')?.classList.add('hidden');
+}
+
+function setupLobbyInputs() {
+  const nameInput = document.getElementById('input-user-name');
+  const tabLogin = document.getElementById('btn-auth-tab-login');
+  const tabRegister = document.getElementById('btn-auth-tab-register');
+  const panelLogin = document.getElementById('auth-panel-login');
+  const panelRegister = document.getElementById('auth-panel-register');
+
+  const authUsernameInput = document.getElementById('input-auth-username');
+  const authPasswordInput = document.getElementById('input-auth-password');
+  const regUsernameInput = document.getElementById('input-auth-register-username');
+  const regEmailInput = document.getElementById('input-auth-register-email');
+  const regPasswordInput = document.getElementById('input-auth-register-password');
+
+  const btnAuthLogin = document.getElementById('btn-auth-login');
+  const btnAuthRegister = document.getElementById('btn-auth-register');
+  const btnAuthForgot = document.getElementById('btn-auth-forgot');
+  const btnAuthGoogle = document.getElementById('btn-auth-google');
+  const btnEnterUserPage = document.getElementById('btn-enter-user-page');
+
+  const roomInput = document.getElementById('input-room-id');
+  const btnGenerate = document.getElementById('btn-generate-room');
+  const btnJoin = document.getElementById('btn-join-room');
+  const btnJoinObserver = document.getElementById('btn-join-observer');
+  const btnCreatePermOnly = document.getElementById('btn-create-perm-only');
+  const roleJogador = document.getElementById('role-jogador');
+  const roleMestre = document.getElementById('role-mestre');
+
+  const switchAuthMode = (mode) => {
+    const isReg = mode === 'register';
+    tabLogin?.classList.toggle('active', !isReg);
+    tabRegister?.classList.toggle('active', isReg);
+    tabLogin?.setAttribute('aria-selected', !isReg ? 'true' : 'false');
+    tabRegister?.setAttribute('aria-selected', isReg ? 'true' : 'false');
+    panelLogin?.classList.toggle('hidden', isReg);
+    panelRegister?.classList.toggle('hidden', !isReg);
+    setLobbyAuthNotice('');
+    if (isReg) {
+      regUsernameInput?.focus();
+    } else {
+      authUsernameInput?.focus();
+    }
+  };
+
+  if (tabLogin) tabLogin.addEventListener('click', () => switchAuthMode('login'));
+  if (tabRegister) tabRegister.addEventListener('click', () => switchAuthMode('register'));
+
+  document.querySelectorAll('.btn-toggle-pass').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('data-target');
+      const input = targetId ? document.getElementById(targetId) : null;
+      if (!input) return;
+      const reveal = input.type === 'password';
+      input.type = reveal ? 'text' : 'password';
+      btn.classList.toggle('active', reveal);
+    });
+  });
+
+  const setAuthBusy = (busy, labelBtn = null, busyText = '') => {
+    [btnAuthLogin, btnAuthRegister, btnAuthGoogle, btnEnterUserPage].forEach((b) => {
+      if (b) b.disabled = busy;
+    });
+    if (labelBtn) {
+      const span = labelBtn.querySelector('span');
+      if (busy) {
+        if (!labelBtn.dataset.origLabel && span) labelBtn.dataset.origLabel = span.textContent;
+        if (span && busyText) span.textContent = busyText;
+      } else if (labelBtn.dataset.origLabel && span) {
+        span.textContent = labelBtn.dataset.origLabel;
+      }
+    }
+  };
+
+  if (panelLogin) {
+    panelLogin.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setLobbyAuthNotice('');
+      setAuthBusy(true, btnAuthLogin, 'Entrando...');
+      try {
+        await loginAccountWithIdentifier({
+          identifier: authUsernameInput ? authUsernameInput.value : '',
+          password: authPasswordInput ? authPasswordInput.value : ''
+        });
+        if (authPasswordInput) authPasswordInput.value = '';
+        showUserHomeScreen();
+      } catch (err) {
+        setLobbyAuthNotice(formatFirebaseAuthError(err), 'error');
+      } finally {
+        setAuthBusy(false, btnAuthLogin);
+      }
+    });
+  }
+
+  if (panelRegister) {
+    panelRegister.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setLobbyAuthNotice('');
+      setAuthBusy(true, btnAuthRegister, 'Criando conta...');
+      try {
+        const res = await registerAccountWithEmail({
+          username: regUsernameInput ? regUsernameInput.value : '',
+          email: regEmailInput ? regEmailInput.value : '',
+          password: regPasswordInput ? regPasswordInput.value : ''
+        });
+        if (res) {
+          state.accountUsername = res.username || state.accountUsername;
+          state.accountHandle = res.handle || state.accountHandle;
+          state.usernameLocked = true;
+          state.userName = res.username || state.userName;
+          StorageService.saveUsername(state.userName);
+          syncUserHomeProfileHeader();
+          updateAvatarVisuals();
+        }
+        showLayoutNotification(`🎉 Conta criada com sucesso! Bem-vindo(a), ${state.userName}.`);
+      } catch (err) {
+        setLobbyAuthNotice(formatFirebaseAuthError(err), 'error');
+      } finally {
+        setAuthBusy(false, btnAuthRegister);
+      }
+    });
+  }
+
+  if (btnAuthForgot) {
+    btnAuthForgot.addEventListener('click', async () => {
+      setLobbyAuthNotice('');
+      const identifier = authUsernameInput ? authUsernameInput.value.trim() : '';
+      try {
+        const res = await sendAccountPasswordReset(identifier);
+        setLobbyAuthNotice(`📧 Enviamos um e-mail de redefinição de senha para ${res.email}. Confira sua caixa de entrada ou spam.`, 'success');
+      } catch (err) {
+        setLobbyAuthNotice(formatFirebaseAuthError(err), 'error');
+      }
+    });
+  }
+
+  if (btnAuthGoogle) {
+    btnAuthGoogle.addEventListener('click', async () => {
+      setLobbyAuthNotice('');
+      const isElectronFile = window.location.protocol === 'file:' && window.electronAPI && typeof window.electronAPI.startDesktopGoogleAuth === 'function';
+      setAuthBusy(true, btnAuthGoogle, isElectronFile ? 'Aguardando navegador...' : 'Conectando...');
+      pendingGoogleLoginFlow = true;
+      try {
+        if (isElectronFile) {
+          setLobbyAuthNotice('Abrimos seu navegador para entrar com Google. Conclua por lá para voltar ao app.', 'info');
+          const bridgeRes = await window.electronAPI.startDesktopGoogleAuth();
+          if (!bridgeRes || !bridgeRes.ok) {
+            if (bridgeRes?.error === 'timeout') {
+              throw new Error('Tempo esgotado aguardando o login no navegador. Tente novamente.');
+            }
+            throw new Error('Não foi possível concluir o login Google pelo navegador. Você também pode entrar com Usuário, E-mail e Senha.');
+          }
+          await loginAccountWithGoogleTokens({
+            idToken: bridgeRes.idToken,
+            accessToken: bridgeRes.accessToken
+          });
+        } else {
+          await loginAccountWithGooglePopup();
+        }
+        setLobbyAuthNotice('');
+      } catch (err) {
+        pendingGoogleLoginFlow = false;
+        setLobbyAuthNotice(formatFirebaseAuthError(err), 'error');
+      } finally {
+        setAuthBusy(false, btnAuthGoogle);
+      }
+    });
+  }
+
+  if (btnEnterUserPage) {
+    btnEnterUserPage.addEventListener('click', () => {
+      setLobbyAuthNotice('');
+      state.isGuestSession = true;
+      lastAccountRoomsSyncAt = 0;
+      state.accountUsername = null;
+      state.accountHandle = null;
+      state.usernameLocked = false;
+      setFriendsPanelOpen(false);
+      cleanupSocialSubscriptions();
+      StorageService.setActiveAccount(null);
+      const rawUser = authUsernameInput ? authUsernameInput.value.trim() : '';
+      if (rawUser) {
+        const cleanName = rawUser.includes('@') && !rawUser.startsWith('@')
+          ? rawUser.split('@')[0]
+          : rawUser.replace(/^@+/, '');
+        const finalName = (cleanName || rawUser).slice(0, 24).trim();
+        if (finalName) {
+          state.userName = finalName;
+          StorageService.saveUsername(state.userName);
+          updateAvatarVisuals();
+        }
+      }
+      showUserHomeScreen();
+    });
+  }
+
+  // Controles da Página do Usuário
+  const btnUserSettings = document.getElementById('btn-user-home-settings');
+  if (btnUserSettings) {
+    btnUserSettings.addEventListener('click', () => openSettingsModal('tab-devices'));
+  }
+
+  async function performAccountLogout() {
+    state.isGuestSession = false;
+    lastAccountRoomsSyncAt = 0;
+    setFriendsPanelOpen(false);
+    if (state.authUser) {
+      try {
+        await updateAccountPresence(state.authUser, { online: false, inCall: false }).catch(() => {});
+        cleanupSocialSubscriptions();
+        await logoutAccount();
+        setLobbyAuthNotice('Você saiu da sua conta.', 'info');
+      } catch (err) {}
+    } else {
+      cleanupSocialSubscriptions();
+    }
+    StorageService.setActiveAccount(null);
+    showLoginScreen();
+  }
+
+  function openConfirmLogoutModal() {
+    const modal = document.getElementById('confirm-logout-modal');
+    const descEl = document.getElementById('confirm-logout-desc');
+    if (!modal) {
+      performAccountLogout();
+      return;
+    }
+    if (descEl) {
+      const handle = state.accountUsername || state.accountHandle;
+      const accountLabel = handle
+        ? `@${handle}`
+        : (state.authUser?.email || '');
+      if (accountLabel) {
+        descEl.innerHTML = `Tem certeza que deseja sair da conta <strong>${escapeHtml(accountLabel)}</strong>? Você precisará fazer login novamente para acessar suas salas salvas e amigos.`;
+      } else {
+        descEl.textContent = 'Tem certeza que deseja sair da sua conta? Você precisará fazer login novamente para acessar suas salas salvas e amigos.';
+      }
+    }
+    modal.classList.remove('hidden');
+  }
+
+  function closeConfirmLogoutModal() {
+    document.getElementById('confirm-logout-modal')?.classList.add('hidden');
+  }
+
+  const logoutModal = document.getElementById('confirm-logout-modal');
+  const btnConfirmLogout = document.getElementById('btn-confirm-logout');
+  const btnCancelLogout = document.getElementById('btn-cancel-logout');
+  if (logoutModal) bindBackdropClose(logoutModal, closeConfirmLogoutModal);
+  if (btnCancelLogout) btnCancelLogout.addEventListener('click', closeConfirmLogoutModal);
+  if (btnConfirmLogout) {
+    btnConfirmLogout.addEventListener('click', async () => {
+      closeConfirmLogoutModal();
+      await performAccountLogout();
+    });
+  }
+
+  const btnBackToLogin = document.getElementById('btn-back-to-login');
+  if (btnBackToLogin) {
+    btnBackToLogin.addEventListener('click', async () => {
+      if (state.authUser) {
+        openConfirmLogoutModal();
+        return;
+      }
+      await performAccountLogout();
+    });
+  }
+
+  const btnEditName = document.getElementById('btn-edit-user-name');
+  const nameEditor = document.getElementById('user-home-name-editor');
+  const btnSaveUserName = document.getElementById('btn-save-user-name');
+  if (nameInput) {
+    nameInput.value = state.userName;
+    nameInput.addEventListener('input', (e) => {
+      state.userName = e.target.value.trim() || 'Aventureiro';
+      StorageService.saveUsername(state.userName);
+      syncUserHomeProfileHeader();
+      updateAvatarVisuals();
+    });
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (state.authUser) {
+          updateAccountDisplayName(state.userName).catch(() => {});
+        }
+        nameEditor?.classList.add('hidden');
+      }
+    });
+  }
+  if (btnEditName && nameEditor) {
+    btnEditName.addEventListener('click', () => {
+      const opening = nameEditor.classList.toggle('hidden') === false;
+      if (opening && nameInput) {
+        nameInput.value = state.userName;
+        nameInput.focus();
+        nameInput.select();
+      }
+    });
+  }
+  if (btnSaveUserName && nameEditor) {
+    btnSaveUserName.addEventListener('click', () => {
+      if (nameInput) {
+        state.userName = nameInput.value.trim() || 'Aventureiro';
+        StorageService.saveUsername(state.userName);
+        if (state.authUser) {
+          updateAccountDisplayName(state.userName).catch(() => {});
+        }
+        syncUserHomeProfileHeader();
+        updateAvatarVisuals();
+      }
+      nameEditor.classList.add('hidden');
+    });
+  }
+
+  // Botão + na parte inferior da Página do Usuário
+  const btnOpenCreateModal = document.getElementById('btn-open-create-room-modal');
+  if (btnOpenCreateModal) {
+    btnOpenCreateModal.addEventListener('click', () => openCreateRoomModal({ mode: 'temporary' }));
+  }
+
+  // Controles do Modal de Criar / Entrar em Sala (+)
+  const createModal = document.getElementById('create-room-modal');
+  const btnCloseCreate = document.getElementById('btn-close-create-room-modal');
+  const btnCancelCreate = document.getElementById('btn-cancel-create-room');
+  if (createModal) bindBackdropClose(createModal, closeCreateRoomModal);
+  if (btnCloseCreate) btnCloseCreate.addEventListener('click', closeCreateRoomModal);
+  if (btnCancelCreate) btnCancelCreate.addEventListener('click', closeCreateRoomModal);
+
+  const btnModeTemp = document.getElementById('btn-create-mode-temp');
+  const btnModePerm = document.getElementById('btn-create-mode-perm');
+  if (btnModeTemp) {
+    btnModeTemp.addEventListener('click', () => {
+      createRoomModalMode = 'temporary';
+      if (roomInput && !roomInput.value.trim()) {
+        roomInput.value = generateRpgRoomName();
+      }
+      updateCreateRoomModalModeUI();
+    });
+  }
+  if (btnModePerm) {
+    btnModePerm.addEventListener('click', () => {
+      createRoomModalMode = 'permanent';
+      updateCreateRoomModalModeUI();
+      roomInput?.focus();
+    });
+  }
+
+  if (roomInput) {
+    roomInput.value = generateRpgRoomName();
+  }
+
+  if (btnGenerate && roomInput) {
+    btnGenerate.addEventListener('click', () => {
+      roomInput.value = generateRpgRoomName();
+      roomInput.focus();
+    });
+  }
+
+  const btnTogglePrivate = document.getElementById('btn-toggle-private-room');
   if (btnTogglePrivate) {
     updatePrivateRoomBtnUI();
     btnTogglePrivate.addEventListener('click', () => {
@@ -1148,34 +2584,39 @@ function setupLobbyInputs() {
     });
   }
 
-  roleJogador.addEventListener('click', () => {
-    state.userRole = 'jogador';
-    roleJogador.classList.add('active');
-    roleMestre.classList.remove('active');
-    StorageService.saveRole('jogador');
-    updateAvatarVisuals();
-  });
+  if (roleJogador && roleMestre) {
+    roleJogador.addEventListener('click', () => {
+      state.userRole = 'jogador';
+      roleJogador.classList.add('active');
+      roleMestre.classList.remove('active');
+      StorageService.saveRole('jogador');
+      syncUserHomeProfileHeader();
+      updateAvatarVisuals();
+    });
 
-  roleMestre.addEventListener('click', () => {
-    state.userRole = 'mestre';
-    roleMestre.classList.add('active');
-    roleJogador.classList.remove('active');
-    StorageService.saveRole('mestre');
-    updateAvatarVisuals();
-  });
+    roleMestre.addEventListener('click', () => {
+      state.userRole = 'mestre';
+      roleMestre.classList.add('active');
+      roleJogador.classList.remove('active');
+      StorageService.saveRole('mestre');
+      syncUserHomeProfileHeader();
+      updateAvatarVisuals();
+    });
+  }
 
-  // Atalho exclusivo para Mestres: Ctrl + Shift + M no PC ou 5 toques rápidos no título no celular
+  // Atalho exclusivo para Mestres: Ctrl + Shift + M no PC ou 5 toques rápidos no título/nome no celular
   const toggleMestreUnlock = () => {
     state.isMestreRoleUnlocked = !state.isMestreRoleUnlocked;
     if (state.isMestreRoleUnlocked) {
-      roleMestre.classList.remove('hidden');
-      roleMestre.click();
+      roleMestre?.classList.remove('hidden');
+      roleMestre?.click();
       showLayoutNotification('👑 Modo Mestre (GM) desbloqueado com sucesso!');
     } else {
-      roleMestre.classList.add('hidden');
-      roleJogador.click();
+      roleMestre?.classList.add('hidden');
+      roleJogador?.click();
       showLayoutNotification('Papel de Mestre ocultado.');
     }
+    syncUserHomeProfileHeader();
   };
 
   window.addEventListener('keydown', (e) => {
@@ -1185,101 +2626,195 @@ function setupLobbyInputs() {
     }
   });
 
-  const lobbyHeading = document.getElementById('lobby-title-heading');
-  if (lobbyHeading) {
+  [document.getElementById('lobby-title-heading'), document.getElementById('user-home-display-name')].forEach(el => {
+    if (!el) return;
     let tapCount = 0;
     let tapTimer = null;
-    lobbyHeading.addEventListener('click', () => {
+    el.addEventListener('click', () => {
       tapCount++;
       if (tapTimer) clearTimeout(tapTimer);
       if (tapCount >= 5) {
         tapCount = 0;
         toggleMestreUnlock();
       } else {
-        tapTimer = setTimeout(() => {
-          tapCount = 0;
-        }, 1200);
+        tapTimer = setTimeout(() => { tapCount = 0; }, 1200);
+      }
+    });
+  });
+
+  const roleLabelEl = document.getElementById('user-home-role-label');
+  if (roleLabelEl) {
+    roleLabelEl.addEventListener('click', () => {
+      if (!state.isMestreRoleUnlocked) return;
+      if (state.userRole === 'mestre') {
+        roleJogador?.click();
+      } else {
+        roleMestre?.click();
       }
     });
   }
 
-  // Por padrão, a opção de Mestre fica oculta. Só seleciona se desbloqueado
   if (state.userRole === 'mestre' && state.isMestreRoleUnlocked) {
-    roleMestre.classList.remove('hidden');
-    roleMestre.click();
+    roleMestre?.classList.remove('hidden');
+    roleMestre?.click();
   } else {
     state.userRole = 'jogador';
-    roleJogador.click();
+    roleJogador?.click();
   }
 
-  btnJoin.addEventListener('click', () => {
-    const roomId = roomInput.value.trim();
-    if (!roomId) {
-      alert('Por favor, informe um código ou ID para a sala.');
-      roomInput.focus();
+  // Handler unificado de criação/entrada do Modal (+)
+  const submitCreateOrJoin = async ({ observer = false, createOnly = false } = {}) => {
+    const rawVal = roomInput ? roomInput.value.trim() : '';
+    if (!rawVal) {
+      showLayoutNotification('⚠️ Por favor, informe um nome ou código para a sala.');
+      roomInput?.focus();
       return;
     }
-    if (!state.isPrivateRoom) {
-      StorageService.saveRoom(roomId);
-    }
-    startCall(roomId, { isPrivate: !!state.isPrivateRoom });
-  });
 
-  const btnJoinObserver = document.getElementById('btn-join-observer');
-  if (btnJoinObserver) {
-    btnJoinObserver.addEventListener('click', () => {
-      const roomId = roomInput.value.trim();
-      if (!roomId) {
-        alert('Por favor, informe um código ou ID para a sala.');
-        roomInput.focus();
+    const isPerm = createRoomModalMode === 'permanent';
+    if (!isPerm) {
+      // Sala Temporária: mesmo que o usuário altere o código, continua sendo temporária!
+      const tempRoomId = sanitizeTempRoomId(rawVal);
+      if (!tempRoomId) {
+        showLayoutNotification('⚠️ Código de sala inválido.');
+        roomInput?.focus();
         return;
       }
-      startCall(roomId, { observer: true, isPrivate: !!state.isPrivateRoom });
+      closeCreateRoomModal();
+      startCall(tempRoomId, {
+        observer,
+        isPrivate: !!state.isPrivateRoom,
+        isPermanent: false
+      });
+      return;
+    }
+
+    // Sala Permanente (somente para contas conectadas; máximo 2 por conta)
+    if (!StorageService.hasActiveAccount()) {
+      showLayoutNotification('⚠️ Entre com uma conta para criar salas permanentes e salvar sua lista.');
+      updateCreateRoomModalModeUI();
+      return;
+    }
+
+    const permRoomId = normalizeRoomSlug(rawVal);
+    if (!permRoomId || permRoomId.length < 2) {
+      showLayoutNotification('⚠️ Escolha um nome ou código válido (letras ou números) para a sala permanente.');
+      roomInput?.focus();
+      return;
+    }
+
+    try {
+      const meta = await createPermanentRoomInFirebase(permRoomId, rawVal, !!state.isPrivateRoom);
+      renderUserSavedRooms();
+      fetchActiveRoomsFromFirebase({ force: true });
+      closeCreateRoomModal();
+
+      if (createOnly) {
+        showLayoutNotification(`🏰 Sala permanente "${meta.name}" criada e salva!`);
+        return;
+      }
+
+      startCall(permRoomId, {
+        observer,
+        isPrivate: !!meta.isPrivate,
+        isPermanent: true,
+        ownerClientId: meta.ownerClientId,
+        roomName: meta.name
+      });
+    } catch (err) {
+      if (err?.message === 'ACCOUNT_REQUIRED') {
+        showLayoutNotification('⚠️ Entre com uma conta para criar salas permanentes.');
+      } else if (err?.message === 'LIMIT_REACHED') {
+        showLayoutNotification('⚠️ Limite de 2 salas permanentes atingido. Apague uma para criar outra.');
+      } else if (err?.message === 'ALREADY_OWNED_BY_OTHER') {
+        showLayoutNotification('⚠️ Já existe uma sala permanente com este código. Escolha outro nome/código!');
+      } else {
+        showLayoutNotification('❌ Não foi possível criar a sala permanente no momento. Tente novamente.');
+      }
+      updateCreateRoomModalModeUI();
+    }
+  };
+
+  if (btnJoin) {
+    btnJoin.addEventListener('click', () => submitCreateOrJoin({ observer: false, createOnly: false }));
+  }
+  if (btnJoinObserver) {
+    btnJoinObserver.addEventListener('click', () => submitCreateOrJoin({ observer: true, createOnly: false }));
+  }
+  if (btnCreatePermOnly) {
+    btnCreatePermOnly.addEventListener('click', () => submitCreateOrJoin({ observer: false, createOnly: true }));
+  }
+
+  if (roomInput) {
+    roomInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitCreateOrJoin({ observer: false, createOnly: false });
+      }
     });
   }
 
-  roomInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      btnJoin.click();
-    }
-  });
+  // Modal de confirmação para apagar sala permanente
+  const delModal = document.getElementById('confirm-delete-room-modal');
+  const btnConfirmDel = document.getElementById('btn-confirm-delete-room');
+  const btnCancelDel = document.getElementById('btn-cancel-delete-room');
+  if (delModal) bindBackdropClose(delModal, closeConfirmDeleteRoomModal);
+  if (btnCancelDel) btnCancelDel.addEventListener('click', closeConfirmDeleteRoomModal);
+  if (btnConfirmDel) {
+    btnConfirmDel.addEventListener('click', async () => {
+      const target = pendingDeletePermRoom;
+      closeConfirmDeleteRoomModal();
+      if (!target) return;
+      try {
+        await deletePermanentRoomInFirebase(target.id);
+        updateCreateRoomModalModeUI();
+        showLayoutNotification(`🗑️ Sala permanente "${target.name || target.id}" apagada.`);
+      } catch (e) {
+        showLayoutNotification('❌ Não foi possível apagar a sala permanente. Tente novamente.');
+      }
+    });
+  }
 
-  nameInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      roomInput.focus();
-    }
-  });
-
-  // Inicializa a lista de salas criadas/recentes (máximo 2 por vez)
+  setupRoomSectionCollapses();
+  setupFriendsSystemUI();
   setupLobbyRoomsList();
+  renderUserSavedRooms();
+  renderFriendRooms();
 }
 
 // ============================================================================
-// GESTÃO DE SALAS ATIVAS NO FIREBASE (Salas que já têm pessoas conectadas)
+// GESTÃO DE SALAS ATIVAS E PERMANENTES NO FIREBASE
 // ============================================================================
 let activeFirebaseRooms = [];
 let isLoadingRooms = false;
 let activeRoomsPollTimer = null;
 let lastRoomsFetchError = null;
+let lastRoomsFetchAt = 0;
 
-async function fetchActiveRoomsFromFirebase() {
+function isUserHomeVisibleAndActive() {
+  const userHome = document.getElementById('user-home-screen');
+  const visibleOnScreen = !!(userHome && !userHome.classList.contains('hidden'));
+  const notMinimized = typeof document !== 'undefined' ? document.visibilityState === 'visible' : true;
+  return !state.isInCall && visibleOnScreen && notMinimized;
+}
+
+async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
   if (isLoadingRooms) return;
+  if (!force && lastRoomsFetchAt > 0 && (Date.now() - lastRoomsFetchAt < 5000)) return;
   isLoadingRooms = true;
+  lastRoomsFetchAt = Date.now();
   lastRoomsFetchError = null;
   renderLobbyRoomsLoading();
 
   const refreshIcon = document.getElementById('icon-room-refresh');
   if (refreshIcon) refreshIcon.classList.add('spin-animation');
 
-  const cfg = getStoredFirebaseConfig();
-  const dbUrl = (cfg?.databaseURL || BUILTIN_FIREBASE_CONFIG.databaseURL || 'https://sussurro-4ef44-default-rtdb.firebaseio.com').replace(/\/$/, '');
-
+  const dbUrl = getFirebaseDbUrl();
   let foundRooms = [];
+  const inspectedRooms = new Map();
+  let fullRootScanOk = false;
 
   try {
-    // Timeout resiliente com AbortController (10s) para conexões frias após atualizar o app
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
 
@@ -1292,13 +2827,16 @@ async function fetchActiveRoomsFromFirebase() {
     if (!res.ok) {
       lastRoomsFetchError = `HTTP ${res.status}`;
     } else {
+      fullRootScanOk = true;
       const rootDateHdr = res.headers.get('date');
       const rootServerNow = rootDateHdr ? Date.parse(rootDateHdr) : NaN;
-      const roomKeysObj = await res.json();
+      const rootRawText = await res.text().catch(() => '');
+      trackRtdbTraffic({ path: 'rooms', downloadBytes: rootRawText.length, reads: 1, category: 'rooms' });
+      let roomKeysObj = null;
+      try { roomKeysObj = rootRawText ? JSON.parse(rootRawText) : null; } catch (e) {}
       if (roomKeysObj && typeof roomKeysObj === 'object') {
         const roomIds = Object.keys(roomKeysObj);
 
-        // Busca dados dos participantes de cada sala em paralelo com timeout individual
         const peerPromises = roomIds.map(async (roomId) => {
           try {
             const peerCtrl = new AbortController();
@@ -1315,66 +2853,86 @@ async function fetchActiveRoomsFromFirebase() {
             ]);
             clearTimeout(pTimeout);
 
+            let metaData = null;
             if (mRes && mRes.ok) {
-              const metaData = await mRes.json().catch(() => null);
-              if (metaData && metaData.isPrivate === true) {
-                return null;
-              }
+              const mRaw = await mRes.text().catch(() => '');
+              trackRtdbTraffic({ path: `rooms/${roomId}/meta`, downloadBytes: mRaw.length, reads: 1, category: 'rooms' });
+              try { metaData = mRaw ? JSON.parse(mRaw) : null; } catch (e) {}
             }
+            const metaPermanent = !!(metaData && metaData.isPermanent === true);
+            const metaPrivate = !!(metaData && metaData.isPrivate === true);
 
-            if (pRes.ok) {
+            let playerIds = [];
+            let observerCount = 0;
+            let peerList = [];
+            let versions = [];
+            let anyPrivatePeer = false;
+
+            if (pRes && pRes.ok) {
               const pDateHdr = pRes.headers.get('date');
               const serverNow = pDateHdr ? Date.parse(pDateHdr) : rootServerNow;
-              const peersData = await pRes.json();
+              const pRaw = await pRes.text().catch(() => '');
+              trackRtdbTraffic({ path: `rooms/${roomId}/peers`, downloadBytes: pRaw.length, reads: 1, category: 'peers' });
+              let peersData = null;
+              try { peersData = pRaw ? JSON.parse(pRaw) : null; } catch (e) {}
               if (peersData && typeof peersData === 'object') {
                 const now = Date.now();
                 const peerIds = Object.keys(peersData).filter(pid => {
                   const p = peersData[pid];
                   if (!p) return false;
-                  // Se o peer grava timestamp do servidor Firebase, compara com o relógio do servidor (imune a relógio errado no Windows)
                   if (typeof p.hb === 'number' && typeof p.serverUpdatedAt === 'number' && Number.isFinite(serverNow)) {
                     if (serverNow - p.serverUpdatedAt > 120000) return false;
                   } else if (typeof p.hb === 'number' && p.updatedAt) {
-                    // Fallback tolerante para versões antigas sem serverUpdatedAt (evita esconder salas por diferença de fuso/relógio local)
                     if (now - p.updatedAt > 900000) return false;
                   }
                   return true;
                 });
-                // Salas privadas nunca aparecem na lista pública
-                if (peerIds.some(pid => peersData[pid]?.roomPrivate === true)) {
-                  return null;
-                }
-                // Observadores não contam como pessoas na mesa; sala só com observadores não aparece
-                const observerCount = peerIds.filter(pid => peersData[pid]?.observer).length;
-                const playerIds = peerIds.filter(pid => !peersData[pid]?.observer);
-                if (playerIds.length > 0) {
-                  const versions = [...new Set(playerIds.map(pid => peersData[pid]?.appVersion).filter(Boolean))];
-                  const peerList = playerIds.map(pid => {
-                    const p = peersData[pid];
-                    return {
-                      id: pid,
-                      name: p?.name || 'Aventureiro',
-                      role: p?.role || 'jogador',
-                      appVersion: p?.appVersion || null,
-                      joinedAt: p?.joinedAt || Date.now()
-                    };
-                  });
-
+                anyPrivatePeer = peerIds.some(pid => peersData[pid]?.roomPrivate === true);
+                observerCount = peerIds.filter(pid => peersData[pid]?.observer).length;
+                playerIds = peerIds.filter(pid => !peersData[pid]?.observer);
+                versions = [...new Set(playerIds.map(pid => peersData[pid]?.appVersion).filter(Boolean))];
+                peerList = playerIds.map(pid => {
+                  const p = peersData[pid];
                   return {
-                    id: roomId,
-                    name: roomId.replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
-                    peerCount: peerList.length,
-                    observerCount,
-                    versions,
-                    peers: peerList,
-                    latestActivity: Math.max(...peerList.map(p => p.joinedAt || 0), Date.now())
+                    id: pid,
+                    name: p?.name || 'Aventureiro',
+                    role: p?.role || 'jogador',
+                    accountUid: p?.accountUid || null,
+                    accountHandle: p?.accountHandle || null,
+                    appVersion: p?.appVersion || null,
+                    joinedAt: p?.joinedAt || Date.now()
                   };
-                }
+                });
               }
             }
-          } catch (e) {
-            // Falha individual na sala ignorada silenciosamente para preservar outras
-          }
+
+            const isPrivateRoom = metaPrivate || anyPrivatePeer;
+            const formattedName = (metaData?.name && String(metaData.name).trim())
+              || roomId.replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+
+            const roomSummary = {
+              id: roomId,
+              name: formattedName,
+              peerCount: peerList.length,
+              observerCount,
+              versions,
+              peers: peerList,
+              isPrivate: isPrivateRoom,
+              isPermanent: metaPermanent,
+              ownerClientId: metaData?.ownerClientId || null,
+              latestActivity: Math.max(...peerList.map(p => p.joinedAt || 0), metaData?.updatedAt || metaData?.createdAt || 0)
+            };
+
+            inspectedRooms.set(roomId, roomSummary);
+
+            // Salas privadas nunca aparecem na lista pública
+            if (isPrivateRoom) return null;
+
+            // Salas públicas aparecem se tiverem pessoas online OU se forem salas permanentes públicas
+            if (peerList.length > 0 || metaPermanent) {
+              return roomSummary;
+            }
+          } catch (e) {}
           return null;
         });
 
@@ -1383,8 +2941,78 @@ async function fetchActiveRoomsFromFirebase() {
           .filter(s => s.status === 'fulfilled' && s.value !== null)
           .map(s => s.value);
 
-        // Ordena por maior número de aventureiros online e atividade recente
-        foundRooms.sort((a, b) => b.peerCount - a.peerCount || b.latestActivity - a.latestActivity);
+        // Ordena: salas com pessoas online primeiro, depois permanentes por atividade recente
+        foundRooms.sort((a, b) => (b.peerCount - a.peerCount) || (Number(b.isPermanent) - Number(a.isPermanent)) || (b.latestActivity - a.latestActivity));
+      }
+
+      // Descobre e valida salas permanentes apenas quando o usuário estiver conectado em uma conta
+      if (StorageService.hasActiveAccount()) {
+        const myOwnerId = StorageService.getClientOwnerId();
+        for (const [rid, liveInfo] of inspectedRooms.entries()) {
+          if (liveInfo.isPermanent && liveInfo.ownerClientId && liveInfo.ownerClientId === myOwnerId) {
+            StorageService.addOwnedPermanentRoom({
+              id: rid,
+              name: liveInfo.name,
+              isPrivate: liveInfo.isPrivate,
+              ownerClientId: liveInfo.ownerClientId
+            }, { skipRemoteSync: true });
+            StorageService.saveRoom(rid, {
+              name: liveInfo.name,
+              isPrivate: liveInfo.isPrivate,
+              isPermanent: true,
+              ownerClientId: liveInfo.ownerClientId,
+              skipRemoteSync: true
+            });
+          }
+        }
+
+        // Sincroniza salas permanentes salvas/próprias (se o dono apagou no Firebase, remove das listas)
+        const savedPermRooms = StorageService.getSavedRooms().filter(r => r.isPermanent);
+        const ownedPermRooms = StorageService.getOwnedPermanentRooms();
+        const permIdsToVerify = [...new Set([...savedPermRooms.map(r => r.id), ...ownedPermRooms.map(r => r.id)])];
+
+        let removedAnyPerm = false;
+        for (const pid of permIdsToVerify) {
+          const liveInfo = inspectedRooms.get(pid);
+          if (liveInfo) {
+            if (liveInfo.isPermanent) {
+              StorageService.saveRoom(pid, {
+                name: liveInfo.name,
+                isPrivate: liveInfo.isPrivate,
+                isPermanent: true,
+                ownerClientId: liveInfo.ownerClientId,
+                skipRemoteSync: true
+              });
+            } else {
+              StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+              StorageService.deleteRoom(pid, { skipRemoteSync: true });
+              removedAnyPerm = true;
+            }
+          } else if (fullRootScanOk) {
+            // rooms.json?shallow=true já retornou todas as salas existentes: se a chave nem existe, já sabemos que foi removida
+            const existsInRoot = !!(roomKeysObj && Object.prototype.hasOwnProperty.call(roomKeysObj, pid));
+            if (!existsInRoot) {
+              StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+              StorageService.deleteRoom(pid, { skipRemoteSync: true });
+              removedAnyPerm = true;
+            } else {
+              try {
+                const verifyRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(pid)}/meta.json`, { cache: 'no-store' });
+                if (verifyRes.ok) {
+                  const verifyMeta = await verifyRes.json().catch(() => null);
+                  if (!verifyMeta || verifyMeta.isPermanent !== true) {
+                    StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+                    StorageService.deleteRoom(pid, { skipRemoteSync: true });
+                    removedAnyPerm = true;
+                  }
+                }
+              } catch (e) {}
+            }
+          }
+        }
+        if (removedAnyPerm) {
+          StorageService.syncRoomsToRemoteAccount();
+        }
       }
     }
   } catch (err) {
@@ -1393,14 +3021,180 @@ async function fetchActiveRoomsFromFirebase() {
   } finally {
     isLoadingRooms = false;
     activeFirebaseRooms = foundRooms;
+    if (inspectedRooms.size > 0 || fullRootScanOk) {
+      firebaseRoomsById = inspectedRooms;
+    }
     if (refreshIcon) refreshIcon.classList.remove('spin-animation');
 
     const maxPages = Math.max(1, Math.ceil(activeFirebaseRooms.length / ROOMS_PER_PAGE));
     if (currentRoomPage >= maxPages) {
       currentRoomPage = 0;
     }
+
+    // Calcula salas públicas/abertas em que amigos estão (nunca inclui salas privadas)
+    const friendRoomsList = [];
+    if (StorageService.hasActiveAccount() && state.friendUidSet.size > 0) {
+      for (const room of foundRooms) {
+        if (!room || room.isPrivate) continue;
+        const matchedFriendNames = [];
+        for (const peer of (room.peers || [])) {
+          if (peer.accountUid && state.friendUidSet.has(peer.accountUid)) {
+            const fObj = state.friends.find(f => f.uid === peer.accountUid);
+            matchedFriendNames.push(peer.name || fObj?.nickname || fObj?.username || 'Amigo');
+          }
+        }
+        // Também confere presença pública não-privada dos amigos
+        for (const friend of state.friends) {
+          const pres = state.friendsPresence[friend.uid];
+          if (pres && pres.online && pres.inCall && !pres.inPrivateRoom && pres.roomId === room.id) {
+            const label = friend.nickname || friend.username || 'Amigo';
+            if (!matchedFriendNames.includes(label)) matchedFriendNames.push(label);
+          }
+        }
+        if (matchedFriendNames.length > 0) {
+          friendRoomsList.push({ ...room, friendNames: matchedFriendNames });
+        }
+      }
+    }
+    state.activeFriendRooms = friendRoomsList;
+
+    renderFriendRooms();
+    renderUserSavedRooms();
     renderLobbyRooms();
   }
+}
+
+function renderUserSavedRooms() {
+  const savedSection = document.getElementById('user-saved-rooms-section');
+  const container = document.getElementById('user-saved-rooms-list');
+  const quotaEl = document.getElementById('perm-rooms-quota');
+  const countBadge = document.getElementById('saved-rooms-count-badge');
+  const hasAccount = StorageService.hasActiveAccount();
+
+  if (savedSection) {
+    savedSection.classList.toggle('hidden', !hasAccount);
+  }
+  if (!hasAccount) {
+    if (container) container.innerHTML = '';
+    if (quotaEl) quotaEl.textContent = `Permanentes: 0/${MAX_PERMANENT_ROOMS}`;
+    if (countBadge) countBadge.textContent = '0';
+    return;
+  }
+
+  const myOwnerId = StorageService.getClientOwnerId();
+  const ownedPerm = StorageService.getOwnedPermanentRooms();
+  const savedRooms = StorageService.getSavedRooms();
+
+  if (quotaEl) {
+    quotaEl.textContent = `Permanentes: ${ownedPerm.length}/${MAX_PERMANENT_ROOMS}`;
+  }
+  if (countBadge) {
+    countBadge.textContent = String(savedRooms.length);
+  }
+
+  if (!container) return;
+  if (savedRooms.length === 0) {
+    container.innerHTML = `
+      <div class="lobby-rooms-empty">
+        <span style="font-weight: 600;">Nenhuma sala salva ainda.</span>
+        <span style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Quando você entrar ou criar uma sala no botão +, ela aparecerá aqui.</span>
+      </div>
+    `;
+    return;
+  }
+
+  // Permanentes primeiro, depois mais recentes
+  const sorted = [...savedRooms].sort((a, b) => (Number(b.isPermanent) - Number(a.isPermanent)) || ((b.lastJoinedAt || b.createdAt || 0) - (a.lastJoinedAt || a.createdAt || 0)));
+
+  container.innerHTML = sorted.map(room => {
+    const live = firebaseRoomsById.get(room.id);
+    const isPerm = live ? !!live.isPermanent : !!room.isPermanent;
+    const isPriv = live ? !!live.isPrivate : !!room.isPrivate;
+    const ownerClientId = (live && live.ownerClientId) || room.ownerClientId || null;
+    const isOwner = isPerm && ownerClientId && ownerClientId === myOwnerId;
+    const displayName = (live && live.name) || room.name || room.id;
+    const onlineCount = live ? (live.peerCount || 0) : 0;
+    const statusText = onlineCount > 0
+      ? (onlineCount === 1 ? '1 online' : `${onlineCount} online`)
+      : (isPerm ? 'Vazia' : 'Offline');
+
+    return `
+      <div class="user-room-card" data-room-id="${escapeHtml(room.id)}" data-room-private="${isPriv ? '1' : '0'}" data-room-permanent="${isPerm ? '1' : '0'}" data-room-name="${escapeHtml(displayName)}">
+        <div class="user-room-info">
+          <div class="user-room-title-row">
+            <span aria-hidden="true">${isPriv ? '🔒' : (isPerm ? '🏰' : '🎲')}</span>
+            <span class="user-room-title-text" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
+            <button type="button" class="btn-leave-saved-room" title="Sair da sala (remover da minha lista)" aria-label="Sair da sala ${escapeHtml(displayName)}">
+              <span>Sair</span>
+            </button>
+          </div>
+          <div class="user-room-meta">
+            <span class="user-room-type-tag ${isPerm ? '' : 'is-temp'}">${isPerm ? 'Permanente' : 'Temporária'}</span>
+            <span>•</span>
+            <span class="${onlineCount > 0 ? 'user-room-status-live' : 'user-room-status-idle'}">${statusText}</span>
+            <span>•</span>
+            <code>${escapeHtml(room.id)}</code>
+          </div>
+        </div>
+        <div class="user-room-actions">
+          ${isOwner ? `
+            <button type="button" class="btn-delete-perm-room" title="Apagar sala permanente para todos" aria-label="Apagar sala permanente">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            </button>
+          ` : ''}
+          <button type="button" class="btn-join-saved-room btn-observe-saved-room" title="Entrar como observador (só assistir e ouvir)" aria-label="Observar sala">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button type="button" class="btn-join-saved-room btn-enter-saved-room" title="Entrar nesta sala">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>Entrar</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.user-room-card').forEach(card => {
+    const roomId = card.getAttribute('data-room-id');
+    const roomName = card.getAttribute('data-room-name') || roomId;
+    const isPrivate = card.getAttribute('data-room-private') === '1';
+    const isPermanent = card.getAttribute('data-room-permanent') === '1';
+
+    const btnLeaveSaved = card.querySelector('.btn-leave-saved-room');
+    const btnDeletePerm = card.querySelector('.btn-delete-perm-room');
+    const btnObserve = card.querySelector('.btn-observe-saved-room');
+    const btnEnter = card.querySelector('.btn-enter-saved-room');
+
+    if (btnLeaveSaved) {
+      btnLeaveSaved.onclick = (e) => {
+        e.stopPropagation();
+        StorageService.deleteRoom(roomId);
+        renderUserSavedRooms();
+        showLayoutNotification(`Sala "${roomName}" removida da sua lista.`);
+      };
+    }
+
+    if (btnDeletePerm) {
+      btnDeletePerm.onclick = (e) => {
+        e.stopPropagation();
+        openConfirmDeleteRoomModal({ id: roomId, name: roomName });
+      };
+    }
+
+    if (btnObserve) {
+      btnObserve.onclick = (e) => {
+        e.stopPropagation();
+        startCall(roomId, { observer: true, isPrivate, isPermanent, roomName });
+      };
+    }
+
+    if (btnEnter) {
+      btnEnter.onclick = (e) => {
+        e.stopPropagation();
+        startCall(roomId, { isPrivate, isPermanent, roomName });
+      };
+    }
+  });
 }
 
 function renderLobbyRoomsLoading() {
@@ -1411,7 +3205,7 @@ function renderLobbyRoomsLoading() {
       <svg class="spin-animation" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent-blurple)" stroke-width="2.5">
         <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
       </svg>
-      <span style="margin-top: 6px; font-weight: 500;">Pesquisando salas com aventureiros no Firebase...</span>
+      <span style="margin-top: 6px; font-weight: 500;">Pesquisando salas públicas...</span>
     </div>
   `;
 }
@@ -1442,20 +3236,36 @@ function setupLobbyRoomsList() {
 
   if (btnRefresh) {
     btnRefresh.onclick = () => {
-      fetchActiveRoomsFromFirebase();
+      if (StorageService.hasActiveAccount()) {
+        refreshAccountRoomsFromRtdb({ force: true });
+      }
+      fetchActiveRoomsFromFirebase({ force: true });
     };
   }
 
-  // Busca inicial no Firebase
-  fetchActiveRoomsFromFirebase();
+  // Só consulta ao vivo quando a tela do usuário já estiver visível (evita gasto na tela de login)
+  if (isUserHomeVisibleAndActive()) {
+    fetchActiveRoomsFromFirebase();
+  }
 
-  // Polling automático suave a cada 25 segundos enquanto estiver no Lobby
+  // Atualiza ao retornar da bandeja/minimização se já tiver passado 60s
+  if (typeof document !== 'undefined' && !window.__sussurroRoomsVisBound) {
+    window.__sussurroRoomsVisBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (isUserHomeVisibleAndActive() && (Date.now() - lastRoomsFetchAt > 60000)) {
+        fetchActiveRoomsFromFirebase();
+      }
+    });
+  }
+
+  // Polling econômico a cada 120 segundos (pausa auto-poll se tráfego diário local ultrapassar 50 MB)
   if (activeRoomsPollTimer) clearInterval(activeRoomsPollTimer);
   activeRoomsPollTimer = setInterval(() => {
-    if (!state.isInCall) {
-      fetchActiveRoomsFromFirebase();
-    }
-  }, 25000);
+    if (!isUserHomeVisibleAndActive()) return;
+    const localUsage = getLocalRtdbUsageSummary();
+    if ((localUsage?.todayDownloadBytes || 0) >= 50 * 1024 * 1024) return;
+    fetchActiveRoomsFromFirebase();
+  }, 120000);
 }
 
 function renderLobbyRooms() {
@@ -1463,11 +3273,12 @@ function renderLobbyRooms() {
   const pageInfo = document.getElementById('room-page-info');
   const btnPrev = document.getElementById('btn-room-prev');
   const btnNext = document.getElementById('btn-room-next');
-  const roomInput = document.getElementById('input-room-id');
+  const publicBadge = document.getElementById('public-rooms-count-badge');
 
   if (!container) return;
 
   const totalRooms = activeFirebaseRooms.length;
+  if (publicBadge) publicBadge.textContent = String(totalRooms);
   const maxPages = Math.max(1, Math.ceil(totalRooms / ROOMS_PER_PAGE));
 
   if (currentRoomPage >= maxPages) {
@@ -1486,8 +3297,8 @@ function renderLobbyRooms() {
       container.innerHTML = `
         <div class="lobby-rooms-empty">
           <span style="font-size: 16px; margin-bottom: 2px;">⚠️</span>
-          <span style="font-weight: 500; color: #faa61a;">Não foi possível carregar a lista de salas.</span>
-          <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Verifique sua conexão/firewall e clique no botão 🔄 acima para atualizar.</span>
+          <span style="font-weight: 500; color: #faa61a;">Não foi possível carregar as salas públicas.</span>
+          <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Verifique sua conexão e toque em atualizar acima.</span>
         </div>
       `;
       return;
@@ -1495,8 +3306,8 @@ function renderLobbyRooms() {
     container.innerHTML = `
       <div class="lobby-rooms-empty">
         <span style="font-size: 16px; margin-bottom: 2px;">🛡️</span>
-        <span style="font-weight: 500;">Nenhuma sala com pessoas online no momento.</span>
-        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Crie ou digite um ID acima para começar sua mesa de RPG!</span>
+        <span style="font-weight: 500;">Nenhuma sala pública no momento.</span>
+        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Toque no botão + abaixo para criar ou entrar em uma sala!</span>
       </div>
     `;
     return;
@@ -1507,23 +3318,25 @@ function renderLobbyRooms() {
   container.innerHTML = pageRooms.map(room => {
     const roomId = room.id;
     const roomName = room.name || roomId;
-    const count = room.peerCount || 1;
-    const countText = (count === 1 ? '1 online' : `${count} online`) + (room.observerCount ? ` · 👁 ${room.observerCount}` : '');
+    const count = room.peerCount || 0;
+    const countText = count > 0
+      ? ((count === 1 ? '1 online' : `${count} online`) + (room.observerCount ? ` · 👁 ${room.observerCount}` : ''))
+      : 'Permanente · Vazia';
     const memberNames = (room.peers || []).map(p => p.name).slice(0, 3).join(', ');
     const roomVersions = Array.isArray(room.versions) ? room.versions : [];
     const versionMismatch = roomVersions.length > 0 && !roomVersions.includes(APP_VERSION);
 
     return `
-      <div class="lobby-room-card" data-room-id="${escapeHtml(roomId)}">
+      <div class="lobby-room-card" data-room-id="${escapeHtml(roomId)}" data-room-permanent="${room.isPermanent ? '1' : '0'}" data-room-name="${escapeHtml(roomName)}">
         <div class="lobby-room-info">
           <div class="lobby-room-name" title="${escapeHtml(roomName)}">
-            <span>🏰</span>
+            <span>${room.isPermanent ? '🏰' : '🎲'}</span>
             <span style="max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(roomName)}</span>
-            <span class="badge-active-peers" title="${countText} no momento">
-              <span class="badge-active-peers-dot"></span>
+            <span class="badge-active-peers" title="${countText}">
+              ${count > 0 ? '<span class="badge-active-peers-dot"></span>' : ''}
               ${countText}
             </span>
-            ${versionMismatch ? `<span class="badge-active-peers" style="background: rgba(250, 166, 26, 0.16); color: #faa61a; border-color: rgba(250, 166, 26, 0.4);" title="Esta sala está em outra versão (v${escapeHtml(roomVersions[0])}). Você está na v${escapeHtml(APP_VERSION)}.">v${escapeHtml(roomVersions[0])}</span>` : ''}
+            ${versionMismatch ? `<span class="badge-active-peers" style="background: rgba(250, 166, 26, 0.16); color: #faa61a; border-color: rgba(250, 166, 26, 0.4);" title="Versão v${escapeHtml(roomVersions[0])}">v${escapeHtml(roomVersions[0])}</span>` : ''}
           </div>
           <div class="lobby-room-meta">
             <span>ID: <code>${escapeHtml(roomId)}</code></span>
@@ -1543,31 +3356,768 @@ function renderLobbyRooms() {
     `;
   }).join('');
 
-  // Associa cliques aos botões das salas renderizadas
   container.querySelectorAll('.lobby-room-card').forEach(card => {
     const roomId = card.getAttribute('data-room-id');
+    const roomName = card.getAttribute('data-room-name') || roomId;
+    const isPermanent = card.getAttribute('data-room-permanent') === '1';
     const joinBtn = card.querySelector('.btn-join-saved-room:not(.btn-observe-saved-room)');
     const observeBtn = card.querySelector('.btn-observe-saved-room');
+
     if (observeBtn) {
       observeBtn.onclick = (e) => {
         e.stopPropagation();
-        if (roomInput) roomInput.value = roomId;
-        startCall(roomId, { observer: true, isPrivate: false });
+        startCall(roomId, { observer: true, isPrivate: false, isPermanent, roomName });
       };
     }
 
     if (joinBtn) {
       joinBtn.onclick = (e) => {
         e.stopPropagation();
-        if (roomInput) roomInput.value = roomId;
-        startCall(roomId, { isPrivate: false });
+        startCall(roomId, { isPrivate: false, isPermanent, roomName });
       };
     }
-
-    card.onclick = () => {
-      if (roomInput) roomInput.value = roomId;
-    };
   });
+}
+
+// ============================================================================
+// LISTAS RECOLHÍVEIS, SALAS COM AMIGOS, PAINEL DE AMIGOS, DM E CONVITES PRIVADOS
+// ============================================================================
+function setupRoomSectionCollapses() {
+  document.querySelectorAll('.rooms-section-header[data-collapse-section]').forEach((header) => {
+    const toggleSection = (e) => {
+      if (e && e.target && e.target.closest && e.target.closest('#lobby-rooms-pagination')) return;
+      const sectionId = header.getAttribute('data-collapse-section');
+      const section = sectionId ? document.getElementById(sectionId) : null;
+      if (!section) return;
+      const collapsed = section.classList.toggle('is-collapsed');
+      header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    };
+    header.addEventListener('click', toggleSection);
+    header.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleSection(e);
+      }
+    });
+  });
+
+  document.getElementById('lobby-rooms-pagination')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+  });
+}
+
+function getComputedFriendRooms() {
+  const map = new Map();
+  for (const room of (state.activeFriendRooms || [])) {
+    if (room && !room.isPrivate) map.set(room.id, room);
+  }
+  if (StorageService.hasActiveAccount() && state.friendUidSet.size > 0) {
+    for (const friend of state.friends) {
+      const pres = state.friendsPresence[friend.uid];
+      if (!pres || !pres.online || !pres.inCall || pres.inPrivateRoom || !pres.roomId) continue;
+      const live = firebaseRoomsById.get(pres.roomId);
+      if (live && live.isPrivate) continue;
+      const existing = map.get(pres.roomId);
+      const friendLabel = friend.nickname || friend.username || 'Amigo';
+      if (existing) {
+        if (!existing.friendNames.includes(friendLabel)) {
+          existing.friendNames.push(friendLabel);
+        }
+      } else {
+        map.set(pres.roomId, {
+          id: pres.roomId,
+          name: (live && live.name) || pres.roomName || pres.roomId,
+          peerCount: (live && live.peerCount) || 1,
+          observerCount: (live && live.observerCount) || 0,
+          isPermanent: !!(live && live.isPermanent),
+          isPrivate: false,
+          friendNames: [friendLabel]
+        });
+      }
+    }
+  }
+  return [...map.values()];
+}
+
+function renderFriendRooms() {
+  const section = document.getElementById('friend-rooms-section');
+  const container = document.getElementById('friend-rooms-list');
+  const badge = document.getElementById('friend-rooms-count-badge');
+  const hasAccount = StorageService.hasActiveAccount();
+
+  if (section) section.classList.toggle('hidden', !hasAccount);
+  if (!hasAccount || !container) {
+    if (badge) badge.textContent = '0';
+    return;
+  }
+
+  const rooms = getComputedFriendRooms();
+  if (badge) badge.textContent = String(rooms.length);
+
+  if (rooms.length === 0) {
+    container.innerHTML = `
+      <div class="lobby-rooms-empty">
+        <span style="font-weight: 600;">Nenhum amigo em sala aberta agora.</span>
+        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Salas privadas nunca aparecem aqui.</span>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = rooms.map((room) => {
+    const friendsLabel = (room.friendNames || []).join(', ');
+    const onlineCount = room.peerCount || 1;
+    return `
+      <div class="user-room-card" data-room-id="${escapeHtml(room.id)}" data-room-name="${escapeHtml(room.name || room.id)}" data-room-permanent="${room.isPermanent ? '1' : '0'}">
+        <div class="user-room-info">
+          <div class="user-room-title-row">
+            <span aria-hidden="true">${room.isPermanent ? '🏰' : '🎲'}</span>
+            <span class="user-room-title-text" title="${escapeHtml(room.name || room.id)}">${escapeHtml(room.name || room.id)}</span>
+          </div>
+          <div class="user-room-meta">
+            <span class="user-room-status-live">${onlineCount} online</span>
+            <span>•</span>
+            <span title="${escapeHtml(friendsLabel)}">Amigos: ${escapeHtml(friendsLabel)}</span>
+          </div>
+        </div>
+        <div class="user-room-actions">
+          <button type="button" class="btn-join-saved-room btn-observe-friend-room" title="Entrar como observador">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button type="button" class="btn-join-saved-room btn-enter-friend-room" title="Entrar com seus amigos">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>Entrar</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.user-room-card').forEach((card) => {
+    const roomId = card.getAttribute('data-room-id');
+    const roomName = card.getAttribute('data-room-name') || roomId;
+    const isPermanent = card.getAttribute('data-room-permanent') === '1';
+    card.querySelector('.btn-observe-friend-room')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startCall(roomId, { observer: true, isPrivate: false, isPermanent, roomName });
+    });
+    card.querySelector('.btn-enter-friend-room')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startCall(roomId, { isPrivate: false, isPermanent, roomName });
+    });
+  });
+}
+
+function setFriendsPanelOpen(open) {
+  if (open && !StorageService.hasActiveAccount()) {
+    showLayoutNotification('⚠️ Entre com uma conta para abrir a lista de amigos.');
+    return;
+  }
+  const next = !!open;
+  state.friendsPanelOpen = next;
+  const wrapper = document.getElementById('user-home-wrapper');
+  const panel = document.getElementById('friends-side-panel');
+  const backdrop = document.getElementById('friends-mobile-backdrop');
+  const btn = document.getElementById('btn-user-home-friends');
+  if (wrapper) wrapper.classList.toggle('friends-open', next);
+  if (panel) panel.classList.toggle('hidden', !next);
+  if (backdrop) backdrop.classList.toggle('hidden', !next);
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  }
+  if (!next) {
+    closeFriendDm();
+  }
+  if (window.electronAPI && typeof window.electronAPI.setFriendsDrawerExpanded === 'function') {
+    window.electronAPI.setFriendsDrawerExpanded(next);
+  }
+}
+
+function updateFriendsUnreadBadge() {
+  const badge = document.getElementById('friends-unread-badge');
+  if (!badge) return;
+  const total = (state.incomingRequests?.length || 0)
+    + Object.keys(state.dmAlerts || {}).length
+    + (state.incomingCallInvites?.length || 0);
+  badge.textContent = total > 99 ? '99+' : String(total);
+  badge.classList.toggle('hidden', total <= 0);
+}
+
+function getFriendPresenceUi(friend) {
+  const pres = state.friendsPresence?.[friend.uid];
+  const stale = pres?.updatedAt && (Date.now() - pres.updatedAt > 4 * 60 * 60 * 1000);
+  if (!pres || !pres.online || stale) {
+    return { dotClass: '', label: 'Offline', canJoinRoom: false };
+  }
+  if (pres.inCall && pres.inPrivateRoom) {
+    return { dotClass: 'is-private', label: '🔒 Em chamada privada', canJoinRoom: false };
+  }
+  if (pres.inCall && pres.roomId) {
+    return {
+      dotClass: 'is-in-call',
+      label: `🎲 Em sala: ${pres.roomName || pres.roomId}`,
+      canJoinRoom: true,
+      roomId: pres.roomId,
+      roomName: pres.roomName || pres.roomId
+    };
+  }
+  return { dotClass: 'is-online', label: 'Online', canJoinRoom: false };
+}
+
+function renderFriendsPanel() {
+  const invitesSec = document.getElementById('friends-invites-section');
+  const invitesList = document.getElementById('friends-invites-list');
+  const reqSec = document.getElementById('friends-requests-section');
+  const reqList = document.getElementById('friends-requests-list');
+  const listEl = document.getElementById('friends-list-container');
+  const onlineCountEl = document.getElementById('friends-online-count');
+
+  // 1. Convites de chamada recebidos
+  if (invitesSec && invitesList) {
+    const invites = state.incomingCallInvites || [];
+    invitesSec.classList.toggle('hidden', invites.length === 0);
+    invitesList.innerHTML = invites.map((inv) => `
+      <div class="friend-row-card is-invite" data-invite-id="${escapeHtml(inv.id)}">
+        <div class="friend-row-main">
+          <div class="friend-row-text">
+            <div class="friend-row-name">${escapeHtml(inv.fromNickname || inv.fromUsername || 'Amigo')}</div>
+            <div class="friend-row-sub">${inv.isPrivate ? '🔒 Chamada privada' : `🎲 ${escapeHtml(inv.roomName || inv.roomId)}`}</div>
+          </div>
+        </div>
+        <div class="friend-row-actions">
+          <button type="button" class="btn-friend-action is-primary btn-accept-call-invite" title="Entrar na chamada">Entrar</button>
+          <button type="button" class="btn-friend-action is-danger btn-dismiss-call-invite" title="Dispensar">✕</button>
+        </div>
+      </div>
+    `).join('');
+
+    invitesList.querySelectorAll('.friend-row-card').forEach((row) => {
+      const invId = row.getAttribute('data-invite-id');
+      const inv = invites.find(i => i.id === invId);
+      if (!inv) return;
+      row.querySelector('.btn-accept-call-invite')?.addEventListener('click', async () => {
+        await dismissRoomInvite(state.authUser, inv.id).catch(() => {});
+        setFriendsPanelOpen(false);
+        startCall(inv.roomId, { isPrivate: !!inv.isPrivate, roomName: inv.roomName || inv.roomId });
+      });
+      row.querySelector('.btn-dismiss-call-invite')?.addEventListener('click', () => {
+        dismissRoomInvite(state.authUser, inv.id).catch(() => {});
+      });
+    });
+  }
+
+  // 2. Solicitações de amizade recebidas
+  if (reqSec && reqList) {
+    const reqs = state.incomingRequests || [];
+    reqSec.classList.toggle('hidden', reqs.length === 0);
+    reqList.innerHTML = reqs.map((req) => `
+      <div class="friend-row-card" data-from-uid="${escapeHtml(req.fromUid)}">
+        <div class="friend-row-main">
+          <div class="friend-row-text">
+            <div class="friend-row-name">${escapeHtml(req.fromNickname || req.fromUsername || 'Aventureiro')}</div>
+            <div class="friend-row-handle">@${escapeHtml(req.fromUsername || req.fromHandle || '')}</div>
+          </div>
+        </div>
+        <div class="friend-row-actions">
+          <button type="button" class="btn-friend-action is-primary btn-accept-friend" title="Aceitar">✓</button>
+          <button type="button" class="btn-friend-action is-danger btn-decline-friend" title="Recusar">✕</button>
+        </div>
+      </div>
+    `).join('');
+
+    reqList.querySelectorAll('.friend-row-card').forEach((row) => {
+      const fromUid = row.getAttribute('data-from-uid');
+      const req = reqs.find(r => r.fromUid === fromUid);
+      if (!req) return;
+      row.querySelector('.btn-accept-friend')?.addEventListener('click', async () => {
+        await acceptFriendRequest(state.authUser, getMySocialProfile(), req).catch(() => {});
+        showLayoutNotification(`🤝 ${req.fromNickname || req.fromUsername} agora está na sua lista de amigos!`);
+      });
+      row.querySelector('.btn-decline-friend')?.addEventListener('click', () => {
+        declineFriendRequest(state.authUser, fromUid).catch(() => {});
+      });
+    });
+  }
+
+  // 3. Lista de amigos
+  if (!listEl) return;
+  const friends = [...(state.friends || [])];
+  friends.sort((a, b) => {
+    const pa = getFriendPresenceUi(a);
+    const pb = getFriendPresenceUi(b);
+    const rankA = pa.dotClass ? (pa.canJoinRoom ? 3 : 2) : 1;
+    const rankB = pb.dotClass ? (pb.canJoinRoom ? 3 : 2) : 1;
+    if (rankB !== rankA) return rankB - rankA;
+    return (a.nickname || a.username || '').localeCompare(b.nickname || b.username || '');
+  });
+
+  const onlineTotal = friends.filter(f => !!getFriendPresenceUi(f).dotClass).length;
+  if (onlineCountEl) onlineCountEl.textContent = `${onlineTotal}/${friends.length}`;
+
+  if (friends.length === 0) {
+    listEl.innerHTML = `
+      <div class="lobby-rooms-empty">
+        <span style="font-weight: 600;">Nenhum amigo adicionado ainda.</span>
+        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Clique no bonequinho com + acima para buscar por @usuário.</span>
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = friends.map((friend) => {
+    const pres = getFriendPresenceUi(friend);
+    const hasUnreadDm = !!(state.dmAlerts && state.dmAlerts[friend.uid]);
+    const displayName = friend.nickname || friend.username || 'Amigo';
+    const handle = friend.username || friend.handle || '';
+    return `
+      <div class="friend-row-card" data-friend-uid="${escapeHtml(friend.uid)}">
+        <div class="friend-row-main">
+          <span class="friend-status-dot ${pres.dotClass}" title="${escapeHtml(pres.label)}"></span>
+          <div class="friend-row-text">
+            <div class="friend-row-name">
+              <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(displayName)}</span>
+              ${hasUnreadDm ? '<span class="friend-dm-alert-dot" title="Mensagem não lida"></span>' : ''}
+            </div>
+            <div class="friend-row-sub">${handle ? `@${escapeHtml(handle)} · ` : ''}${escapeHtml(pres.label)}</div>
+          </div>
+        </div>
+        <div class="friend-row-actions">
+          ${pres.canJoinRoom ? `<button type="button" class="btn-friend-action is-primary btn-friend-join-room" title="Entrar na sala com ${escapeHtml(displayName)}">Entrar</button>` : ''}
+          <button type="button" class="btn-friend-action btn-friend-dm" title="Mensagem privada">💬</button>
+          <button type="button" class="btn-friend-action btn-friend-invite" title="Convidar para chamada privada">🔒</button>
+          <button type="button" class="btn-friend-action is-danger btn-friend-remove" title="Remover amigo">✕</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('.friend-row-card').forEach((row) => {
+    const fUid = row.getAttribute('data-friend-uid');
+    const friend = friends.find(f => f.uid === fUid);
+    if (!friend) return;
+    const pres = getFriendPresenceUi(friend);
+
+    row.querySelector('.btn-friend-join-room')?.addEventListener('click', () => {
+      if (pres.canJoinRoom && pres.roomId) {
+        setFriendsPanelOpen(false);
+        startCall(pres.roomId, { isPrivate: false, roomName: pres.roomName || pres.roomId });
+      }
+    });
+    row.querySelector('.btn-friend-dm')?.addEventListener('click', () => openFriendDm(friend));
+    row.querySelector('.btn-friend-invite')?.addEventListener('click', () => inviteFriendToCall(friend));
+    row.querySelector('.btn-friend-remove')?.addEventListener('click', async () => {
+      await removeFriendAccount(state.authUser, friend.uid).catch(() => {});
+      showLayoutNotification(`${friend.nickname || friend.username} foi removido da sua lista de amigos.`);
+    });
+  });
+}
+
+function updateDmHeaderStatus() {
+  if (!state.activeDmFriendUid) return;
+  const friend = state.friends.find(f => f.uid === state.activeDmFriendUid);
+  if (!friend) return;
+  const pres = getFriendPresenceUi(friend);
+  const subEl = document.getElementById('dm-friend-status');
+  if (subEl) {
+    const handle = friend.username || friend.handle || '';
+    subEl.textContent = `${handle ? `@${handle} · ` : ''}${pres.label}`;
+  }
+}
+
+async function openFriendDm(friend) {
+  if (!state.authUser || !friend || !friend.uid) return;
+  if (!state.friendsPanelOpen) setFriendsPanelOpen(true);
+
+  state.activeDmFriendUid = friend.uid;
+  document.getElementById('friends-list-view')?.classList.add('hidden');
+  document.getElementById('friend-dm-view')?.classList.remove('hidden');
+
+  const nameEl = document.getElementById('dm-friend-name');
+  if (nameEl) nameEl.textContent = friend.nickname || friend.username || 'Amigo';
+  updateDmHeaderStatus();
+
+  if (state.dmAlerts && state.dmAlerts[friend.uid]) {
+    clearDmAlert(state.authUser, friend.uid).catch(() => {});
+  }
+
+  if (typeof activeDmUnsub === 'function') {
+    try { activeDmUnsub(); } catch (e) {}
+  }
+
+  const msgBox = document.getElementById('friend-dm-messages');
+  if (msgBox) msgBox.innerHTML = '<div class="lobby-rooms-empty">Carregando conversa...</div>';
+
+  activeDmUnsub = await subscribeDmThread(state.authUser.uid, friend.uid, (messages) => {
+    renderDmMessages(messages);
+  });
+  document.getElementById('input-dm-message')?.focus();
+}
+
+function closeFriendDm() {
+  state.activeDmFriendUid = null;
+  if (typeof activeDmUnsub === 'function') {
+    try { activeDmUnsub(); } catch (e) {}
+    activeDmUnsub = null;
+  }
+  document.getElementById('friend-dm-view')?.classList.add('hidden');
+  document.getElementById('friends-list-view')?.classList.remove('hidden');
+}
+
+function renderDmMessages(messages) {
+  const msgBox = document.getElementById('friend-dm-messages');
+  if (!msgBox) return;
+  const list = Array.isArray(messages) ? messages : [];
+  if (list.length === 0) {
+    msgBox.innerHTML = '<div class="lobby-rooms-empty">Nenhuma mensagem ainda. Diga olá ou convide para uma chamada!</div>';
+    return;
+  }
+
+  const myUid = state.authUser?.uid;
+  msgBox.innerHTML = list.map((m) => {
+    const isMine = m.fromUid === myUid;
+    const isInvite = m.type === 'room-invite' && m.roomId;
+    const timeStr = m.createdAt
+      ? new Date(m.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+      : '';
+    return `
+      <div class="dm-bubble ${isMine ? 'is-mine' : ''} ${isInvite ? 'is-invite' : ''}">
+        <div>${escapeHtml(m.text || '')}</div>
+        ${isInvite ? `
+          <button type="button" class="dm-invite-join-btn" data-dm-room-id="${escapeHtml(m.roomId)}" data-dm-room-name="${escapeHtml(m.roomName || m.roomId)}" data-dm-private="${m.isPrivate ? '1' : '0'}">
+            ${m.isPrivate ? '🔒 Entrar na Chamada Privada' : `🎲 Entrar em ${escapeHtml(m.roomName || m.roomId)}`}
+          </button>
+        ` : ''}
+        <span class="dm-bubble-time">${escapeHtml(timeStr)}</span>
+      </div>
+    `;
+  }).join('');
+
+  msgBox.querySelectorAll('.dm-invite-join-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const roomId = btn.getAttribute('data-dm-room-id');
+      const roomName = btn.getAttribute('data-dm-room-name') || roomId;
+      const isPrivate = btn.getAttribute('data-dm-private') === '1';
+      if (!roomId) return;
+      setFriendsPanelOpen(false);
+      startCall(roomId, { isPrivate, roomName });
+    });
+  });
+
+  msgBox.scrollTop = msgBox.scrollHeight;
+}
+
+async function inviteFriendToCall(friend) {
+  if (!state.authUser || !friend || !friend.uid) return;
+  const displayName = friend.nickname || friend.username || 'Amigo';
+
+  if (state.isInCall && state.currentRoomId) {
+    const ok = await sendRoomInviteToFriend(state.authUser, getMySocialProfile(), friend.uid, {
+      roomId: state.currentRoomId,
+      roomName: state.currentRoomId,
+      isPrivate: !!state.currentRoomIsPrivate
+    }).catch(() => false);
+    if (ok) {
+      showLayoutNotification(`📨 Convite enviado para ${displayName}!`);
+    } else {
+      showLayoutNotification('❌ Não foi possível enviar o convite.');
+    }
+    return;
+  }
+
+  // Inicia uma nova chamada privada e convida o amigo automaticamente
+  const privRoomId = `privada-${generateRpgRoomName()}`;
+  await sendRoomInviteToFriend(state.authUser, getMySocialProfile(), friend.uid, {
+    roomId: privRoomId,
+    roomName: 'Chamada Privada',
+    isPrivate: true
+  }).catch(() => {});
+  setFriendsPanelOpen(false);
+  showLayoutNotification(`🔒 Convite de chamada privada enviado para ${displayName}!`);
+  startCall(privRoomId, {
+    isPrivate: true,
+    isPermanent: false,
+    roomName: 'Chamada Privada'
+  });
+}
+
+function showIncomingFriendCallInviteModal(inv) {
+  if (!inv || !inv.roomId) return;
+  showIncomingInviteModal({
+    id: inv.id,
+    roomId: inv.roomId,
+    roomName: inv.roomName || inv.roomId,
+    isPrivate: !!inv.isPrivate,
+    fromLabel: inv.fromNickname || inv.fromUsername || 'Amigo'
+  }, 'friend');
+}
+
+let lastFriendSearchResults = [];
+function setAddFriendFeedback(msg = '', isError = false) {
+  const el = document.getElementById('add-friend-feedback');
+  if (!el) return;
+  el.classList.toggle('hidden', !msg);
+  el.classList.toggle('is-error', !!isError);
+  el.textContent = msg;
+}
+
+function openAddFriendModal() {
+  const modal = document.getElementById('add-friend-modal');
+  const myHandleEl = document.getElementById('add-friend-my-handle');
+  const searchInput = document.getElementById('input-friend-search');
+  if (!modal) return;
+  const formatted = (state.accountUsername || state.accountHandle) ? `@${state.accountUsername || state.accountHandle}` : '@---';
+  if (myHandleEl) myHandleEl.textContent = formatted;
+  setAddFriendFeedback('');
+  lastFriendSearchResults = [];
+  renderFriendSearchResults();
+  modal.classList.remove('hidden');
+  setTimeout(() => searchInput?.focus(), 40);
+}
+
+function closeAddFriendModal() {
+  document.getElementById('add-friend-modal')?.classList.add('hidden');
+}
+
+function renderFriendSearchResults() {
+  const box = document.getElementById('friend-search-results');
+  if (!box) return;
+  const results = lastFriendSearchResults || [];
+  if (results.length === 0) {
+    box.innerHTML = '<div class="lobby-rooms-empty">Digite um @usuário para pesquisar.</div>';
+    return;
+  }
+
+  box.innerHTML = results.map((u) => {
+    const isFriend = state.friendUidSet.has(u.uid);
+    const isOutgoing = !!(state.outgoingRequests && state.outgoingRequests[u.uid]);
+    const incomingReq = (state.incomingRequests || []).find(r => r.fromUid === u.uid);
+    let actionHtml = `<button type="button" class="btn-friend-action is-primary btn-send-friend-req" data-uid="${escapeHtml(u.uid)}">Adicionar</button>`;
+    if (isFriend) {
+      actionHtml = '<span class="friend-row-handle">✓ Amigo</span>';
+    } else if (incomingReq) {
+      actionHtml = `<button type="button" class="btn-friend-action is-primary btn-accept-search-req" data-uid="${escapeHtml(u.uid)}">Aceitar</button>`;
+    } else if (isOutgoing) {
+      actionHtml = `<button type="button" class="btn-friend-action btn-cancel-search-req" data-uid="${escapeHtml(u.uid)}">Solicitado</button>`;
+    }
+
+    return `
+      <div class="friend-row-card">
+        <div class="friend-row-main">
+          <div class="friend-row-text">
+            <div class="friend-row-name">${escapeHtml(u.nickname || u.username || u.handle)}</div>
+            <div class="friend-row-handle">@${escapeHtml(u.username || u.handle)}</div>
+          </div>
+        </div>
+        <div class="friend-row-actions">${actionHtml}</div>
+      </div>
+    `;
+  }).join('');
+
+  box.querySelectorAll('.btn-send-friend-req').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const uid = btn.getAttribute('data-uid');
+      const target = results.find(r => r.uid === uid);
+      if (!target) return;
+      btn.disabled = true;
+      try {
+        await sendFriendRequest(state.authUser, getMySocialProfile(), target);
+        setAddFriendFeedback(`✅ Solicitação enviada para @${target.username || target.handle}!`);
+        renderFriendSearchResults();
+      } catch (err) {
+        setAddFriendFeedback(err?.message || 'Erro ao enviar solicitação.', true);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  box.querySelectorAll('.btn-accept-search-req').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const uid = btn.getAttribute('data-uid');
+      const req = (state.incomingRequests || []).find(r => r.fromUid === uid);
+      if (!req) return;
+      await acceptFriendRequest(state.authUser, getMySocialProfile(), req).catch(() => {});
+      setAddFriendFeedback(`🤝 Vocês agora são amigos!`);
+      renderFriendSearchResults();
+    });
+  });
+
+  box.querySelectorAll('.btn-cancel-search-req').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const uid = btn.getAttribute('data-uid');
+      if (!uid) return;
+      await cancelOutgoingFriendRequest(state.authUser, uid).catch(() => {});
+      renderFriendSearchResults();
+    });
+  });
+}
+
+function renderInviteModalFriends() {
+  const sec = document.getElementById('invite-modal-friends-section');
+  const listEl = document.getElementById('invite-modal-friends-list');
+  if (!sec || !listEl) return;
+
+  const hasFriends = StorageService.hasActiveAccount() && state.friends.length > 0;
+  sec.classList.toggle('hidden', !hasFriends);
+  if (!hasFriends) {
+    listEl.innerHTML = '';
+    return;
+  }
+
+  listEl.innerHTML = state.friends.map((friend) => {
+    const pres = getFriendPresenceUi(friend);
+    const displayName = friend.nickname || friend.username || 'Amigo';
+    const handle = friend.username || friend.handle || '';
+    return `
+      <div class="friend-row-card" style="padding: 6px 9px;">
+        <div class="friend-row-main">
+          <span class="friend-status-dot ${pres.dotClass}"></span>
+          <div class="friend-row-text">
+            <div class="friend-row-name">${escapeHtml(displayName)}</div>
+            <div class="friend-row-sub">${handle ? `@${escapeHtml(handle)} · ` : ''}${escapeHtml(pres.label)}</div>
+          </div>
+        </div>
+        <button type="button" class="btn-friend-action is-primary btn-modal-invite-friend" data-uid="${escapeHtml(friend.uid)}">Convidar</button>
+      </div>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('.btn-modal-invite-friend').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const uid = btn.getAttribute('data-uid');
+      const friend = state.friends.find(f => f.uid === uid);
+      if (!friend) return;
+      btn.disabled = true;
+      btn.textContent = 'Enviado!';
+      await inviteFriendToCall(friend);
+    });
+  });
+}
+
+function setupFriendsSystemUI() {
+  document.getElementById('btn-user-home-friends')?.addEventListener('click', () => {
+    setFriendsPanelOpen(!state.friendsPanelOpen);
+  });
+  document.getElementById('btn-close-friends-panel')?.addEventListener('click', () => {
+    setFriendsPanelOpen(false);
+  });
+  document.getElementById('friends-mobile-backdrop')?.addEventListener('click', () => {
+    setFriendsPanelOpen(false);
+  });
+  document.getElementById('btn-open-add-friend-modal')?.addEventListener('click', () => {
+    openAddFriendModal();
+  });
+
+  const addModal = document.getElementById('add-friend-modal');
+  if (addModal) bindBackdropClose(addModal, closeAddFriendModal);
+  document.getElementById('btn-close-add-friend-modal')?.addEventListener('click', closeAddFriendModal);
+
+  document.getElementById('btn-copy-my-handle')?.addEventListener('click', async () => {
+    const handleText = (state.accountUsername || state.accountHandle) ? `@${state.accountUsername || state.accountHandle}` : '';
+    if (!handleText) return;
+    await copyTextSafely(handleText);
+    showLayoutNotification(`📋 Usuário ${handleText} copiado!`);
+  });
+
+  const searchForm = document.getElementById('form-search-friend');
+  const searchInput = document.getElementById('input-friend-search');
+  if (searchForm) {
+    searchForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.authUser) return;
+      const q = searchInput ? searchInput.value.trim() : '';
+      if (!q || q.replace(/^@+/, '').length < 2) {
+        setAddFriendFeedback('Digite pelo menos 2 caracteres do @usuário.', true);
+        return;
+      }
+      setAddFriendFeedback('Pesquisando...');
+      const results = await searchUsersByHandle(state.authUser, q);
+      lastFriendSearchResults = results;
+      if (results.length === 0) {
+        setAddFriendFeedback('Nenhum usuário encontrado com esse @usuário.', true);
+      } else {
+        setAddFriendFeedback('');
+      }
+      renderFriendSearchResults();
+    });
+  }
+
+  document.getElementById('btn-dm-back')?.addEventListener('click', () => closeFriendDm());
+  document.getElementById('btn-dm-invite-private')?.addEventListener('click', () => {
+    const friend = state.friends.find(f => f.uid === state.activeDmFriendUid);
+    if (friend) inviteFriendToCall(friend);
+  });
+
+  const dmForm = document.getElementById('friend-dm-form');
+  const dmInput = document.getElementById('input-dm-message');
+  if (dmForm) {
+    dmForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.authUser || !state.activeDmFriendUid || !dmInput) return;
+      const text = dmInput.value.trim();
+      if (!text) return;
+      dmInput.value = '';
+      await sendDmMessage(state.authUser, getMySocialProfile(), state.activeDmFriendUid, { text }).catch(() => {});
+    });
+  }
+
+  // Modal obrigatório de escolha de @usuário fixo após login Google
+  const chooseForm = document.getElementById('form-choose-username');
+  const chooseInput = document.getElementById('input-choose-username');
+  const chooseError = document.getElementById('choose-username-error');
+  const btnConfirmChoose = document.getElementById('btn-confirm-choose-username');
+  const btnCancelChoose = document.getElementById('btn-cancel-choose-username');
+
+  if (chooseForm) {
+    chooseForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.authUser || !chooseInput) return;
+      if (chooseError) {
+        chooseError.textContent = '';
+        chooseError.classList.add('hidden');
+      }
+      if (btnConfirmChoose) {
+        btnConfirmChoose.disabled = true;
+        btnConfirmChoose.textContent = 'Salvando...';
+      }
+      try {
+        const res = await claimFixedAccountUsername(state.authUser, chooseInput.value, {
+          nickname: state.userName || state.authUser.displayName
+        });
+        state.accountUsername = res.username;
+        state.accountHandle = res.handle;
+        state.usernameLocked = true;
+        if (!state.userName || state.userName === 'Aventureiro') {
+          state.userName = res.nickname || res.username;
+          StorageService.saveUsername(state.userName);
+        }
+        closeChooseUsernameModal();
+        syncUserHomeProfileHeader();
+        updateAvatarVisuals();
+        initSocialSubscriptionsForUser(state.authUser).catch(() => {});
+        if (!state.isInCall) showUserHomeScreen();
+        showLayoutNotification(`✅ Usuário fixo @${res.username} definido! Você pode mudar seu apelido nas salas quando quiser.`);
+      } catch (err) {
+        if (chooseError) {
+          chooseError.textContent = formatFirebaseAuthError(err);
+          chooseError.classList.remove('hidden');
+        }
+      } finally {
+        if (btnConfirmChoose) {
+          btnConfirmChoose.disabled = false;
+          btnConfirmChoose.textContent = 'Confirmar @usuário';
+        }
+      }
+    });
+  }
+
+  if (btnCancelChoose) {
+    btnCancelChoose.addEventListener('click', async () => {
+      closeChooseUsernameModal();
+      await logoutAccount().catch(() => {});
+      showLoginScreen();
+    });
+  }
 }
 
 function formatTimeAgo(timestamp) {
@@ -2171,11 +4721,59 @@ function updateCallPrivateBadge(isPrivate) {
 }
 
 async function startCall(roomId, options = {}) {
+  // Bloqueia entrada temporária se o participante tiver sido expulso recentemente (dono permanente e admin têm proteção)
+  const myClientOwnerId = StorageService.getClientOwnerId();
+  const kickStatus = await checkActiveKickInRoom(roomId, {
+    accountUid: state.authUser?.uid || null,
+    clientOwnerId: myClientOwnerId,
+    isOwner: false,
+    isAdmin: !!state.isAdmin
+  }).catch(() => ({ blocked: false }));
+  if (kickStatus?.blocked) {
+    let amPermanentOwner = false;
+    try {
+      const metaRes = await fetch(`${getFirebaseDbUrl()}/rooms/${encodeURIComponent(roomId)}/meta.json`, { cache: 'no-store' });
+      if (metaRes.ok) {
+        const metaVal = await metaRes.json().catch(() => null);
+        amPermanentOwner = isPermanentRoomOwner(metaVal);
+      }
+    } catch (e) {}
+    if (!amPermanentOwner || kickStatus.kick?.kickedByRole === 'admin') {
+      if (!amPermanentOwner) {
+        showLayoutNotification('🚫 Você foi expulso desta sala recentemente. Aguarde alguns instantes antes de tentar entrar novamente.', 6000);
+        return;
+      }
+    }
+  }
+
+  cleanupRoomModerationSubscription();
+  callJoinedTimestamp = Date.now();
+  seenKickIds.clear();
+  state.currentRoomMeta = null;
+  state.currentRoomModerators = {};
+  state.isCurrentRoomOwner = false;
+  state.isCurrentRoomModerator = false;
+
   state.isObserver = !!options.observer;
   state.currentRoomIsPrivate = !!options.isPrivate;
   state.currentRoomId = roomId;
   applyObserverModeUi();
   updateCallPrivateBadge(state.currentRoomIsPrivate);
+
+  // Toda sala em que a pessoa entrar vai para a lista de Salas Salvas
+  const liveInfo = firebaseRoomsById.get(roomId);
+  const resolvedIsPermanent = typeof options.isPermanent === 'boolean'
+    ? options.isPermanent
+    : !!(liveInfo && liveInfo.isPermanent);
+  const resolvedName = options.roomName || (liveInfo && liveInfo.name) || undefined;
+  const resolvedOwner = options.ownerClientId || (liveInfo && liveInfo.ownerClientId) || undefined;
+
+  StorageService.saveRoom(roomId, {
+    name: resolvedName,
+    isPrivate: !!state.currentRoomIsPrivate,
+    isPermanent: resolvedIsPermanent,
+    ownerClientId: resolvedOwner
+  });
 
   // Posições travadas por nome valem só para a mesma sala
   if (state.fixedLockRoom !== roomId) {
@@ -2199,10 +4797,13 @@ async function startCall(roomId, options = {}) {
   }
 
   // Transiciona telas
-  document.getElementById('lobby-screen').classList.add('hidden');
-  document.getElementById('call-screen').classList.remove('hidden');
+  setFriendsPanelOpen(false);
+  document.getElementById('lobby-screen')?.classList.add('hidden');
+  document.getElementById('user-home-screen')?.classList.add('hidden');
+  document.getElementById('call-screen')?.classList.remove('hidden');
   document.getElementById('call-room-title').textContent = roomId;
   state.isInCall = true;
+  syncMyPresenceToRtdb();
 
   // Inicia MediaSession + Keep-Alive de áudio IMEDIATAMENTE dentro do clique do usuário
   // (antes de qualquer await) para o Android/Samsung liberar reprodução em segundo plano
@@ -2233,30 +4834,52 @@ async function startCall(roomId, options = {}) {
     role: state.userRole,
     classIcon: state.userClassIcon || '⚔️',
     customAvatar: state.customAvatar || null,
+    accountUid: state.authUser?.uid || null,
+    accountHandle: state.accountHandle || null,
+    accountUsername: state.accountUsername || null,
+    clientOwnerId: myClientOwnerId,
+    isAdmin: !!state.isAdmin,
     audioDeviceId: state.selectedAudioDeviceId,
     videoDeviceId: state.selectedVideoDeviceId,
     noiseSuppressionMode: state.noiseSuppressionMode,
     noiseGateThreshold: state.noiseGateThreshold,
     micGain: state.micGain,
     hayfaPcMode: !!state.hayfaPcMode,
+    audioOnlyDataSaver: !!state.mobileAudioOnlyMode,
     observer: state.isObserver,
     isPrivate: !!state.currentRoomIsPrivate,
+    isPermanent: resolvedIsPermanent,
+
+    onTelemetryLog: (entry) => {
+      recordUserTelemetryLog({
+        ...entry,
+        roomId: entry?.roomId || state.currentRoomId || roomId,
+        immediate: entry?.level === 'disconnect'
+      });
+    },
 
     onNoAudioWarning: (warningMsg) => {
       state.isAudioMuted = true;
       updateMicUI();
       updateAvatarVisuals();
-      setMicSilenceWarningVisible(false);
       showNoAudioWarning(warningMsg);
-    },
-
-    onMicSilenceState: (isSilent, reason) => {
-      setMicSilenceWarningVisible(isSilent, reason);
     },
 
     onRoomPrivacyChanged: (isPrivate) => {
       state.currentRoomIsPrivate = !!isPrivate;
       updateCallPrivateBadge(state.currentRoomIsPrivate);
+      syncMyPresenceToRtdb();
+    },
+
+    onRoomMetaLoaded: (metaVal) => {
+      if (!metaVal || typeof metaVal !== 'object') return;
+      handleRoomMetaSnapshot(roomId, metaVal);
+      StorageService.saveRoom(roomId, {
+        name: metaVal.name || undefined,
+        isPrivate: typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!state.currentRoomIsPrivate,
+        isPermanent: !!metaVal.isPermanent,
+        ownerClientId: metaVal.ownerClientId || undefined
+      });
     },
 
     onLocalStreamReady: (stream, rawStream) => {
@@ -2296,6 +4919,11 @@ async function startCall(roomId, options = {}) {
     },
 
     onRemoteScreenStreamAdded: (peerId, peerInfo, stream) => {
+      if (state.mobileAudioOnlyMode) {
+        updatePeerScreenReopenUI(peerId);
+        updateParticipantCount();
+        return;
+      }
       addOrUpdateScreenTile(peerId, peerInfo, stream);
       updatePeerScreenReopenUI(peerId);
       updateParticipantCount();
@@ -2311,6 +4939,7 @@ async function startCall(roomId, options = {}) {
     onFirebaseRoomReady: (db, roomId) => {
       roomChat.attach(db, roomId);
       if (state.isObserver) observerChat.attach(db, roomId);
+      initRoomModerationSubscription(roomId).catch(() => {});
     },
 
     onObserverVoiceAdded: (peerId, peerInfo, stream) => {
@@ -2448,6 +5077,9 @@ async function startCall(roomId, options = {}) {
           handleGmUnmuteReceived(data.gmName || 'Mestre');
         }
       }
+      if (data.type === 'room-kick') {
+        handleIncomingRoomKick(data);
+      }
     },
 
     onStatusChange: (status) => {
@@ -2462,6 +5094,13 @@ async function startCall(roomId, options = {}) {
       } else {
         iceText.textContent = 'Modo Local Mesh';
         iceDot.className = 'indicator-dot warning';
+        recordUserTelemetryLog({
+          level: 'disconnect',
+          category: 'firebase-room',
+          message: 'Sem conexão com o Firebase ao entrar na sala (Modo Local Mesh)',
+          roomId,
+          immediate: true
+        });
         showLayoutNotification('⚠️ Sem conexão com o Firebase: você entrou em modo local isolado e não verá outros jogadores.', 8000);
       }
     }
@@ -2482,6 +5121,11 @@ async function startCall(roomId, options = {}) {
     await state.webrtc.joinRoom(roomId, {
       name: state.userName,
       role: state.userRole,
+      accountUid: state.authUser?.uid || null,
+      accountHandle: state.accountHandle || null,
+      accountUsername: state.accountUsername || null,
+      clientOwnerId: myClientOwnerId,
+      isAdmin: !!state.isAdmin,
       audioMuted: state.isAudioMuted,
       videoOff: state.isVideoOff,
       appVersion: APP_VERSION
@@ -2511,11 +5155,19 @@ async function startCall(roomId, options = {}) {
     syncMobileMenuState();
   } catch (err) {
     console.error('[WebRTC] Erro ao entrar na sala:', err);
+    recordUserTelemetryLog({
+      level: 'error',
+      category: 'call-join',
+      message: `Erro ao entrar na sala ${roomId}: ${err?.message || err}`,
+      details: err?.stack || null,
+      roomId,
+      immediate: true
+    });
     if (err.message && err.message.startsWith('VERSION_MISMATCH')) {
       const parts = err.message.split(':');
       showVersionMismatchModal(parts[1] || APP_VERSION, parts[2] || 'Outra Versão');
     } else {
-      alert('Erro ao conectar na sala: ' + err.message);
+      showLayoutNotification('❌ Erro ao conectar na sala: ' + err.message, 5000);
     }
     leaveCall();
   }
@@ -2536,6 +5188,16 @@ function leaveCall(options = {}) {
     localVideo.srcObject = null;
   }
 
+  state.isInCall = false;
+  if (window.electronAPI && typeof window.electronAPI.clearPresenceOverlay === 'function') {
+    window.electronAPI.clearPresenceOverlay();
+  }
+  const presenceContainer = document.getElementById('presence-toast');
+  if (presenceContainer) {
+    presenceContainer.innerHTML = '';
+    presenceContainer.classList.add('hidden');
+  }
+
   if (state.webrtc) {
     state.webrtc.leaveRoom();
     state.webrtc = null;
@@ -2543,7 +5205,6 @@ function leaveCall(options = {}) {
   cleanupAllRemoteAudioGains();
   locallyClosedScreens.clear();
   updatePeerScreenReopenUI('local');
-  state.isInCall = false;
 
   releaseWakeLock();
   stopBackgroundAudioKeepAlive();
@@ -2594,21 +5255,20 @@ function leaveCall(options = {}) {
   manuallyAdjustedPeerVolumes.clear();
   preLocalMuteVolumes.clear();
 
-  // Volta para a tela de Lobby
-  micSilenceWarningDismissed = false;
+  cleanupRoomModerationSubscription();
+  state.currentRoomMeta = null;
+  state.currentRoomModerators = {};
+  state.isCurrentRoomOwner = false;
+  state.isCurrentRoomModerator = false;
+
+  // Volta para a Página do Usuário
   state.currentRoomIsPrivate = false;
+  state.currentRoomId = null;
+  syncMyPresenceToRtdb();
   updateCallPrivateBadge(false);
   document.getElementById('room-invite-modal')?.classList.add('hidden');
   document.getElementById('no-audio-warning-banner')?.classList.add('hidden');
-  document.getElementById('mic-silence-warning-banner')?.classList.add('hidden');
-  document.getElementById('call-screen').classList.add('hidden');
-  const lobbyScreenEl = document.getElementById('lobby-screen');
-  if (lobbyScreenEl) {
-    lobbyScreenEl.classList.remove('hidden');
-    lobbyScreenEl.scrollTop = 0;
-  }
-  fetchActiveRoomsFromFirebase();
-  initLobbyPreview();
+  showUserHomeScreen();
 }
 
 // ============================================================================
@@ -2629,14 +5289,14 @@ function setupWhisperButton() {
 
   const style = document.createElement('style');
   style.textContent = `
-    #whisper-popover { position: fixed; z-index: 9999; min-width: 220px; max-width: 280px; background: var(--bg-card, #313338);
-      border: 1px solid var(--border-subtle, #3f4147); border-radius: 10px; padding: 10px 12px;
-      box-shadow: 0 8px 24px rgba(0,0,0,.45); color: var(--text-normal, #dbdee1); font-size: 13px; }
+    #whisper-popover { position: fixed; z-index: 9999; min-width: 220px; max-width: 280px; background: linear-gradient(155deg, #16181d 0%, #101217 100%);
+      border: 1px solid rgba(56, 189, 248, 0.34); border-radius: 14px; padding: 11px 13px;
+      box-shadow: 0 16px 36px rgba(0,0,0,.72), 0 0 24px rgba(56, 189, 248, 0.14); color: var(--text-normal, #cbd5e1); font-size: 13px; }
     #whisper-popover.hidden { display: none; }
     #whisper-popover label { display: flex; align-items: center; gap: 6px; padding: 4px 0; cursor: pointer; }
-    #whisper-popover .whisper-pop-title { font-weight: 700; margin-bottom: 6px; }
-    #whisper-popover .whisper-pop-hint { font-size: 11px; color: var(--text-muted, #949ba4); margin-top: 6px; }
-    #btn-whisper.active { background: var(--accent-blurple, #5865f2); color: #fff; }
+    #whisper-popover .whisper-pop-title { font-weight: 700; margin-bottom: 6px; color: #f8fafc; }
+    #whisper-popover .whisper-pop-hint { font-size: 11px; color: var(--text-muted, #94a3b8); margin-top: 6px; }
+    #btn-whisper.active { background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%); color: #fff; }
   `;
   document.head.appendChild(style);
 
@@ -3054,9 +5714,10 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
   const currentVol = state.peerVolumes[peerId];
 
   if (!tile) {
-    // Toca som de entrada e exibe aviso de presença
+    // Toca som de entrada, vibração tátil opcional e exibe janela flutuante de presença
     playPresenceSound('join');
-    showPresenceToast(`${peerInfo.name || 'Um aventureiro'} entrou na conversa`, 'join');
+    triggerMobileHaptic('presence', { event: 'join' });
+    showPresenceToast(`${peerInfo.name || 'Um aventureiro'} entrou`, 'join');
 
     tile = document.createElement('div');
     tile.className = 'video-tile';
@@ -3076,6 +5737,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
         <div class="tile-participant-info">
           <span class="participant-name" id="name-${peerId}">${escapeHtml(peerInfo.name || 'Aventureiro')}</span>
           <span class="badge-role ${peerInfo.role === 'mestre' ? 'mestre' : 'jogador'}">${peerInfo.role === 'mestre' ? 'Mestre' : 'Jogador'}</span>
+          <span class="tile-mod-badge hidden" id="badge-mod-${peerId}"></span>
           <span class="tile-live-badge ${peerInfo.isScreenSharing ? '' : 'hidden'}" id="badge-live-${peerId}">AO VIVO</span>
         </div>
         <div class="tile-status-icons">
@@ -3135,6 +5797,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
     `;
 
     grid.appendChild(tile);
+    updatePeerModerationBadge(peerId, peerInfo);
 
     // Clique duplo para tela cheia
     tile.ondblclick = (e) => {
@@ -3216,7 +5879,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
   );
   const peerConnData = state.webrtc?.peers?.get(peerId);
   const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
-  const isVideoVisible = (peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideoTrack || hasActiveCamGrace));
+  const isVideoVisible = !state.mobileAudioOnlyMode && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideoTrack || hasActiveCamGrace)));
 
   if (avatarEl && video) {
     if (!isVideoVisible) {
@@ -3230,7 +5893,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
 
   if (video) {
     video.muted = true; // Vídeo sempre mutado para não duplicar som
-    bindVideoStreamSafely(video, stream);
+    bindVideoStreamSafely(video, state.mobileAudioOnlyMode ? null : stream);
   }
   if (audio) {
     const audioTracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
@@ -3444,6 +6107,7 @@ function removePeerTile(peerId) {
   cleanupRemoteAudioGain(`peer-${peerId}`);
   peerTileCache.delete(peerId);
   const tile = document.getElementById(`tile-${peerId}`);
+  const hadTile = !!tile;
   let peerName = 'Um aventureiro';
   if (tile) {
     const nameEl = tile.querySelector('.participant-name');
@@ -3453,9 +6117,12 @@ function removePeerTile(peerId) {
     tile.remove();
   }
   removeScreenTile(peerId);
-  // Toca som de saída e exibe aviso de presença
-  playPresenceSound('leave');
-  showPresenceToast(`${peerName} saiu da conversa`, 'leave');
+  if (state.isInCall && hadTile) {
+    // Toca som de saída, vibração tátil opcional e exibe janela flutuante de presença apenas se alguém saiu da chamada ativa
+    playPresenceSound('leave');
+    triggerMobileHaptic('presence', { event: 'leave' });
+    showPresenceToast(`${peerName} saiu`, 'leave');
+  }
   scheduleGridLayoutUpdate();
 }
 
@@ -3787,6 +6454,10 @@ function updatePeerScreenReopenUI(peerId) {
 }
 
 function reopenScreenTile(peerId) {
+  if (peerId !== 'local' && state.mobileAudioOnlyMode) {
+    showLayoutNotification('📶 Modo Economia de Dados ativo: desative o "Somente Áudio" nas Configurações para ver telas compartilhadas.');
+    return;
+  }
   locallyClosedScreens.delete(peerId);
   if (peerId === 'local') {
     if (state.webrtc && state.webrtc.isScreenSharing && state.webrtc.screenStream) {
@@ -3811,6 +6482,10 @@ function reopenScreenTile(peerId) {
 function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
   const grid = document.getElementById('video-grid');
   if (!grid) return;
+  if (peerId !== 'local' && state.mobileAudioOnlyMode) {
+    updatePeerScreenReopenUI(peerId);
+    return;
+  }
 
   const currentStreamKey = getScreenStreamIdentity(peerId, stream);
   if (!options.forceReopen && locallyClosedScreens.has(peerId)) {
@@ -4154,7 +6829,10 @@ function updatePeerMetadata(peerId, peerInfo) {
       cached.videoOff === peerInfo.videoOff &&
       cached.isSpeaking === peerInfo.isSpeaking &&
       cached.isScreenSharing === peerInfo.isScreenSharing &&
-      cached.customAvatar === peerInfo.customAvatar) {
+      cached.customAvatar === peerInfo.customAvatar &&
+      cached.isAdmin === peerInfo.isAdmin &&
+      cached.accountUid === peerInfo.accountUid &&
+      cached.clientOwnerId === peerInfo.clientOwnerId) {
     return;
   }
 
@@ -4164,8 +6842,12 @@ function updatePeerMetadata(peerId, peerInfo) {
     videoOff: peerInfo.videoOff,
     isSpeaking: peerInfo.isSpeaking,
     isScreenSharing: peerInfo.isScreenSharing,
-    customAvatar: peerInfo.customAvatar
+    customAvatar: peerInfo.customAvatar,
+    isAdmin: !!peerInfo.isAdmin,
+    accountUid: peerInfo.accountUid || null,
+    clientOwnerId: peerInfo.clientOwnerId || null
   });
+  updatePeerModerationBadge(peerId, peerInfo);
 
   const nameEl = document.getElementById(`name-${peerId}`);
   const audioIcon = document.getElementById(`icon-audio-${peerId}`);
@@ -4218,23 +6900,24 @@ function updatePeerMetadata(peerId, peerInfo) {
       removeScreenTile(peerId);
     }
   }
-  if (videoIcon && tile && (!cached || cached.videoOff !== peerInfo.videoOff)) {
+  if (videoIcon && tile && (!cached || cached.videoOff !== peerInfo.videoOff || state.mobileAudioOnlyMode)) {
     const video = tile.querySelector('video');
     const peerConnData = state.webrtc?.peers?.get(peerId);
     const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
     const hasLiveVideo = !!(video && video.srcObject && video.srcObject.getVideoTracks && video.srcObject.getVideoTracks().some(t => t.enabled !== false && t.readyState === 'live' && (!t.muted || video.videoWidth > 0)));
-    const showVideo = (peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideo || hasActiveCamGrace));
+    const showVideo = !state.mobileAudioOnlyMode && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideo || hasActiveCamGrace)));
+
+    if (peerInfo.videoOff) videoIcon.classList.add('muted');
+    else videoIcon.classList.remove('muted');
 
     if (!showVideo) {
-      videoIcon.classList.add('muted');
       if (avatarEl) avatarEl.style.display = 'flex';
       if (video) video.style.display = 'none';
     } else {
-      videoIcon.classList.remove('muted');
       if (avatarEl) avatarEl.style.display = 'none';
       if (video) {
         video.style.display = 'block';
-        bindVideoStreamSafely(video, video.srcObject);
+        bindVideoStreamSafely(video, peerConnData?.remoteStream || video.srcObject);
       }
     }
   }
@@ -4765,8 +7448,8 @@ function setFeaturedSpeaker(targetId) {
 function showLayoutNotification(message, durationMs = 2200) {
   const toast = document.createElement('div');
   toast.className = 'dice-toast';
-  toast.style.borderColor = 'var(--accent-blurple)';
-  toast.style.background = '#232428';
+  toast.style.borderColor = 'rgba(56, 189, 248, 0.45)';
+  toast.style.background = 'rgba(17, 19, 24, 0.96)';
   toast.innerHTML = `<span style="font-size: 13px; font-weight: 600; color: var(--text-bright);">🎛️ ${escapeHtml(message)}</span>`;
 
   document.body.appendChild(toast);
@@ -4788,11 +7471,12 @@ function showUpdateBanner(info) {
     top: 38px;
     left: 50%;
     transform: translateX(-50%);
-    background: linear-gradient(135deg, #5865f2 0%, #4752c4 100%);
+    background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
+    border: 1px solid rgba(56, 189, 248, 0.55);
     color: #fff;
     padding: 10px 18px;
-    border-radius: 8px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.6), 0 0 24px rgba(56,189,248,0.28);
     z-index: 99999;
     display: flex;
     align-items: center;
@@ -4804,11 +7488,11 @@ function showUpdateBanner(info) {
     <span>🚀 Nova versão <strong>v${escapeHtml(info?.version || '1.0.1')}</strong> pronta para instalar!</span>
     <button id="btn-restart-update" style="
       background: #fff;
-      color: #5865f2;
+      color: #0284c7;
       border: none;
       font-weight: 700;
       padding: 6px 12px;
-      border-radius: 4px;
+      border-radius: 8px;
       cursor: pointer;
       font-size: 12px;
     ">Reiniciar e Atualizar</button>
@@ -5196,12 +7880,6 @@ function setAudioMute(muted, isPtt = false) {
 
   updateMicUI();
   updateAvatarVisuals();
-
-  if (muted) {
-    document.getElementById('mic-silence-warning-banner')?.classList.add('hidden');
-  } else if (previousState && !isPtt) {
-    micSilenceWarningDismissed = false;
-  }
 
   // Toca feedback sonoro se o estado mudou
   if (previousState !== muted) {
@@ -5979,28 +8657,6 @@ function setupCallControls() {
     });
   }
 
-  const btnCloseMicSilenceWarning = document.getElementById('btn-close-mic-silence-warning');
-  if (btnCloseMicSilenceWarning) {
-    btnCloseMicSilenceWarning.addEventListener('click', () => {
-      micSilenceWarningDismissed = true;
-      document.getElementById('mic-silence-warning-banner')?.classList.add('hidden');
-    });
-  }
-
-  const btnMicSilenceSettings = document.getElementById('btn-mic-silence-settings');
-  if (btnMicSilenceSettings) {
-    btnMicSilenceSettings.addEventListener('click', () => {
-      openSettingsModal('tab-devices');
-    });
-  }
-
-  const btnMicSilenceMute = document.getElementById('btn-mic-silence-mute');
-  if (btnMicSilenceMute) {
-    btnMicSilenceMute.addEventListener('click', () => {
-      setAudioMute(true, false);
-    });
-  }
-
   setupMobileCallMenu();
 
   const btnReopenLocalScreen = document.getElementById('btn-stream-reopen-local');
@@ -6048,9 +8704,12 @@ function setupCallControls() {
   setupRoomInviteModal();
 
   // Atalhos para abrir modal de configurações direcionado para cada aba
-  document.getElementById('btn-open-settings').onclick = () => openSettingsModal('tab-devices');
-  document.getElementById('btn-call-settings').onclick = () => openSettingsModal('tab-layout');
-  document.getElementById('btn-control-settings').onclick = () => openSettingsModal('tab-devices');
+  const btnOpenSettings = document.getElementById('btn-open-settings');
+  if (btnOpenSettings) btnOpenSettings.onclick = () => openSettingsModal('tab-devices');
+  const btnCallSettings = document.getElementById('btn-call-settings');
+  if (btnCallSettings) btnCallSettings.onclick = () => openSettingsModal('tab-layout');
+  const btnControlSettings = document.getElementById('btn-control-settings');
+  if (btnControlSettings) btnControlSettings.onclick = () => openSettingsModal('tab-devices');
 
   // Setinhas (▾) abrem menu rápido de dispositivos
   document.getElementById('btn-mic-arrow').onclick = (e) => {
@@ -6216,6 +8875,7 @@ function setupDiceRoller() {
     if (!(state.userRole === 'mestre' && state.gmDiceSoundMuted)) {
       playDiceSound(isCritical);
     }
+    triggerMobileHaptic('dice', { critical: isCritical });
 
     let criticalLabel = '';
     if (isCritical) criticalLabel = ' 🌟 ACERTO CRÍTICO!';
@@ -6244,6 +8904,7 @@ function showDiceRollNotification(data) {
   if (!(state.userRole === 'mestre' && state.gmDiceSoundMuted)) {
     playDiceSound(data.isCritical);
   }
+  triggerMobileHaptic('dice', { critical: !!data.isCritical });
 
   const senderName = data.senderName || getPeerDisplayNameById(data.from) || 'Aventureiro';
   let critText = '';
@@ -6282,11 +8943,16 @@ function updateDiceButtonsBlockedState() {
 function showVersionMismatchModal(yourVer, roomVer) {
   const modal = document.getElementById('version-mismatch-modal');
   if (!modal) return;
+  if (modal.parentElement !== document.body) {
+    document.body.appendChild(modal);
+  }
   const yourEl = document.getElementById('mismatch-your-version');
   const roomEl = document.getElementById('mismatch-room-version');
   if (yourEl) yourEl.textContent = `v${yourVer}`;
   if (roomEl) roomEl.textContent = `v${roomVer}`;
   modal.classList.remove('hidden');
+  modal.scrollTop = 0;
+  modal.querySelector('.warning-modal-box')?.scrollTo(0, 0);
 
   const closeMismatch = () => modal.classList.add('hidden');
   bindBackdropClose(modal, closeMismatch);
@@ -6517,7 +9183,13 @@ function setupTileContextMenu() {
       const name = getPeerDisplayNameById(peerId) || 'Aventureiro';
       const curVol = state.peerVolumes[peerId] !== undefined ? state.peerVolumes[peerId] : 100;
 
-      header.textContent = `👤 ${name}`;
+      const targetIsOwner = isPeerPermanentRoomOwner(peerInfo, state.currentRoomMeta);
+      const targetIsMod = isPeerPermanentRoomModerator(peerInfo, state.currentRoomMeta);
+      const isMyPermOwner = isPermanentRoomOwner(state.currentRoomMeta);
+      const isMyPermMod = isPermanentRoomModerator(state.currentRoomMeta);
+      const roleSuffix = targetIsOwner ? ' • 👑 Dono' : (peerInfo.isAdmin ? ' • ⭐ Admin' : (targetIsMod ? ' • 🛡️ Mod' : ''));
+
+      header.textContent = `👤 ${name}${roleSuffix}`;
       menu.appendChild(header);
       addVolumeControl('Volume do Usuário', curVol, (nextVal) => setPeerVolume(peerId, nextVal));
 
@@ -6555,6 +9227,64 @@ function setupTileContextMenu() {
           () => toggleGmMutePlayer(peerId, peerInfo),
           'is-gm'
         );
+      }
+
+      // Moderação da sala permanente (Dono delega poder de expulsar; Dono nunca pode ser expulso) + Admin
+      const canManageModerator = isMyPermOwner && peerInfo.accountUid && !targetIsOwner && peerInfo.accountUid !== state.authUser?.uid;
+      const canKickTarget = !targetIsOwner && (state.isAdmin || (state.currentRoomMeta?.isPermanent && (isMyPermOwner || isMyPermMod)));
+      if (canManageModerator || canKickTarget) {
+        addDivider();
+        if (canManageModerator) {
+          addActionItem(
+            targetIsMod ? '🛡️ Remover Poder de Expulsar' : '🛡️ Dar Poder de Expulsar',
+            () => togglePermanentModeratorRole(peerId, peerInfo, name, !targetIsMod),
+            'is-gm'
+          );
+        }
+        if (canKickTarget) {
+          addActionItem(
+            '🚫 Expulsar da Chamada',
+            () => kickPeerFromCurrentRoom(peerId, peerInfo, name),
+            'is-danger'
+          );
+        }
+      }
+
+      if (StorageService.hasActiveAccount() && state.usernameLocked && peerInfo.accountUid && peerInfo.accountUid !== state.authUser?.uid) {
+        addDivider();
+        if (state.friendUidSet.has(peerInfo.accountUid)) {
+          addActionItem('✅ Já é seu amigo', () => {
+            showLayoutNotification(`🤝 ${name} já está na sua lista de amigos.`);
+          });
+        } else if ((state.incomingRequests || []).some(r => r.fromUid === peerInfo.accountUid)) {
+          const reqObj = state.incomingRequests.find(r => r.fromUid === peerInfo.accountUid);
+          addActionItem('🤝 Aceitar Amizade', async () => {
+            await acceptFriendRequest(state.authUser, getMySocialProfile(), reqObj).catch(() => {});
+            showLayoutNotification(`🤝 ${name} agora é seu amigo!`);
+          });
+        } else if (state.outgoingRequests && state.outgoingRequests[peerInfo.accountUid]) {
+          addActionItem('⏳ Pedido de Amizade Enviado', () => {
+            showLayoutNotification(`⏳ Solicitação para ${name} ainda está pendente.`);
+          });
+        } else {
+          const targetHandle = peerInfo.accountUsername || peerInfo.accountHandle || '';
+          addActionItem(
+            targetHandle ? `➕ Adicionar Amigo (@${targetHandle})` : '➕ Adicionar Amigo',
+            async () => {
+              try {
+                await sendFriendRequest(state.authUser, getMySocialProfile(), {
+                  uid: peerInfo.accountUid,
+                  username: peerInfo.accountUsername || peerInfo.accountHandle || name,
+                  handle: peerInfo.accountHandle || normalizeUsernameHandle(peerInfo.accountUsername || name),
+                  nickname: name
+                });
+                showLayoutNotification(`👋 Pedido de amizade enviado para ${name}!`);
+              } catch (err) {
+                showLayoutNotification(`❌ ${err?.message || 'Não foi possível adicionar amigo.'}`);
+              }
+            }
+          );
+        }
       }
 
       addDivider();
@@ -6724,11 +9454,11 @@ function setupSettingsModal() {
         if (isHidden) {
           navTabIce.style.display = 'flex';
           openSettingsModal('tab-ice');
-          showPresenceToast('Aba "Rede e Conexão" desocultada', 'join');
+          showLayoutNotification('Aba "Rede e Conexão" desocultada');
         } else {
           navTabIce.style.display = 'none';
           openSettingsModal('tab-devices');
-          showPresenceToast('Aba "Rede e Conexão" ocultada', 'leave');
+          showLayoutNotification('Aba "Rede e Conexão" ocultada');
         }
       }
     }
@@ -6775,18 +9505,68 @@ function setupSettingsModal() {
     };
   }
 
-  // Sons de feedback do microfone e Push to Talk
+  // Sons de feedback do microfone e Push to Talk (sincronizado entre Geral e Voz)
   const checkSoundFeedback = document.getElementById('settings-check-sound-feedback');
+  const toggleGeneralSound = document.getElementById('toggle-general-sound');
+  const syncSoundFeedbackSetting = (enabled) => {
+    state.soundFeedbackEnabled = !!enabled;
+    StorageService.saveSoundFeedback(state.soundFeedbackEnabled);
+    if (checkSoundFeedback) checkSoundFeedback.checked = state.soundFeedbackEnabled;
+    if (toggleGeneralSound) toggleGeneralSound.checked = state.soundFeedbackEnabled;
+    if (state.soundFeedbackEnabled) {
+      playMicFeedbackSound('unmute');
+    }
+  };
   if (checkSoundFeedback) {
     checkSoundFeedback.checked = state.soundFeedbackEnabled;
-    checkSoundFeedback.onchange = (e) => {
-      state.soundFeedbackEnabled = e.target.checked;
-      StorageService.saveSoundFeedback(state.soundFeedbackEnabled);
-      if (state.soundFeedbackEnabled) {
-        playMicFeedbackSound('unmute');
+    checkSoundFeedback.onchange = (e) => syncSoundFeedbackSetting(e.target.checked);
+  }
+  if (toggleGeneralSound) {
+    toggleGeneralSound.checked = state.soundFeedbackEnabled;
+    toggleGeneralSound.onchange = (e) => syncSoundFeedbackSetting(e.target.checked);
+  }
+
+  // Preferências exclusivas do celular (Wake Lock, Somente Áudio e Vibração tátil separada)
+  const toggleMobileWakeLock = document.getElementById('toggle-mobile-wakelock');
+  if (toggleMobileWakeLock) {
+    toggleMobileWakeLock.checked = !!state.mobileWakeLockEnabled;
+    toggleMobileWakeLock.onchange = (e) => {
+      const enabled = !!e.target.checked;
+      state.mobileWakeLockEnabled = enabled;
+      StorageService.set(STORAGE_KEYS.MOBILE_WAKELOCK, enabled ? 'true' : 'false');
+      if (state.isInCall) {
+        if (enabled) acquireWakeLock();
+        else releaseWakeLock();
       }
     };
   }
+
+  const toggleMobileAudioOnly = document.getElementById('toggle-mobile-audio-only');
+  if (toggleMobileAudioOnly) {
+    toggleMobileAudioOnly.checked = !!state.mobileAudioOnlyMode;
+    toggleMobileAudioOnly.onchange = (e) => {
+      applyMobileAudioOnlyMode(!!e.target.checked, { notify: true });
+    };
+  }
+
+  const bindMobileHapticToggle = (elId, storageKey, stateKey) => {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.checked = !!state[stateKey];
+    el.onchange = (e) => {
+      const enabled = !!e.target.checked;
+      state[stateKey] = enabled;
+      StorageService.set(storageKey, enabled ? 'true' : 'false');
+      if (enabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try { navigator.vibrate(18); } catch (err) {}
+      }
+    };
+  };
+  bindMobileHapticToggle('toggle-mobile-vibrate-presence', STORAGE_KEYS.MOBILE_VIBRATE_PRESENCE, 'mobileVibratePresence');
+  bindMobileHapticToggle('toggle-mobile-vibrate-ptt', STORAGE_KEYS.MOBILE_VIBRATE_PTT, 'mobileVibratePtt');
+  bindMobileHapticToggle('toggle-mobile-vibrate-dice', STORAGE_KEYS.MOBILE_VIBRATE_DICE, 'mobileVibrateDice');
+
+  syncSettingsDeviceContext();
 
   // Carrega configuração de TURN salva
   const savedIce = getSavedIceServers();
@@ -7118,27 +9898,60 @@ function setupFilterAndAvatarSettings(modal) {
     };
   }
 
+  const compressAvatarFile = async (file) => {
+    if (file.type === 'image/gif' && file.size <= 1.5 * 1024 * 1024) {
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (evt) => resolve(evt.target.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+    try {
+      const bmp = await createImageBitmap(file);
+      const maxSide = 512;
+      const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const cv = document.createElement('canvas');
+      cv.width = w;
+      cv.height = h;
+      cv.getContext('2d').drawImage(bmp, 0, 0, w, h);
+      if (bmp.close) bmp.close();
+      const webpUrl = cv.toDataURL('image/webp', 0.85);
+      if (webpUrl && webpUrl.startsWith('data:image/webp')) return webpUrl;
+      return cv.toDataURL('image/png');
+    } catch (err) {
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (evt) => resolve(evt.target.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+  };
+
   if (inputUploadAvatar) {
-    inputUploadAvatar.onchange = (e) => {
+    inputUploadAvatar.onchange = async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
       if (file.size > 8 * 1024 * 1024) {
-        alert('Por favor, escolha uma imagem de até 8MB.');
+        showLayoutNotification('⚠️ Por favor, escolha uma imagem de até 8MB.');
         return;
       }
-      const reader = new FileReader();
-      reader.onload = (evt) => {
-        const dataUrl = evt.target.result;
+      try {
+        const dataUrl = await compressAvatarFile(file);
         state.customAvatar = dataUrl;
         StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, dataUrl);
         if (state.webrtc) {
           state.webrtc.userInfo.customAvatar = dataUrl;
-          state.webrtc.broadcastMetadata();
+          state.webrtc.broadcastAvatarViaDataChannel?.();
         }
         applyFiltersAndAvatarVisuals();
         showLayoutNotification('🎭 Imagem do personagem atualizada com sucesso!');
-      };
-      reader.readAsDataURL(file);
+      } catch (err) {
+        showLayoutNotification('❌ Não foi possível ler essa imagem.');
+      }
     };
   }
 
@@ -7149,7 +9962,7 @@ function setupFilterAndAvatarSettings(modal) {
       try { safeStorage.removeItem(STORAGE_KEYS.CUSTOM_AVATAR); } catch (err) {}
       if (state.webrtc) {
         state.webrtc.userInfo.customAvatar = null;
-        state.webrtc.broadcastMetadata();
+        state.webrtc.broadcastAvatarViaDataChannel?.();
       }
       applyFiltersAndAvatarVisuals();
       showLayoutNotification('Imagem customizada removida. Usando ícone de classe.');
@@ -7826,6 +10639,7 @@ function setupVersionSettingsTab(modal) {
             ? 'Microsoft Store (Windows)'
             : (info.isPackaged ? 'Desktop Oficial (Electron Windows)' : 'Modo Desenvolvimento (Electron)');
         }
+        syncSettingsDeviceContext({ isWindowsStore: isWindowsStoreApp, version: info.version });
         if (isWindowsStoreApp) {
           if (statusIndicator) {
             statusIndicator.textContent = '🛍️ Microsoft Store';
@@ -7845,7 +10659,8 @@ function setupVersionSettingsTab(modal) {
       }
     }).catch(() => {});
   } else {
-    if (envText) envText.textContent = isStandalonePwa() ? 'Aplicativo Instalado (PWA Auto-Update)' : 'Navegador Web / PWA (Auto-Update)';
+    const plat = getSettingsPlatformInfo();
+    if (envText) envText.textContent = plat.versionEnvLabel;
   }
 
   function setFeedback(icon, message, type = 'info') {
@@ -8470,6 +11285,7 @@ function openRoomInviteModal() {
   }
 
   resetRoomInviteCopyBadges();
+  renderInviteModalFriends();
   modal.classList.remove('hidden');
 }
 
@@ -8478,18 +11294,7 @@ function applyInviteToLobbyFields(roomId, isPrivate) {
   if (roomInput) roomInput.value = roomId;
 
   state.isPrivateRoom = !!isPrivate;
-  const btnTogglePrivate = document.getElementById('btn-toggle-private-room');
-  const iconPrivateOpen = document.getElementById('icon-private-open');
-  const iconPrivateClosed = document.getElementById('icon-private-closed');
-  if (btnTogglePrivate) {
-    const label = state.isPrivateRoom ? 'Sala privada fechada' : 'Sala privada aberta';
-    btnTogglePrivate.classList.toggle('active', state.isPrivateRoom);
-    btnTogglePrivate.setAttribute('aria-pressed', state.isPrivateRoom ? 'true' : 'false');
-    btnTogglePrivate.setAttribute('data-tooltip', label);
-    btnTogglePrivate.setAttribute('aria-label', label);
-    if (iconPrivateOpen) iconPrivateOpen.classList.toggle('hidden', state.isPrivateRoom);
-    if (iconPrivateClosed) iconPrivateClosed.classList.toggle('hidden', !state.isPrivateRoom);
-  }
+  updatePrivateRoomBtnUI();
 }
 
 let incomingInviteSwitchTimer = null;
@@ -8521,7 +11326,47 @@ function showIncomingInviteModal(invite, mode = 'web') {
     (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
   const standalone = isStandalonePwa();
 
-  if (mode === 'electron-switch') {
+  if (mode === 'friend') {
+    const invName = invite.roomName || roomId;
+    if (titleEl) titleEl.textContent = isPrivate ? 'Chamada Privada de Amigo' : 'Convite de Amigo';
+    if (descEl) {
+      descEl.innerHTML = `<strong>${escapeHtml(invite.fromLabel || 'Seu amigo')}</strong> convidou você para ${isPrivate ? 'uma <strong>chamada privada</strong>' : `a sala <strong>${escapeHtml(invName)}</strong>`}.`;
+    }
+    if (hintEl) {
+      hintEl.textContent = isPrivate
+        ? 'Esta chamada é privada e não aparece na lista pública.'
+        : 'Clique abaixo para entrar diretamente com seu amigo.';
+    }
+    if (btnPrimaryText) btnPrimaryText.textContent = '🎙️ Entrar na Chamada';
+    if (btnPrimary) {
+      btnPrimary.onclick = () => {
+        closeModal();
+        if (invite.id && state.authUser) {
+          dismissRoomInvite(state.authUser, invite.id).catch(() => {});
+        }
+        setFriendsPanelOpen(false);
+        startCall(roomId, { isPrivate: !!isPrivate, roomName: invName });
+      };
+    }
+    if (btnSecondary) {
+      btnSecondary.classList.remove('hidden');
+      btnSecondary.textContent = '👁️ Entrar como Observador';
+      btnSecondary.onclick = () => {
+        closeModal();
+        if (invite.id && state.authUser) {
+          dismissRoomInvite(state.authUser, invite.id).catch(() => {});
+        }
+        setFriendsPanelOpen(false);
+        startCall(roomId, { observer: true, isPrivate: !!isPrivate, roomName: invName });
+      };
+    }
+    if (btnDismiss) {
+      btnDismiss.textContent = 'Depois';
+      btnDismiss.onclick = () => {
+        closeModal();
+      };
+    }
+  } else if (mode === 'electron-switch') {
     if (titleEl) titleEl.textContent = 'Trocar de Sala?';
     if (descEl) {
       descEl.innerHTML = `Você clicou em um convite para <strong>${escapeHtml(roomId)}</strong>, mas já está em outra chamada.`;
@@ -8690,9 +11535,178 @@ function compareVersions(v1, v2) {
   return 0;
 }
 
+function getSettingsPlatformInfo() {
+  const isElectron = !!(window.electronAPI && window.electronAPI.isElectron);
+  const isStandalone = isStandalonePwaEnv();
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  const isAndroid = /Android/i.test(ua);
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isMobile = !isElectron && (
+    isAndroid ||
+    isIOS ||
+    /Mobile|SamsungBrowser/i.test(ua) ||
+    (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches && window.innerWidth <= 900)
+  );
+
+  let platformName = 'Sussurro RPG';
+  let platformStatus = '';
+  let versionEnvLabel = '';
+
+  if (isElectron) {
+    platformName = 'Sussurro RPG (Desktop Windows)';
+    platformStatus = 'Modo Nativo Desktop com Bandeja do Sistema';
+    versionEnvLabel = 'Desktop Oficial (Electron Windows)';
+  } else if (isMobile) {
+    if (isAndroid) {
+      platformName = isStandalone ? 'Sussurro RPG (App Android)' : 'Sussurro RPG (Android Web)';
+      platformStatus = isStandalone
+        ? 'Modo App Instalado no Android (PWA com áudio em 2º plano)'
+        : 'Navegador no Android (instale na Tela Inicial para melhor uso)';
+      versionEnvLabel = isStandalone ? 'App Instalado no Android (PWA)' : 'Navegador Android (Mobile)';
+    } else if (isIOS) {
+      platformName = isStandalone ? 'Sussurro RPG (App iPhone / iPad)' : 'Sussurro RPG (iPhone / iPad Web)';
+      platformStatus = isStandalone
+        ? 'Modo App Instalado no iOS (Tela Cheia)'
+        : 'Navegador no iOS (use Adicionar à Tela de Início no Safari)';
+      versionEnvLabel = isStandalone ? 'App Instalado no iOS (PWA)' : 'Navegador iOS / Safari (Mobile)';
+    } else {
+      platformName = 'Sussurro RPG (Dispositivo Móvel)';
+      platformStatus = isStandalone ? 'Modo App Móvel (PWA)' : 'Navegador Móvel';
+      versionEnvLabel = isStandalone ? 'Aplicativo Móvel (PWA)' : 'Navegador Mobile (Web)';
+    }
+  } else {
+    platformName = isStandalone ? 'Sussurro RPG (App Web no PC)' : 'Sussurro RPG (Navegador PC)';
+    platformStatus = isStandalone
+      ? 'Modo App Web Instalado no Computador (sem bandeja do Windows)'
+      : 'Modo Navegador Desktop (sem bandeja do Windows)';
+    versionEnvLabel = isStandalone ? 'App Web Instalado no PC (PWA)' : 'Navegador Web (PC Desktop)';
+  }
+
+  return { isElectron, isStandalone, isAndroid, isIOS, isMobile, platformName, platformStatus, versionEnvLabel };
+}
+
+function syncSettingsDeviceContext(electronInfo = null) {
+  const info = getSettingsPlatformInfo();
+  const groupDesktop = document.getElementById('group-desktop-behavior');
+  const rowTray = document.getElementById('row-setting-minimize-tray');
+  const rowLogin = document.getElementById('row-setting-open-login');
+  const groupMobileBehavior = document.getElementById('group-mobile-behavior');
+  const groupMobileHaptics = document.getElementById('group-mobile-haptics');
+  const toggleMobileWakeLock = document.getElementById('toggle-mobile-wakelock');
+  const toggleMobileAudioOnly = document.getElementById('toggle-mobile-audio-only');
+  const toggleMobileVibratePresence = document.getElementById('toggle-mobile-vibrate-presence');
+  const toggleMobileVibratePtt = document.getElementById('toggle-mobile-vibrate-ptt');
+  const toggleMobileVibrateDice = document.getElementById('toggle-mobile-vibrate-dice');
+  const generalDesc = document.getElementById('general-section-desc');
+  const hayfaDesc = document.getElementById('hayfa-mode-desc');
+  const platNameEl = document.getElementById('general-platform-name');
+  const platStatusEl = document.getElementById('general-platform-status');
+  const platBadgeEl = document.getElementById('general-platform-badge');
+  const rowHotkeyPicker = document.getElementById('row-hotkey-picker');
+  const mobilePttHint = document.getElementById('mobile-ptt-hint');
+  const layoutDesc = document.getElementById('layout-section-desc');
+  const layoutTip = document.getElementById('layout-keyboard-tip');
+  const accFolderHint = document.getElementById('custom-accessory-folder-hint');
+  const versionDesc = document.getElementById('version-section-desc');
+  const envText = document.getElementById('version-runtime-env');
+
+  // Opções de Windows (bandeja e iniciar com Windows) existem apenas no app Desktop Electron
+  if (groupDesktop) groupDesktop.classList.toggle('hidden', !info.isElectron);
+  if (rowTray) rowTray.classList.toggle('hidden', !info.isElectron);
+  if (rowLogin) rowLogin.classList.toggle('hidden', !info.isElectron);
+
+  // Opções exclusivas de celular (Wake Lock, Somente Áudio e Vibração tátil no Android)
+  const supportsVibration = (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function');
+  if (groupMobileBehavior) groupMobileBehavior.classList.toggle('hidden', !info.isMobile);
+  if (groupMobileHaptics) groupMobileHaptics.classList.toggle('hidden', !(info.isMobile && supportsVibration));
+  if (toggleMobileWakeLock) toggleMobileWakeLock.checked = !!state.mobileWakeLockEnabled;
+  if (toggleMobileAudioOnly) toggleMobileAudioOnly.checked = !!state.mobileAudioOnlyMode;
+  if (toggleMobileVibratePresence) toggleMobileVibratePresence.checked = !!state.mobileVibratePresence;
+  if (toggleMobileVibratePtt) toggleMobileVibratePtt.checked = !!state.mobileVibratePtt;
+  if (toggleMobileVibrateDice) toggleMobileVibrateDice.checked = !!state.mobileVibrateDice;
+
+  if (generalDesc) {
+    if (info.isElectron) {
+      generalDesc.textContent = 'Comportamento da janela no Windows, bandeja do sistema (System Tray), desempenho e áudio.';
+    } else if (info.isMobile) {
+      generalDesc.textContent = 'Preferências do aplicativo no celular, desempenho e efeitos sonoros.';
+    } else {
+      generalDesc.textContent = 'Preferências do aplicativo no navegador, desempenho e efeitos sonoros.';
+    }
+  }
+
+  if (hayfaDesc) {
+    hayfaDesc.textContent = info.isMobile
+      ? 'Modo econômico para celular e conexões móveis. Limita a câmera para 360p / 15-20 FPS, desliga animações pesadas e segmentação de IA para poupar bateria, aquecimento e dados.'
+      : 'Otimização extrema para computadores modestos e notebooks antigos. Reduz a captura da câmera para 360p / 15-20 FPS, desliga animações pesadas e segmentação de IA para manter o computador rápido, frio e sem travamentos.';
+  }
+
+  if (platNameEl) {
+    platNameEl.textContent = (info.isElectron && electronInfo?.isWindowsStore)
+      ? 'Sussurro RPG (Microsoft Store)'
+      : info.platformName;
+  }
+  if (platStatusEl) {
+    platStatusEl.textContent = (info.isElectron && electronInfo?.isWindowsStore)
+      ? 'App Windows Store com Bandeja do Sistema'
+      : info.platformStatus;
+  }
+  if (platBadgeEl) {
+    platBadgeEl.textContent = `v${electronInfo?.version || APP_VERSION}`;
+  }
+
+  if (rowHotkeyPicker) rowHotkeyPicker.classList.toggle('hidden', info.isMobile);
+  if (mobilePttHint) mobilePttHint.classList.toggle('hidden', !info.isMobile);
+
+  if (layoutDesc) {
+    layoutDesc.textContent = info.isMobile
+      ? 'Escolha como os vídeos dos aventureiros serão organizados na tela durante a chamada.'
+      : 'Escolha como os vídeos dos aventureiros serão organizados na tela. Você também pode alternar rapidamente a qualquer momento pressionando o atalho "L".';
+  }
+  if (layoutTip) {
+    layoutTip.innerHTML = info.isMobile
+      ? '💡 <strong>Dica Rápida:</strong> Durante a partida, você pode mudar o modo de exibição direto pela barra superior da chamada.'
+      : '💡 <strong>Dica Rápida:</strong> Durante a partida, você pode mudar o modo na barra superior da sala ou simplesmente pressionar a tecla <strong>L</strong> no seu teclado.';
+  }
+
+  if (accFolderHint) {
+    if (info.isMobile) {
+      accFolderHint.textContent = '📱 Envie uma imagem PNG ou WEBP com fundo transparente direto do seu celular.';
+    } else if (!info.isElectron) {
+      accFolderHint.textContent = '🌐 Envie qualquer imagem PNG ou WEBP com fundo transparente do seu dispositivo.';
+    }
+  }
+
+  if (versionDesc && !info.isElectron) {
+    versionDesc.textContent = info.isMobile
+      ? 'Consulte a versão atual no seu aparelho, data do último lançamento e verifique atualizações.'
+      : 'Consulte a versão atual no navegador, data do último lançamento e verifique atualizações.';
+  }
+  if (envText && !info.isElectron) {
+    envText.textContent = info.versionEnvLabel;
+  }
+}
+
 function openSettingsModal(targetTabId = null) {
   const modal = document.getElementById('settings-modal');
+  syncSettingsDeviceContext();
+  const checkSoundFeedback = document.getElementById('settings-check-sound-feedback');
+  const toggleGeneralSound = document.getElementById('toggle-general-sound');
+  if (checkSoundFeedback) checkSoundFeedback.checked = state.soundFeedbackEnabled;
+  if (toggleGeneralSound) toggleGeneralSound.checked = state.soundFeedbackEnabled;
+  const toggleLogin = document.getElementById('toggle-open-at-login');
+  if (toggleLogin && window.electronAPI && typeof window.electronAPI.getDesktopSettings === 'function') {
+    window.electronAPI.getDesktopSettings().then((s) => {
+      if (s && typeof s.openAtLogin === 'boolean' && !toggleLogin.disabled) {
+        toggleLogin.checked = s.openAtLogin;
+      }
+    }).catch(() => {});
+  }
   modal.classList.remove('hidden');
+
+  if (!state.isInCall && !lobbyStream && (!targetTabId || targetTabId === 'tab-devices')) {
+    initLobbyPreview(false).then(() => enumerateDevices()).catch(() => {});
+  }
 
   if (targetTabId) {
     const navItems = modal.querySelectorAll('.settings-nav-item');
@@ -9177,6 +12191,11 @@ function setupPwaAndOfflineSupport() {
  * Solicita Screen Wake Lock para manter a tela do Android/iOS acesa enquanto estiver na chamada de RPG
  */
 async function acquireWakeLock() {
+  if (!state.mobileWakeLockEnabled) {
+    await releaseWakeLock();
+    return;
+  }
+
   const badge = document.getElementById('call-wakelock-badge');
   if (badge) badge.classList.remove('hidden');
 
@@ -9450,6 +12469,7 @@ function setupMobilePushToTalk() {
 
   const startHold = (e) => {
     if (e.cancelable) e.preventDefault();
+    triggerMobileHaptic('ptt');
     btnMobilePtt.classList.add('ptt-holding');
     if (labelMobilePtt) labelMobilePtt.textContent = '🎙️ Transmitindo Voz...';
     handlePttDown();
@@ -9478,6 +12498,88 @@ function updateMobilePttVisibility() {
   } else {
     wrapper.classList.add('hidden');
   }
+}
+
+/**
+ * Monitora se o usuário mobile está em rede móvel (4G/5G/celular) ou Economia de Dados do sistema
+ * por mais de 10 segundos contínuos e sugere ativar o Modo Somente Áudio.
+ */
+let mobileDataSaverPromptDismissed = false;
+let mobileDataNetworkTimer = null;
+
+function setupMobileDataNetworkMonitor() {
+  const info = getSettingsPlatformInfo();
+  if (!info.isMobile) return;
+
+  const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  if (!conn) return;
+
+  const modal = document.getElementById('mobile-data-saver-modal');
+  const btnEnable = document.getElementById('btn-enable-mobile-data-saver');
+  const btnDismiss = document.getElementById('btn-dismiss-mobile-data-saver');
+  const btnClose = document.getElementById('btn-close-mobile-data-saver-modal');
+
+  const closeModal = () => {
+    if (modal) modal.classList.add('hidden');
+  };
+
+  const dismissPrompt = () => {
+    mobileDataSaverPromptDismissed = true;
+    clearTimeout(mobileDataNetworkTimer);
+    mobileDataNetworkTimer = null;
+    closeModal();
+  };
+
+  if (modal) bindBackdropClose(modal, dismissPrompt);
+  if (btnClose) btnClose.onclick = dismissPrompt;
+  if (btnDismiss) btnDismiss.onclick = dismissPrompt;
+  if (btnEnable) {
+    btnEnable.onclick = () => {
+      mobileDataSaverPromptDismissed = true;
+      clearTimeout(mobileDataNetworkTimer);
+      mobileDataNetworkTimer = null;
+      applyMobileAudioOnlyMode(true, { notify: true });
+      closeModal();
+    };
+  }
+
+  const isCellularConnection = () => !!(conn.type === 'cellular' || conn.saveData === true);
+
+  const evaluateNetwork = () => {
+    clearTimeout(mobileDataNetworkTimer);
+    mobileDataNetworkTimer = null;
+
+    if (state.mobileAudioOnlyMode || mobileDataSaverPromptDismissed) return;
+    if (document.visibilityState !== 'visible') return;
+    if (!isCellularConnection()) return;
+    if (!modal || !modal.classList.contains('hidden')) return;
+
+    mobileDataNetworkTimer = setTimeout(() => {
+      mobileDataNetworkTimer = null;
+      if (state.mobileAudioOnlyMode || mobileDataSaverPromptDismissed) return;
+      if (document.visibilityState !== 'visible') return;
+      if (!isCellularConnection()) return;
+      // Não exibe por cima da tela inicial de boas-vindas antes do usuário entrar no app
+      if (document.documentElement.classList.contains('show-welcome')) return;
+      modal.classList.remove('hidden');
+    }, 10000);
+  };
+
+  if (typeof conn.addEventListener === 'function') {
+    conn.addEventListener('change', evaluateNetwork);
+  } else {
+    conn.onchange = evaluateNetwork;
+  }
+  document.addEventListener('visibilitychange', evaluateNetwork);
+
+  const btnWelcomeOpenWeb = document.getElementById('btn-welcome-open-web');
+  if (btnWelcomeOpenWeb) {
+    btnWelcomeOpenWeb.addEventListener('click', () => {
+      setTimeout(evaluateNetwork, 300);
+    });
+  }
+
+  evaluateNetwork();
 }
 
 // ============================================================================
@@ -9527,10 +12629,1194 @@ if (document.readyState === 'loading') {
 
 // Garante limpeza de presença na chamada ao recarregar/fechar janela ou aba
 const handleWindowExitCleanup = () => {
+  if (telemetrySyncDirty && state.authUser?.uid) {
+    flushUserLogsToRtdb().catch(() => {});
+  }
+  if (state.authUser?.uid) {
+    syncCurrentUserUsage({ force: false }).catch(() => {});
+  }
   if (state.isInCall && state.webrtc && typeof state.webrtc.sendUnloadCleanup === 'function') {
     state.webrtc.sendUnloadCleanup();
   }
 };
 window.addEventListener('pagehide', handleWindowExitCleanup);
 window.addEventListener('beforeunload', handleWindowExitCleanup);
+
+// ============================================================================
+// TELEMETRIA DOS ÚLTIMOS 20 LOGS DE ERRO / DESCONEXÃO POR USUÁRIO
+// ============================================================================
+const MAX_USER_LOGS = 20;
+let telemetrySyncTimer = null;
+let telemetrySyncDirty = false;
+let telemetryHooksInstalled = false;
+
+function getTelemetryStorageKey() {
+  const uid = state.authUser?.uid || 'guest';
+  return `tavern_user_logs_v1_${uid}`;
+}
+
+function loadLocalTelemetryLogs() {
+  try {
+    const raw = safeStorage.getItem(getTelemetryStorageKey());
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter(Boolean).slice(-MAX_USER_LOGS) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveLocalTelemetryLogs(logs) {
+  try {
+    safeStorage.setItem(getTelemetryStorageKey(), JSON.stringify((logs || []).slice(-MAX_USER_LOGS)));
+  } catch (e) {}
+}
+
+async function flushUserLogsToRtdb() {
+  clearTimeout(telemetrySyncTimer);
+  telemetrySyncTimer = null;
+  if (!state.authUser || !state.authUser.uid) return false;
+  const logs = loadLocalTelemetryLogs();
+  if (!logs.length) {
+    telemetrySyncDirty = false;
+    return true;
+  }
+  const ok = await saveUserLogsToRtdb(state.authUser, logs).catch(() => false);
+  if (ok) telemetrySyncDirty = false;
+  return ok;
+}
+
+function recordUserTelemetryLog(entry = {}) {
+  try {
+    const message = String(entry.message || '').trim().slice(0, 220);
+    if (!message) return;
+    const level = ['error', 'disconnect', 'warn'].includes(entry.level) ? entry.level : 'error';
+    const category = String(entry.category || 'runtime').slice(0, 24);
+    const details = entry.details ? String(entry.details).slice(0, 400) : null;
+    const roomId = entry.roomId || state.currentRoomId || null;
+    const now = Date.now();
+    const info = getSettingsPlatformInfo();
+    const platform = info.isElectron ? 'desktop' : (info.isMobile ? 'mobile' : 'web');
+
+    const logs = loadLocalTelemetryLogs();
+    const last = logs[logs.length - 1];
+    if (
+      last &&
+      last.category === category &&
+      last.message === message &&
+      (last.roomId || null) === (roomId || null) &&
+      (now - (last.ts || 0)) < 10000
+    ) {
+      last.ts = now;
+      last.count = (Number(last.count) || 1) + 1;
+      if (details) last.details = details;
+    } else {
+      logs.push({
+        id: `${now}_${Math.random().toString(36).slice(2, 6)}`,
+        ts: now,
+        level,
+        category,
+        message,
+        details,
+        roomId: roomId ? String(roomId).slice(0, 64) : null,
+        platform,
+        appVersion: APP_VERSION,
+        count: 1
+      });
+    }
+
+    const capped = logs.slice(-MAX_USER_LOGS);
+    saveLocalTelemetryLogs(capped);
+    telemetrySyncDirty = true;
+
+    if (state.authUser && state.authUser.uid) {
+      if (entry.immediate) {
+        flushUserLogsToRtdb().catch(() => {});
+      } else if (!telemetrySyncTimer) {
+        telemetrySyncTimer = setTimeout(() => {
+          flushUserLogsToRtdb().catch(() => {});
+        }, 2500);
+      }
+    }
+  } catch (e) {}
+}
+
+function setupTelemetryErrorCapture() {
+  if (telemetryHooksInstalled) return;
+  telemetryHooksInstalled = true;
+
+  window.addEventListener('error', (event) => {
+    const msg = event?.message || event?.error?.message || 'Erro de execução inesperado';
+    const src = event?.filename ? `${event.filename.split('/').pop()}:${event.lineno || 0}` : null;
+    recordUserTelemetryLog({
+      level: 'error',
+      category: 'runtime',
+      message: msg,
+      details: event?.error?.stack || src || null
+    });
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event?.reason;
+    const msg = reason?.message || (typeof reason === 'string' ? reason : 'Promessa rejeitada sem tratamento');
+    recordUserTelemetryLog({
+      level: 'error',
+      category: 'promise',
+      message: msg,
+      details: reason?.stack || null
+    });
+  });
+
+  window.addEventListener('offline', () => {
+    if (state.isInCall || state.authUser) {
+      recordUserTelemetryLog({
+        level: 'disconnect',
+        category: 'network',
+        message: 'Dispositivo ficou offline (sem conexão de rede)',
+        immediate: false
+      });
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (telemetrySyncDirty && state.authUser?.uid) {
+      flushUserLogsToRtdb().catch(() => {});
+    }
+  });
+}
+
+// ============================================================================
+// MODERAÇÃO DE CONTA EM TEMPO REAL (BANIMENTO / EXCLUSÃO / RESET REMOTO)
+// ============================================================================
+let userModerationUnsub = null;
+let roomModerationUnsub = null;
+let callJoinedTimestamp = 0;
+let seenKickIds = new Set();
+
+function cleanupUserModerationSubscription() {
+  if (typeof userModerationUnsub === 'function') {
+    try { userModerationUnsub(); } catch (e) {}
+  }
+  userModerationUnsub = null;
+}
+
+async function initUserModerationSubscription(user) {
+  cleanupUserModerationSubscription();
+  if (!user || !user.uid) return;
+
+  userModerationUnsub = await subscribeUserModeration(user, {
+    onBanned: async (banInfo) => {
+      if (!state.authUser || state.authUser.uid !== user.uid) return;
+      const reason = banInfo?.reason || 'Sua conta foi removida ou suspensa pela administração.';
+      if (state.isInCall) leaveCall({ toLobby: true });
+      closeAdminPanelModal();
+      cleanupUserModerationSubscription();
+      cleanupSocialSubscriptions();
+      StorageService.setActiveAccount(null);
+      await logoutAccount().catch(() => {});
+      setLobbyAuthNotice(reason, 'error');
+      showLoginScreen();
+      showLayoutNotification(`🚫 ${reason}`, 7000);
+    },
+    onCommand: async (cmd) => {
+      if (!cmd || !state.authUser || state.authUser.uid !== user.uid) return;
+      if (cmd.type === 'force-reset') {
+        await ackUserModerationCommand(user);
+        if (state.isInCall) leaveCall({ toLobby: true });
+        closeAdminPanelModal();
+        StorageService.applyRemoteAccountRooms({ savedRooms: [], ownedPermanentRooms: [] });
+        state.accountUsername = null;
+        state.accountHandle = null;
+        state.usernameLocked = false;
+        state.userName = 'Aventureiro';
+        StorageService.saveUsername('Aventureiro');
+        saveLocalTelemetryLogs([]);
+        cleanupSocialSubscriptions();
+        syncUserHomeProfileHeader();
+        renderUserSavedRooms();
+        updateCreateRoomModalModeUI();
+        openChooseUsernameModal(user);
+        showLayoutNotification('🔄 Sua conta foi resetada pela administração. Escolha um novo @usuário.', 7000);
+      }
+    }
+  });
+}
+
+// ============================================================================
+// MODERAÇÃO NAS SALAS PERMANENTES (DONO IMUNE, MODERADORES DELEGADOS E EXPULSÃO)
+// ============================================================================
+function isPermanentRoomOwner(meta = state.currentRoomMeta) {
+  if (!meta || meta.isPermanent !== true) return false;
+  const myUid = state.authUser?.uid || null;
+  const myClientId = StorageService.getClientOwnerId();
+  if (myUid && meta.ownerUid && meta.ownerUid === myUid) return true;
+  if (myClientId && meta.ownerClientId && meta.ownerClientId === myClientId) return true;
+  return false;
+}
+
+function isPeerPermanentRoomOwner(peerInfo, meta = state.currentRoomMeta) {
+  if (!meta || meta.isPermanent !== true || !peerInfo) return false;
+  if (peerInfo.accountUid && meta.ownerUid && peerInfo.accountUid === meta.ownerUid) return true;
+  if (peerInfo.clientOwnerId && meta.ownerClientId && peerInfo.clientOwnerId === meta.ownerClientId) return true;
+  return false;
+}
+
+function isPermanentRoomModerator(meta = state.currentRoomMeta) {
+  if (!meta || meta.isPermanent !== true) return false;
+  const myUid = state.authUser?.uid || null;
+  if (!myUid || !meta.moderators || typeof meta.moderators !== 'object') return false;
+  return !!meta.moderators[myUid];
+}
+
+function isPeerPermanentRoomModerator(peerInfo, meta = state.currentRoomMeta) {
+  if (!meta || meta.isPermanent !== true || !peerInfo?.accountUid) return false;
+  if (!meta.moderators || typeof meta.moderators !== 'object') return false;
+  return !!meta.moderators[peerInfo.accountUid];
+}
+
+function updatePeerModerationBadge(peerId, peerInfo) {
+  const badge = document.getElementById(`badge-mod-${peerId}`);
+  if (!badge) return;
+  const resolvedInfo = peerInfo || state.webrtc?.peers?.get(peerId)?.peerInfo || peerTileCache.get(peerId) || {};
+  badge.classList.remove('is-owner', 'is-admin', 'is-mod', 'hidden');
+  if (isPeerPermanentRoomOwner(resolvedInfo, state.currentRoomMeta)) {
+    badge.textContent = '👑 Dono';
+    badge.classList.add('is-owner');
+  } else if (resolvedInfo.isAdmin) {
+    badge.textContent = '⭐ Admin';
+    badge.classList.add('is-admin');
+  } else if (isPeerPermanentRoomModerator(resolvedInfo, state.currentRoomMeta)) {
+    badge.textContent = '🛡️ Mod';
+    badge.classList.add('is-mod');
+  } else {
+    badge.textContent = '';
+    badge.classList.add('hidden');
+  }
+}
+
+function refreshAllPeerModerationBadges() {
+  if (!state.webrtc || !state.webrtc.peers) return;
+  for (const [peerId, peerObj] of state.webrtc.peers.entries()) {
+    updatePeerModerationBadge(peerId, peerObj?.peerInfo);
+  }
+}
+
+function handleRoomMetaSnapshot(roomId, metaVal) {
+  if (!metaVal || typeof metaVal !== 'object') return;
+  const wasMod = state.isCurrentRoomModerator;
+  state.currentRoomMeta = metaVal;
+  state.currentRoomModerators = (metaVal.moderators && typeof metaVal.moderators === 'object') ? metaVal.moderators : {};
+  state.isCurrentRoomOwner = isPermanentRoomOwner(metaVal);
+  state.isCurrentRoomModerator = isPermanentRoomModerator(metaVal);
+
+  // Vincula automaticamente o UID da conta do dono em salas permanentes criadas antes desta atualização
+  if (
+    metaVal.isPermanent === true &&
+    !metaVal.ownerUid &&
+    state.authUser?.uid &&
+    metaVal.ownerClientId &&
+    metaVal.ownerClientId === StorageService.getClientOwnerId()
+  ) {
+    state.authUser.getIdToken().then((idToken) => {
+      return fetch(`${getFirebaseDbUrl()}/rooms/${encodeURIComponent(roomId)}/meta.json?auth=${encodeURIComponent(idToken)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ownerUid: state.authUser.uid,
+          ownerHandle: state.accountHandle || null,
+          ownerUsername: state.accountUsername || null
+        })
+      });
+    }).catch(() => {});
+  }
+
+  if (state.isInCall && !state.isCurrentRoomOwner) {
+    if (!wasMod && state.isCurrentRoomModerator) {
+      showLayoutNotification('🛡️ O dono desta sala permanente concedeu a você permissão para expulsar participantes.', 6000);
+    } else if (wasMod && !state.isCurrentRoomModerator) {
+      showLayoutNotification('🛡️ Sua permissão para expulsar participantes nesta sala foi removida.', 5000);
+    }
+  }
+
+  refreshAllPeerModerationBadges();
+}
+
+function handleIncomingRoomKick(kickPayload) {
+  if (!state.isInCall || !kickPayload) return;
+  const now = Date.now();
+  if (kickPayload.expiresAt && now > kickPayload.expiresAt) return;
+  if (kickPayload.createdAt && kickPayload.createdAt < callJoinedTimestamp - 3000) return;
+
+  const myPeerId = state.webrtc?.myPeerId || null;
+  const myUid = state.authUser?.uid || null;
+  const myClientOwnerId = StorageService.getClientOwnerId();
+
+  const matchesMe = (
+    (kickPayload.targetPeerId && myPeerId && kickPayload.targetPeerId === myPeerId) ||
+    (kickPayload.targetAccountUid && myUid && kickPayload.targetAccountUid === myUid) ||
+    (kickPayload.targetClientOwnerId && myClientOwnerId && kickPayload.targetClientOwnerId === myClientOwnerId)
+  );
+  if (!matchesMe) return;
+
+  // Regra absoluta: o dono de uma sala permanente NUNCA pode ser expulso dela
+  if (isPermanentRoomOwner(state.currentRoomMeta)) {
+    return;
+  }
+
+  if (kickPayload.id && seenKickIds.has(kickPayload.id)) return;
+  if (kickPayload.id) seenKickIds.add(kickPayload.id);
+
+  const kickerName = kickPayload.kickedByName || 'moderação';
+  const roomLeft = state.currentRoomId;
+  recordUserTelemetryLog({
+    level: 'disconnect',
+    category: 'kicked',
+    message: `Expulso da chamada por ${kickerName}`,
+    details: kickPayload.reason || `kickedByRole=${kickPayload.kickedByRole || 'moderator'}`,
+    roomId: roomLeft,
+    immediate: true
+  });
+
+  leaveCall();
+  showLayoutNotification(`🚫 Você foi expulso da chamada por ${kickerName}.`, 7000);
+}
+
+function cleanupRoomModerationSubscription() {
+  if (typeof roomModerationUnsub === 'function') {
+    try { roomModerationUnsub(); } catch (e) {}
+  }
+  roomModerationUnsub = null;
+}
+
+async function initRoomModerationSubscription(roomId) {
+  cleanupRoomModerationSubscription();
+  if (!roomId) return;
+  roomModerationUnsub = await subscribeRoomModeration(roomId, {
+    onMetaChanged: (metaVal) => {
+      if (state.currentRoomId !== roomId) return;
+      handleRoomMetaSnapshot(roomId, metaVal);
+    },
+    onKicksChanged: (kicks) => {
+      if (state.currentRoomId !== roomId || !Array.isArray(kicks)) return;
+      for (const k of kicks) {
+        handleIncomingRoomKick(k);
+      }
+    }
+  });
+}
+
+async function togglePermanentModeratorRole(peerId, peerInfo, displayName, grant) {
+  if (!state.currentRoomId || !isPermanentRoomOwner(state.currentRoomMeta)) {
+    showLayoutNotification('❌ Apenas o dono da sala permanente pode alterar permissões de expulsão.');
+    return;
+  }
+  if (!peerInfo?.accountUid) {
+    showLayoutNotification('❌ Este participante precisa estar conectado a uma conta para receber permissão.');
+    return;
+  }
+  if (isPeerPermanentRoomOwner(peerInfo, state.currentRoomMeta)) {
+    return;
+  }
+  try {
+    await updatePermanentRoomModerators(
+      state.currentRoomId,
+      state.authUser,
+      peerInfo.accountUid,
+      grant
+        ? {
+            username: peerInfo.accountUsername || null,
+            handle: peerInfo.accountHandle || null,
+            name: displayName || peerInfo.name || 'Aventureiro'
+          }
+        : null
+    );
+    showLayoutNotification(
+      grant
+        ? `🛡️ ${displayName} agora pode expulsar participantes desta sala permanente.`
+        : `🛡️ Poder de expulsão removido de ${displayName}.`
+    );
+  } catch (err) {
+    showLayoutNotification(`❌ ${err?.message || 'Erro ao atualizar permissão de moderador.'}`);
+  }
+}
+
+async function kickPeerFromCurrentRoom(peerId, peerInfo, displayName) {
+  if (!state.currentRoomId) return;
+  if (isPeerPermanentRoomOwner(peerInfo, state.currentRoomMeta)) {
+    showLayoutNotification('👑 O dono da sala permanente nunca pode ser expulso.');
+    return;
+  }
+  const isOwner = isPermanentRoomOwner(state.currentRoomMeta);
+  const isMod = isPermanentRoomModerator(state.currentRoomMeta);
+  if (!state.isAdmin && !(state.currentRoomMeta?.isPermanent && (isOwner || isMod))) {
+    showLayoutNotification('❌ Você não tem permissão para expulsar participantes nesta sala.');
+    return;
+  }
+
+  const kickPayload = {
+    id: `kick_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    targetPeerId: peerId,
+    targetAccountUid: peerInfo?.accountUid || null,
+    targetClientOwnerId: peerInfo?.clientOwnerId || null,
+    targetName: displayName || peerInfo?.name || 'Participante',
+    kickedByUid: state.authUser?.uid || null,
+    kickedByName: state.userName || state.accountUsername || 'Moderação',
+    kickedByRole: isOwner ? 'owner' : (state.isAdmin ? 'admin' : 'moderator'),
+    createdAt: Date.now()
+  };
+
+  try {
+    await sendRoomKickToRtdb(state.currentRoomId, kickPayload, { removePeerNode: true });
+    if (state.webrtc && typeof state.webrtc.broadcastRpgAction === 'function') {
+      state.webrtc.broadcastRpgAction({
+        type: 'room-kick',
+        ...kickPayload
+      });
+    }
+    showLayoutNotification(`🚫 ${kickPayload.targetName} foi expulso da chamada.`);
+  } catch (err) {
+    showLayoutNotification(`❌ Falha ao expulsar participante: ${err?.message || 'Erro desconhecido'}`);
+  }
+}
+
+// ============================================================================
+// MONITORAMENTO DE CONSUMO DO SERVIDOR & ALERTAS AUTOMÁTICOS
+// ============================================================================
+let usageSyncIntervalTimer = null;
+
+async function syncCurrentUserUsage({ force = false } = {}) {
+  if (!state.authUser || !state.authUser.uid) return { synced: false, alertTriggered: false };
+  return syncUserUsageToRtdb(state.authUser, {
+    force,
+    username: state.accountUsername || null,
+    nickname: state.userName || null,
+    appVersion: APP_VERSION
+  });
+}
+
+function startPeriodicUsageSync() {
+  stopPeriodicUsageSync();
+  usageSyncIntervalTimer = setInterval(() => {
+    if (state.authUser && state.authUser.uid) {
+      syncCurrentUserUsage({ force: false }).catch(() => {});
+    }
+  }, 180000);
+}
+
+function stopPeriodicUsageSync() {
+  if (usageSyncIntervalTimer) {
+    clearInterval(usageSyncIntervalTimer);
+    usageSyncIntervalTimer = null;
+  }
+}
+
+async function checkAdminUsageAlertsOnLogin(user) {
+  if (!user || !state.isAdmin) return;
+  const alerts = await adminFetchUsageAlerts(user).catch(() => []);
+  const localSummary = getLocalRtdbUsageSummary();
+  const hasHighLocal = (localSummary?.monthDownloadBytes || 0) >= RTDB_SPARK_MONTHLY_LIMIT_BYTES * 0.7;
+  adminUiState.hasUsageAlert = (alerts.length > 0 || hasHighLocal);
+  const btnAdmin = document.getElementById('btn-user-home-admin');
+  if (btnAdmin) btnAdmin.classList.toggle('has-alert', adminUiState.hasUsageAlert);
+
+  if (alerts.length > 0) {
+    showLayoutNotification(
+      `⚠️ Alerta do Servidor Firebase: ${alerts.length} aviso(s) de alto consumo de dados detectado(s). Confira no Painel Admin.`,
+      8000
+    );
+  }
+}
+
+function formatBytesCompact(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+// ============================================================================
+// PAINEL ADMINISTRATIVO (USUÁRIOS, RESET/EXCLUSÃO, SALAS E ÚLTIMOS 20 LOGS)
+// ============================================================================
+const adminUiState = {
+  activeTab: 'users',
+  users: [],
+  rooms: [],
+  usageSummary: null,
+  hasUsageAlert: false,
+  selectedLogUid: '',
+  isLoading: false,
+  pendingConfirmAction: null
+};
+
+function setAdminFeedback(message = '', isError = false) {
+  const el = document.getElementById('admin-panel-feedback');
+  if (!el) return;
+  el.classList.toggle('is-error', !!isError);
+  if (!message) {
+    el.textContent = '';
+    el.classList.add('hidden');
+    return;
+  }
+  el.textContent = message;
+  el.classList.remove('hidden');
+}
+
+function formatAdminTimestamp(ts) {
+  if (!ts) return '—';
+  try {
+    return new Date(ts).toLocaleString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+  } catch (e) {
+    return '—';
+  }
+}
+
+function openConfirmAdminActionModal({ title, description, confirmLabel = 'Confirmar', withReason = false, danger = true, onConfirm }) {
+  const modal = document.getElementById('confirm-admin-action-modal');
+  const titleEl = document.getElementById('confirm-admin-action-title');
+  const descEl = document.getElementById('confirm-admin-action-desc');
+  const reasonWrap = document.getElementById('confirm-admin-reason-wrap');
+  const reasonInput = document.getElementById('input-admin-action-reason');
+  const btnConfirm = document.getElementById('btn-confirm-admin-action');
+  if (!modal) return;
+
+  if (titleEl) titleEl.textContent = title || 'Confirmar Ação';
+  if (descEl) descEl.textContent = description || '';
+  if (reasonWrap) reasonWrap.classList.toggle('hidden', !withReason);
+  if (reasonInput) reasonInput.value = '';
+  if (btnConfirm) {
+    btnConfirm.textContent = confirmLabel;
+    btnConfirm.classList.toggle('btn-danger-action', !!danger);
+    btnConfirm.disabled = false;
+  }
+  adminUiState.pendingConfirmAction = onConfirm || null;
+  modal.classList.remove('hidden');
+}
+
+function closeConfirmAdminActionModal() {
+  adminUiState.pendingConfirmAction = null;
+  document.getElementById('confirm-admin-action-modal')?.classList.add('hidden');
+}
+
+function closeAdminPanelModal() {
+  closeConfirmAdminActionModal();
+  document.getElementById('admin-panel-modal')?.classList.add('hidden');
+}
+
+function switchAdminTab(tabName) {
+  adminUiState.activeTab = ['users', 'rooms', 'logs'].includes(tabName) ? tabName : 'users';
+  document.querySelectorAll('.admin-tab-btn[data-admin-tab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.adminTab === adminUiState.activeTab);
+  });
+  document.getElementById('admin-pane-users')?.classList.toggle('hidden', adminUiState.activeTab !== 'users');
+  document.getElementById('admin-pane-rooms')?.classList.toggle('hidden', adminUiState.activeTab !== 'rooms');
+  document.getElementById('admin-pane-logs')?.classList.toggle('hidden', adminUiState.activeTab !== 'logs');
+}
+
+function updateAdminStatsBar() {
+  const users = adminUiState.users || [];
+  const rooms = adminUiState.rooms || [];
+  const onlineCount = users.filter(u => u.online).length;
+  const totalErrors = users.reduce((sum, u) => sum + (u.errorLogsCount || 0), 0);
+
+  const elUsers = document.getElementById('admin-stat-users');
+  const elOnline = document.getElementById('admin-stat-online');
+  const elRooms = document.getElementById('admin-stat-rooms');
+  const elErrors = document.getElementById('admin-stat-errors');
+  if (elUsers) elUsers.textContent = String(users.length);
+  if (elOnline) elOnline.textContent = String(onlineCount);
+  if (elRooms) elRooms.textContent = String(rooms.length);
+  if (elErrors) elErrors.textContent = String(totalErrors);
+}
+
+function renderAdminUsageMonitor() {
+  const monitorEl = document.getElementById('admin-usage-monitor');
+  const subEl = document.getElementById('admin-usage-sub');
+  const metricsEl = document.getElementById('admin-usage-metrics');
+  const fillEl = document.getElementById('admin-usage-progress-fill');
+  const breakdownEl = document.getElementById('admin-usage-breakdown');
+  const alertsEl = document.getElementById('admin-usage-alerts-list');
+  if (!monitorEl) return;
+
+  const summary = adminUiState.usageSummary || {};
+  const local = getLocalRtdbUsageSummary();
+  const monthDl = Math.max(Number(summary.totalMonthDownloadBytes) || 0, Number(local?.monthDownloadBytes) || 0);
+  const monthUl = Math.max(Number(summary.totalMonthUploadBytes) || 0, Number(local?.monthUploadBytes) || 0);
+  const todayDl = Math.max(Number(summary.totalTodayDownloadBytes) || 0, Number(local?.todayDownloadBytes) || 0);
+  const monthReads = Math.max(Number(summary.totalMonthReads) || 0, Number(local?.monthReads) || 0);
+  const limitBytes = Number(summary.sparkLimitBytes) || RTDB_SPARK_MONTHLY_LIMIT_BYTES;
+  const pct = limitBytes > 0 ? Math.min(100, (monthDl / limitBytes) * 100) : 0;
+  const alerts = Array.isArray(summary.alerts) ? summary.alerts : [];
+  const hasCritical = pct >= 85 || alerts.some(a => a.severity === 'critical');
+  const hasWarn = pct >= 65 || alerts.length > 0;
+
+  monitorEl.classList.toggle('is-critical', hasCritical);
+  monitorEl.classList.toggle('is-warning', !hasCritical && hasWarn);
+
+  if (metricsEl) {
+    metricsEl.textContent = `${formatBytesCompact(monthDl)} / 10 GB (${pct.toFixed(1)}%)`;
+  }
+  if (subEl) {
+    subEl.textContent = `Hoje: ${formatBytesCompact(todayDl)} baixados • Envio no mês: ${formatBytesCompact(monthUl)} • Leituras medidas: ${monthReads.toLocaleString('pt-BR')}`;
+  }
+  if (fillEl) {
+    fillEl.style.width = `${Math.max(monthDl > 0 ? 2 : 0, Math.min(100, pct)).toFixed(1)}%`;
+  }
+
+  if (breakdownEl) {
+    const catLabels = {
+      rooms: 'Salas',
+      peers: 'Peers',
+      signals: 'Sinalização',
+      users: 'Contas/Logs',
+      social: 'Amigos/DM',
+      chat: 'Chat'
+    };
+    const cats = summary.byCategory || local?.byCategory || {};
+    const chips = Object.entries(catLabels)
+      .map(([key, label]) => ({ label, bytes: Number(cats[key]) || 0 }))
+      .filter((c) => c.bytes > 0)
+      .sort((a, b) => b.bytes - a.bytes)
+      .slice(0, 5)
+      .map((c) => `<span class="admin-badge is-cyan">${escapeHtml(c.label)}: ${escapeHtml(formatBytesCompact(c.bytes))}</span>`);
+    breakdownEl.innerHTML = chips.length > 0
+      ? chips.join('')
+      : '<span class="admin-badge">Sem tráfego significativo medido neste mês ainda</span>';
+  }
+
+  adminUiState.hasUsageAlert = (alerts.length > 0 || pct >= 70);
+  const btnAdmin = document.getElementById('btn-user-home-admin');
+  if (btnAdmin) btnAdmin.classList.toggle('has-alert', adminUiState.hasUsageAlert);
+
+  if (alertsEl) {
+    if (!alerts.length) {
+      alertsEl.innerHTML = '';
+      alertsEl.classList.add('hidden');
+    } else {
+      alertsEl.classList.remove('hidden');
+      alertsEl.innerHTML = alerts.map((a) => {
+        const isWarn = a.severity !== 'critical';
+        const userLabel = a.username ? `${a.nickname || 'Usuário'} (@${a.username})` : (a.nickname || a.uid);
+        return `
+          <div class="admin-usage-alert-row ${isWarn ? 'is-warning' : ''}">
+            <div class="admin-usage-alert-info">
+              <strong>${isWarn ? '⚠️' : '🚨'} ${escapeHtml(userLabel)} — ${escapeHtml(a.reason || 'Alto consumo no Firebase')}</strong>
+              <span class="admin-usage-alert-meta">Hoje: ${escapeHtml(formatBytesCompact(a.todayDownloadBytes || 0))} • Mês: ${escapeHtml(formatBytesCompact(a.monthDownloadBytes || 0))} • Origem: ${escapeHtml(a.topCategory || 'geral')} • ${escapeHtml(formatAdminTimestamp(a.updatedAt))}</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-admin-small" data-dismiss-alert-id="${escapeHtml(a.id)}">Dispensar</button>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+}
+
+function populateAdminLogUserSelect() {
+  const select = document.getElementById('select-admin-log-user');
+  if (!select) return;
+  const current = adminUiState.selectedLogUid || select.value;
+  const sorted = [...(adminUiState.users || [])].sort((a, b) => {
+    if ((b.errorLogsCount || 0) !== (a.errorLogsCount || 0)) return (b.errorLogsCount || 0) - (a.errorLogsCount || 0);
+    if ((b.logsCount || 0) !== (a.logsCount || 0)) return (b.logsCount || 0) - (a.logsCount || 0);
+    return (a.nickname || '').localeCompare(b.nickname || '');
+  });
+
+  let html = '<option value="">Selecione um usuário para ver os últimos 20 logs...</option>';
+  for (const u of sorted) {
+    const labelName = u.username ? `${u.nickname} (@${u.username})` : (u.nickname || u.email || u.uid);
+    const countLabel = u.logsCount > 0 ? ` — ${u.logsCount} log(s), ${u.errorLogsCount} erro(s)` : ' — sem logs';
+    html += `<option value="${escapeHtml(u.uid)}">${escapeHtml(labelName + countLabel)}</option>`;
+  }
+  select.innerHTML = html;
+  if (current && sorted.some(u => u.uid === current)) {
+    select.value = current;
+    adminUiState.selectedLogUid = current;
+  } else if (!adminUiState.selectedLogUid && sorted[0]?.logsCount > 0) {
+    select.value = sorted[0].uid;
+    adminUiState.selectedLogUid = sorted[0].uid;
+  }
+}
+
+function renderAdminUsersList() {
+  const listEl = document.getElementById('admin-users-list');
+  if (!listEl) return;
+
+  const query = (document.getElementById('input-admin-user-search')?.value || '').trim().toLowerCase();
+  const filter = document.getElementById('select-admin-user-filter')?.value || 'all';
+
+  let filtered = (adminUiState.users || []).filter((u) => {
+    if (filter === 'online' && !u.online) return false;
+    if (filter === 'errors' && !(u.errorLogsCount > 0 || u.logsCount > 0)) return false;
+    if (filter === 'admins' && !u.isAdmin) return false;
+    if (filter === 'banned' && !u.isBanned) return false;
+
+    if (query) {
+      const hay = `${u.username || ''} ${u.handle || ''} ${u.nickname || ''} ${u.email || ''} ${u.uid || ''}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="lobby-rooms-empty">Nenhum usuário encontrado para o filtro atual.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((u) => {
+    const isSelf = u.uid === state.authUser?.uid;
+    const handleText = u.username ? `@${u.username}` : 'sem @usuário';
+    const subParts = [handleText, u.email || 'sem e-mail', `UID: ${u.uid.slice(0, 10)}…`];
+    const badges = [];
+    if (u.isAdmin) badges.push('<span class="admin-badge is-admin">⭐ Admin</span>');
+    if (u.isBanned) badges.push('<span class="admin-badge is-danger">🚫 Excluído/Banido</span>');
+    if (u.inCall) badges.push(`<span class="admin-badge is-online">🎙️ ${u.inPrivateRoom ? 'Privada' : (u.roomId ? `Sala: ${escapeHtml(u.roomId)}` : 'Em chamada')}</span>`);
+    else if (u.online) badges.push('<span class="admin-badge is-online">🟢 Online</span>');
+    if (u.errorLogsCount > 0) badges.push(`<span class="admin-badge is-warn">⚠️ ${u.errorLogsCount} erro(s)/queda(s)</span>`);
+    if (u.usage && (u.usage.monthDownloadBytes > 0 || u.usage.todayDownloadBytes > 0)) {
+      const highDay = u.usage.todayDownloadBytes >= 50 * 1024 * 1024;
+      badges.push(`<span class="admin-badge ${highDay ? 'is-warn' : 'is-cyan'}" title="Tráfego Firebase RTDB medido neste mês / hoje">📊 ${escapeHtml(formatBytesCompact(u.usage.monthDownloadBytes))}/mês (${escapeHtml(formatBytesCompact(u.usage.todayDownloadBytes))} hoje)</span>`);
+    }
+
+    return `
+      <div class="admin-item-card" data-admin-uid="${escapeHtml(u.uid)}">
+        <div class="admin-item-top">
+          <div class="admin-item-identity">
+            <div style="min-width: 0;">
+              <div class="admin-item-title-row">
+                <span class="admin-item-name">${escapeHtml(u.nickname || 'Sem apelido')}</span>
+                ${badges.join('')}
+              </div>
+              <div class="admin-item-sub" title="${escapeHtml(u.uid)}">${escapeHtml(subParts.join(' • '))}</div>
+            </div>
+          </div>
+          <div class="admin-item-actions">
+            <button type="button" class="btn btn-secondary btn-admin-small" data-admin-action="logs" data-uid="${escapeHtml(u.uid)}">
+              📋 Logs (${u.logsCount || 0})
+            </button>
+            <button type="button" class="btn btn-secondary btn-admin-small" data-admin-action="reset" data-uid="${escapeHtml(u.uid)}">
+              🔄 Resetar
+            </button>
+            ${!isSelf ? `
+              <button type="button" class="btn btn-secondary btn-admin-small" data-admin-action="toggle-admin" data-uid="${escapeHtml(u.uid)}">
+                ${u.isAdmin ? 'Remover Admin' : '⭐ Tornar Admin'}
+              </button>
+              ${!u.isBanned ? `
+                <button type="button" class="btn btn-secondary btn-admin-small btn-danger-action" data-admin-action="delete" data-uid="${escapeHtml(u.uid)}">
+                  🗑️ Excluir Conta
+                </button>
+              ` : ''}
+            ` : '<span class="admin-badge is-cyan">Você</span>'}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderAdminRoomsList() {
+  const listEl = document.getElementById('admin-rooms-list');
+  if (!listEl) return;
+
+  const query = (document.getElementById('input-admin-room-search')?.value || '').trim().toLowerCase();
+  const filtered = (adminUiState.rooms || []).filter((r) => {
+    if (!query) return true;
+    const peersText = (r.peers || []).map(p => `${p.name || ''} ${p.accountUsername || ''}`).join(' ');
+    const hay = `${r.name || ''} ${r.roomId || ''} ${r.ownerName || ''} ${peersText}`.toLowerCase();
+    return hay.includes(query);
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="lobby-rooms-empty">Nenhuma sala ativa ou permanente encontrada.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((r) => {
+    const modCount = Object.keys(r.moderators || {}).length;
+    const peersHtml = (r.peers && r.peers.length > 0)
+      ? `<div class="admin-peers-sublist">
+          ${r.peers.map((p) => {
+            const pIsOwner = !!(r.isPermanent && ((p.accountUid && r.ownerUid && p.accountUid === r.ownerUid) || (p.clientOwnerId && r.ownerClientId && p.clientOwnerId === r.ownerClientId)));
+            const pIsMod = !!(r.isPermanent && p.accountUid && r.moderators && r.moderators[p.accountUid]);
+            const tag = pIsOwner
+              ? '<span class="admin-badge is-admin">👑 Dono</span>'
+              : (p.isAdmin
+                ? '<span class="admin-badge is-admin">⭐ Admin</span>'
+                : (pIsMod ? '<span class="admin-badge is-cyan">🛡️ Mod</span>' : ''));
+            return `
+              <div class="admin-peer-row">
+                <div style="display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap;">
+                  <span style="font-size:12.5px; font-weight:700; color:var(--text-bright);">${escapeHtml(p.name || 'Participante')}</span>
+                  ${p.accountUsername ? `<span style="font-size:11px; color:var(--text-muted);">@${escapeHtml(p.accountUsername)}</span>` : ''}
+                  ${tag}
+                </div>
+                ${pIsOwner
+                  ? '<span class="admin-badge" title="O dono da sala permanente nunca pode ser expulso">🔒 Protegido</span>'
+                  : `<button type="button" class="btn btn-secondary btn-admin-small btn-danger-action" data-admin-action="kick-peer" data-room-id="${escapeHtml(r.roomId)}" data-peer-id="${escapeHtml(p.peerId)}">🚫 Expulsar</button>`
+                }
+              </div>
+            `;
+          }).join('')}
+        </div>`
+      : '<div style="font-size:11.5px; color:var(--text-muted);">Sem participantes conectados no momento.</div>';
+
+    return `
+      <div class="admin-item-card" data-admin-room="${escapeHtml(r.roomId)}">
+        <div class="admin-item-top">
+          <div style="min-width:0;">
+            <div class="admin-item-title-row">
+              <span class="admin-item-name">${escapeHtml(r.name || r.roomId)}</span>
+              ${r.isPermanent ? '<span class="admin-badge is-admin">📌 Permanente</span>' : '<span class="admin-badge">Temporária</span>'}
+              ${r.isPrivate ? '<span class="admin-badge">🔒 Privada</span>' : '<span class="admin-badge is-cyan">🌐 Aberta</span>'}
+              <span class="admin-badge is-online">👥 ${r.peerCount || 0}</span>
+            </div>
+            <div class="admin-item-sub">
+              Código: <code>${escapeHtml(r.roomId)}</code>
+              ${r.ownerName ? ` • Dono: ${escapeHtml(r.ownerName)}` : ''}
+              ${modCount > 0 ? ` • ${modCount} moderador(es)` : ''}
+            </div>
+          </div>
+          <div class="admin-item-actions">
+            <button type="button" class="btn btn-secondary btn-admin-small" data-admin-action="join-room" data-room-id="${escapeHtml(r.roomId)}">🚀 Entrar</button>
+            <button type="button" class="btn btn-secondary btn-admin-small btn-danger-action" data-admin-action="delete-room" data-room-id="${escapeHtml(r.roomId)}">🗑️ Apagar Sala</button>
+          </div>
+        </div>
+        ${peersHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+async function renderAdminLogsList({ fetchRemote = false } = {}) {
+  const listEl = document.getElementById('admin-logs-list');
+  const uid = document.getElementById('select-admin-log-user')?.value || adminUiState.selectedLogUid || '';
+  const levelFilter = document.getElementById('select-admin-log-level')?.value || 'all';
+  adminUiState.selectedLogUid = uid;
+  if (!listEl) return;
+
+  if (!uid) {
+    listEl.innerHTML = '<div class="lobby-rooms-empty">Selecione um usuário acima ou clique em "Logs" na aba Usuários.</div>';
+    return;
+  }
+
+  let userObj = (adminUiState.users || []).find(u => u.uid === uid);
+  let logs = userObj?.logs || [];
+
+  if (fetchRemote && state.authUser) {
+    listEl.innerHTML = '<div class="lobby-rooms-empty">Buscando últimos 20 logs...</div>';
+    const fresh = await adminFetchUserLogs(state.authUser, uid).catch(() => null);
+    if (Array.isArray(fresh)) {
+      logs = fresh;
+      if (userObj) {
+        userObj.logs = fresh;
+        userObj.logsCount = fresh.length;
+        userObj.errorLogsCount = fresh.filter(l => l.level === 'error' || l.level === 'disconnect').length;
+      }
+    }
+  }
+
+  const filtered = logs.filter((l) => levelFilter === 'all' || l.level === levelFilter);
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="lobby-rooms-empty">Nenhum log registrado para este usuário neste filtro.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((l) => {
+    const levelClass = l.level === 'disconnect' ? 'level-disconnect' : (l.level === 'warn' ? 'level-warn' : 'level-error');
+    const levelLabel = l.level === 'disconnect' ? 'DESCONEXÃO' : (l.level === 'warn' ? 'AVISO' : 'ERRO');
+    const metaBadges = [
+      `<span class="admin-badge">${escapeHtml(levelLabel)}</span>`,
+      `<span class="admin-badge">${escapeHtml(l.category || 'runtime')}</span>`,
+      l.roomId ? `<span class="admin-badge is-cyan">Sala: ${escapeHtml(l.roomId)}</span>` : '',
+      l.platform ? `<span class="admin-badge">${escapeHtml(l.platform)}${l.appVersion ? ` v${escapeHtml(l.appVersion)}` : ''}</span>` : '',
+      (l.count && l.count > 1) ? `<span class="admin-badge is-warn">x${Number(l.count)}</span>` : ''
+    ].filter(Boolean).join('');
+
+    return `
+      <div class="admin-log-entry ${levelClass}">
+        <div class="admin-log-head">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">${metaBadges}</div>
+          <span>${escapeHtml(formatAdminTimestamp(l.ts))}</span>
+        </div>
+        <div class="admin-log-msg">${escapeHtml(l.message || 'Sem mensagem')}</div>
+        ${l.details ? `<div class="admin-log-details">${escapeHtml(l.details)}</div>` : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+async function refreshAdminDashboard() {
+  if (!state.authUser || !state.isAdmin) {
+    setAdminFeedback('Você não possui permissão de administrador.', true);
+    return;
+  }
+  if (adminUiState.isLoading) return;
+  adminUiState.isLoading = true;
+  setAdminFeedback('Carregando usuários, salas, consumo e logs...', false);
+
+  try {
+    await syncCurrentUserUsage({ force: true }).catch(() => {});
+    const data = await adminFetchDashboardData(state.authUser);
+    adminUiState.users = data.users || [];
+    adminUiState.rooms = data.rooms || [];
+    adminUiState.usageSummary = data.usageSummary || null;
+    updateAdminStatsBar();
+    renderAdminUsageMonitor();
+    populateAdminLogUserSelect();
+    renderAdminUsersList();
+    renderAdminRoomsList();
+    await renderAdminLogsList({ fetchRemote: false });
+    setAdminFeedback('');
+  } catch (err) {
+    setAdminFeedback(err?.message || 'Erro ao carregar Painel Administrativo.', true);
+  } finally {
+    adminUiState.isLoading = false;
+  }
+}
+
+function openAdminPanelModal() {
+  if (!state.authUser || !state.isAdmin) {
+    showLayoutNotification('❌ Acesso restrito a contas registradas como Administrador.');
+    return;
+  }
+  const modal = document.getElementById('admin-panel-modal');
+  if (!modal) return;
+  switchAdminTab(adminUiState.activeTab || 'users');
+  modal.classList.remove('hidden');
+  refreshAdminDashboard();
+}
+
+function setupAdminPanelUI() {
+  const btnOpen = document.getElementById('btn-user-home-admin');
+  const modal = document.getElementById('admin-panel-modal');
+  const btnClose = document.getElementById('btn-close-admin-panel');
+  const btnRefresh = document.getElementById('btn-admin-refresh');
+  const userSearch = document.getElementById('input-admin-user-search');
+  const userFilter = document.getElementById('select-admin-user-filter');
+  const roomSearch = document.getElementById('input-admin-room-search');
+  const logUserSelect = document.getElementById('select-admin-log-user');
+  const logLevelSelect = document.getElementById('select-admin-log-level');
+  const btnClearLogs = document.getElementById('btn-admin-clear-user-logs');
+  const usersList = document.getElementById('admin-users-list');
+  const roomsList = document.getElementById('admin-rooms-list');
+
+  const confirmModal = document.getElementById('confirm-admin-action-modal');
+  const btnConfirmAction = document.getElementById('btn-confirm-admin-action');
+  const btnCancelAction = document.getElementById('btn-cancel-admin-action');
+
+  if (btnOpen) btnOpen.addEventListener('click', openAdminPanelModal);
+  if (btnClose) btnClose.addEventListener('click', closeAdminPanelModal);
+  if (modal) bindBackdropClose(modal, closeAdminPanelModal);
+  if (btnRefresh) btnRefresh.addEventListener('click', () => refreshAdminDashboard());
+
+  const alertsListEl = document.getElementById('admin-usage-alerts-list');
+  if (alertsListEl) {
+    alertsListEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-dismiss-alert-id]');
+      if (!btn || !state.authUser) return;
+      const alertId = btn.getAttribute('data-dismiss-alert-id');
+      if (!alertId) return;
+      btn.disabled = true;
+      const ok = await adminDismissUsageAlert(state.authUser, alertId).catch(() => false);
+      if (ok && adminUiState.usageSummary && Array.isArray(adminUiState.usageSummary.alerts)) {
+        adminUiState.usageSummary.alerts = adminUiState.usageSummary.alerts.filter(a => a.id !== alertId);
+        renderAdminUsageMonitor();
+      } else {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  document.querySelectorAll('.admin-tab-btn[data-admin-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchAdminTab(btn.dataset.adminTab));
+  });
+
+  if (userSearch) userSearch.addEventListener('input', renderAdminUsersList);
+  if (userFilter) userFilter.addEventListener('change', renderAdminUsersList);
+  if (roomSearch) roomSearch.addEventListener('input', renderAdminRoomsList);
+  if (logUserSelect) {
+    logUserSelect.addEventListener('change', () => {
+      adminUiState.selectedLogUid = logUserSelect.value;
+      renderAdminLogsList({ fetchRemote: true });
+    });
+  }
+  if (logLevelSelect) {
+    logLevelSelect.addEventListener('change', () => renderAdminLogsList({ fetchRemote: false }));
+  }
+
+  if (btnClearLogs) {
+    btnClearLogs.addEventListener('click', () => {
+      const uid = adminUiState.selectedLogUid;
+      const target = adminUiState.users.find(u => u.uid === uid);
+      if (!target) {
+        setAdminFeedback('Selecione um usuário antes de limpar os logs.', true);
+        return;
+      }
+      openConfirmAdminActionModal({
+        title: 'Limpar Logs do Usuário',
+        description: `Deseja apagar os últimos logs salvos de ${target.nickname || target.username || target.uid}?`,
+        confirmLabel: 'Limpar Logs',
+        danger: false,
+        onConfirm: async () => {
+          await adminClearUserLogs(state.authUser, target.uid);
+          setAdminFeedback(`Logs de ${target.nickname || target.uid} apagados.`);
+          await refreshAdminDashboard();
+        }
+      });
+    });
+  }
+
+  if (usersList) {
+    usersList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-admin-action]');
+      if (!btn) return;
+      const uid = btn.dataset.uid;
+      const action = btn.dataset.adminAction;
+      const target = adminUiState.users.find(u => u.uid === uid);
+      if (!target) return;
+
+      if (action === 'logs') {
+        adminUiState.selectedLogUid = target.uid;
+        const sel = document.getElementById('select-admin-log-user');
+        if (sel) sel.value = target.uid;
+        switchAdminTab('logs');
+        renderAdminLogsList({ fetchRemote: true });
+      } else if (action === 'reset') {
+        openConfirmAdminActionModal({
+          title: 'Resetar Conta',
+          description: `Isso vai limpar o @usuário fixo, salas salvas, amigos e logs de ${target.nickname || target.uid}. Se estiver online, ele precisará escolher um novo @usuário.`,
+          confirmLabel: 'Resetar Conta',
+          danger: true,
+          onConfirm: async () => {
+            await adminResetUserAccount(state.authUser, target);
+            setAdminFeedback(`Conta de ${target.nickname || target.uid} resetada com sucesso.`);
+            await refreshAdminDashboard();
+          }
+        });
+      } else if (action === 'toggle-admin') {
+        const makeAdmin = !target.isAdmin;
+        openConfirmAdminActionModal({
+          title: makeAdmin ? 'Promover a Administrador' : 'Remover Administrador',
+          description: makeAdmin
+            ? `Conceder acesso completo ao Painel Administrativo para ${target.nickname || target.username || target.uid}?`
+            : `Revogar as permissões de administrador de ${target.nickname || target.username || target.uid}?`,
+          confirmLabel: makeAdmin ? 'Promover a Admin' : 'Remover Admin',
+          danger: !makeAdmin,
+          onConfirm: async () => {
+            await adminSetUserAdminRole(state.authUser, target, makeAdmin);
+            setAdminFeedback(makeAdmin ? 'Usuário promovido a administrador.' : 'Permissão de administrador removida.');
+            await refreshAdminDashboard();
+          }
+        });
+      } else if (action === 'delete') {
+        openConfirmAdminActionModal({
+          title: 'Excluir e Bloquear Conta',
+          description: `Isso excluirá os dados da conta de ${target.nickname || target.username || target.uid}, liberará o @usuário e desconectará/bloqueará imediatamente o acesso dela ao app.`,
+          confirmLabel: 'Excluir Conta',
+          withReason: true,
+          danger: true,
+          onConfirm: async (reason) => {
+            await adminDeleteUserAccount(state.authUser, target, reason);
+            setAdminFeedback(`Conta de ${target.nickname || target.uid} excluída e bloqueada.`);
+            await refreshAdminDashboard();
+          }
+        });
+      }
+    });
+  }
+
+  if (roomsList) {
+    roomsList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-admin-action]');
+      if (!btn) return;
+      const action = btn.dataset.adminAction;
+      const roomId = btn.dataset.roomId;
+      const room = adminUiState.rooms.find(r => r.roomId === roomId);
+      if (!room) return;
+
+      if (action === 'join-room') {
+        closeAdminPanelModal();
+        startCall(room.roomId, {
+          isPrivate: !!room.isPrivate,
+          isPermanent: !!room.isPermanent,
+          roomName: room.name || room.roomId,
+          ownerClientId: room.ownerClientId || null
+        });
+      } else if (action === 'delete-room') {
+        openConfirmAdminActionModal({
+          title: 'Apagar Sala',
+          description: `Deseja apagar a sala "${room.name || room.roomId}" (${room.roomId}) do servidor?`,
+          confirmLabel: 'Apagar Sala',
+          danger: true,
+          onConfirm: async () => {
+            await adminDeleteRoom(state.authUser, room.roomId);
+            setAdminFeedback(`Sala ${room.roomId} apagada.`);
+            await refreshAdminDashboard();
+          }
+        });
+      } else if (action === 'kick-peer') {
+        const peerId = btn.dataset.peerId;
+        const peer = (room.peers || []).find(p => p.peerId === peerId);
+        if (!peer) return;
+        const peerIsOwner = !!(room.isPermanent && ((peer.accountUid && room.ownerUid && peer.accountUid === room.ownerUid) || (peer.clientOwnerId && room.ownerClientId && peer.clientOwnerId === room.ownerClientId)));
+        if (peerIsOwner) {
+          setAdminFeedback('O dono de uma sala permanente nunca pode ser expulso dela.', true);
+          return;
+        }
+        openConfirmAdminActionModal({
+          title: 'Expulsar da Chamada',
+          description: `Expulsar ${peer.name || 'participante'} da sala "${room.name || room.roomId}"?`,
+          confirmLabel: 'Expulsar',
+          danger: true,
+          onConfirm: async () => {
+            await sendRoomKickToRtdb(
+              room.roomId,
+              {
+                targetPeerId: peer.peerId,
+                targetAccountUid: peer.accountUid || null,
+                targetClientOwnerId: peer.clientOwnerId || null,
+                targetName: peer.name || 'Participante',
+                kickedByUid: state.authUser?.uid || null,
+                kickedByName: state.userName || state.accountUsername || 'Administração',
+                kickedByRole: 'admin'
+              },
+              { removePeerNode: true }
+            );
+            setAdminFeedback(`${peer.name || 'Participante'} expulso da sala ${room.roomId}.`);
+            await refreshAdminDashboard();
+          }
+        });
+      }
+    });
+  }
+
+  if (confirmModal) bindBackdropClose(confirmModal, closeConfirmAdminActionModal);
+  if (btnCancelAction) btnCancelAction.addEventListener('click', closeConfirmAdminActionModal);
+  if (btnConfirmAction) {
+    btnConfirmAction.addEventListener('click', async () => {
+      const fn = adminUiState.pendingConfirmAction;
+      if (typeof fn !== 'function') {
+        closeConfirmAdminActionModal();
+        return;
+      }
+      const reason = document.getElementById('input-admin-action-reason')?.value?.trim() || '';
+      btnConfirmAction.disabled = true;
+      try {
+        await fn(reason);
+        closeConfirmAdminActionModal();
+      } catch (err) {
+        closeConfirmAdminActionModal();
+        setAdminFeedback(err?.message || 'Erro ao executar ação administrativa.', true);
+      } finally {
+        btnConfirmAction.disabled = false;
+      }
+    });
+  }
+}
+
 

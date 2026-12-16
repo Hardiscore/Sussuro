@@ -6,41 +6,41 @@
  *  - Sussurro: o observador marca um ou mais jogadores para ouvirem só a voz dele.
  */
 
-import { ref, set, onChildAdded } from './firebase-config.js';
+import { ref, set, onChildAdded, queryLast } from './firebase-config.js';
 
 const CSS = `
-#chat-tabs { display: none; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--border-subtle, #3f4147); background: var(--bg-sidebar, #2b2d31); }
+#chat-tabs { display: none; gap: 4px; padding: 6px 8px; border-bottom: 1px solid rgba(56, 189, 248, 0.16); background: rgba(11, 13, 18, 0.72); }
 html.observer-mode #chat-tabs { display: flex; }
 #chat-tabs button { flex: 1; background: none; border: 1px solid transparent; border-radius: 8px; padding: 5px 8px;
-  color: var(--text-muted, #949ba4); font-size: 12px; font-weight: 600; cursor: pointer; }
-#chat-tabs button.active { background: var(--bg-card, #313338); color: var(--text-bright, #fff); border-color: var(--border-subtle, #3f4147); }
+  color: var(--text-muted, #94a3b8); font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.14s ease; }
+#chat-tabs button.active { background: rgba(56, 189, 248, 0.14); color: var(--text-bright, #fff); border-color: rgba(56, 189, 248, 0.35); }
 #observer-chat-unread { display: inline-block; margin-left: 6px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
-  background: #ed4245; color: #fff; font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; box-sizing: border-box; }
+  background: #ed4245; color: #fff; font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; box-sizing: border-box; font-variant-numeric: tabular-nums; }
 #observer-chat-unread.hidden, #observer-chat-dot.hidden { display: none; }
 #observer-chat-dot { position: absolute; bottom: -3px; right: -3px; width: 10px; height: 10px; border-radius: 50%;
-  background: var(--accent-blurple, #5865f2); border: 2px solid var(--bg-app, #1e1f22); }
+  background: #38bdf8; border: 2px solid var(--bg-app, #0d0f14); }
 #observer-chat-view { display: none; flex: 1; min-height: 0; flex-direction: column; }
 #chat-panel.obs-tab #observer-chat-view { display: flex; }
 #chat-panel.obs-tab #chat-messages { display: none; }
-#observer-whisper-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border-subtle, #3f4147); font-size: 12px; color: var(--text-muted, #949ba4); }
+#observer-whisper-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid rgba(56, 189, 248, 0.14); font-size: 12px; color: var(--text-muted, #94a3b8); }
 #observer-whisper-list { display: flex; flex-wrap: wrap; gap: 6px; }
-#observer-whisper-list label { display: flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 9999px; background: var(--bg-card, #313338); color: var(--text-normal, #dbdee1); cursor: pointer; }
-#observer-chat-people { padding: 6px 12px; border-bottom: 1px solid var(--border-subtle, #3f4147); font-size: 12px;
-  color: var(--text-muted, #949ba4); display: flex; flex-wrap: wrap; gap: 6px; }
-#observer-chat-people .ochat-person { padding: 2px 8px; border-radius: 9999px; background: var(--bg-card, #313338);
-  color: var(--text-normal, #dbdee1); border: 1px solid transparent; }
+#observer-whisper-list label { display: flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 9999px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08); color: var(--text-normal, #cbd5e1); cursor: pointer; }
+#observer-chat-people { padding: 6px 12px; border-bottom: 1px solid rgba(56, 189, 248, 0.14); font-size: 12px;
+  color: var(--text-muted, #94a3b8); display: flex; flex-wrap: wrap; gap: 6px; }
+#observer-chat-people .ochat-person { padding: 2px 8px; border-radius: 9999px; background: rgba(255, 255, 255, 0.05);
+  color: var(--text-normal, #cbd5e1); border: 1px solid rgba(255, 255, 255, 0.08); }
 #observer-chat-people .ochat-person.speaking { border-color: var(--accent-green, #23a55a); }
 #observer-chat-messages { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
-#observer-chat-messages .ochat-empty { color: var(--text-muted, #949ba4); font-size: 12px; text-align: center; margin-top: 12px; }
-#observer-chat-messages .ochat-meta { font-size: 11px; color: var(--text-muted, #949ba4); }
-#observer-chat-messages .ochat-meta b { color: var(--text-normal, #dbdee1); }
+#observer-chat-messages .ochat-empty { color: var(--text-muted, #94a3b8); font-size: 12px; text-align: center; margin-top: 12px; }
+#observer-chat-messages .ochat-meta { font-size: 11px; color: var(--text-muted, #94a3b8); }
+#observer-chat-messages .ochat-meta b { color: var(--text-normal, #cbd5e1); }
 #observer-chat-messages .mine .ochat-meta b { color: var(--accent-gold, #f0b232); }
-#observer-chat-messages .ochat-text { color: var(--text-normal, #dbdee1); white-space: pre-wrap; word-break: break-word; }
-#observer-chat-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border-subtle, #3f4147); }
-#observer-chat-input { flex: 1; min-width: 0; background: var(--bg-input, #1e1f22); color: var(--text-bright, #fff);
-  border: 1px solid var(--border-subtle, #3f4147); border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none; }
-#observer-chat-input:focus { border-color: var(--border-focus, #5865f2); }
-#observer-chat-form button { background: var(--accent-blurple, #5865f2); color: #fff; border: 0; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+#observer-chat-messages .ochat-text { color: var(--text-normal, #cbd5e1); white-space: pre-wrap; word-break: break-word; }
+#observer-chat-form { display: flex; gap: 6px; padding: 9px; border-top: 1px solid rgba(56, 189, 248, 0.16); background: rgba(11, 13, 18, 0.72); }
+#observer-chat-input { flex: 1; min-width: 0; background: var(--bg-input, #0d0f14); color: var(--text-bright, #fff);
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; padding: 7px 10px; font-size: 13px; outline: none; }
+#observer-chat-input:focus { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18); }
+#observer-chat-form button { background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%); color: #fff; border: 0; border-radius: 10px; padding: 6px 12px; cursor: pointer; font-weight: 600; }
 `;
 
 const EMPTY_TEXT = 'Só os observadores veem este chat. Os jogadores não ouvem nem leem vocês.';
@@ -229,7 +229,7 @@ export class ObserverChat {
     this.roomId = roomId;
     this.attachedAt = Date.now();
     this.seen.clear();
-    this.unsub = onChildAdded(ref(db, `rooms/${roomId}/observerChat`), (snap) => {
+    this.unsub = onChildAdded(queryLast(ref(db, `rooms/${roomId}/observerChat`), 80), (snap) => {
       const e = snap.val();
       if (!e || this.seen.has(snap.key) || typeof e.text !== 'string') return;
       this.seen.add(snap.key);

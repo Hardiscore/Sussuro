@@ -114,7 +114,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Configurações de Desktop (Bandeja do Sistema e Inicialização com Windows)
   getDesktopSettings: () => ipcRenderer.invoke('get-desktop-settings'),
   setMinimizeToTray: (enabled) => ipcRenderer.send('set-minimize-to-tray', enabled),
-  setOpenAtLogin: (enabled) => ipcRenderer.send('set-open-at-login', enabled),
+  setOpenAtLogin: (enabled) => ipcRenderer.invoke('set-open-at-login', enabled),
   setUnreadBadge: (payload) => ipcRenderer.send('set-unread-badge', payload),
   setTrayAudioState: (payload) => ipcRenderer.send('set-tray-audio-state', payload),
   trayMenuAction: (action) => ipcRenderer.send('tray-menu-action', action),
@@ -124,6 +124,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('app-invite-join', handler);
     return () => ipcRenderer.removeListener('app-invite-join', handler);
   },
-  getCustomAssets: () => ipcRenderer.invoke('get-custom-assets')
+  getCustomAssets: () => ipcRenderer.invoke('get-custom-assets'),
+  startDesktopGoogleAuth: () => ipcRenderer.invoke('start-desktop-google-auth'),
+  showPresenceOverlay: (payload) => ipcRenderer.send('show-presence-overlay', payload),
+  clearPresenceOverlay: () => ipcRenderer.send('clear-presence-overlay')
 });
 

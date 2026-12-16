@@ -1,0 +1,121 @@
+{
+  "rules": {
+    "admins": {
+      ".read": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+      ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+        ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+      }
+    },
+    "usernames": {
+      ".read": true,
+      "$handle": {
+        ".write": "auth != null && (!data.exists() || data.child('uid').val() === auth.uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+      }
+    },
+    "users": {
+      ".read": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+        ".write": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+        "profile": {
+          ".read": "auth != null"
+        },
+        "presence": {
+          ".read": "auth != null"
+        },
+        "logs": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+        }
+      }
+    },
+    "moderation": {
+      ".read": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+      ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+      "bans": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+        }
+      },
+      "commands": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+        }
+      },
+      "usageAlerts": {
+        "$alertId": {
+          ".read": "auth != null && ($alertId.beginsWith(auth.uid) || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && ($alertId.beginsWith(auth.uid) || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+        }
+      }
+    },
+    "social": {
+      "requests": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          "$fromUid": {
+            ".write": "auth != null && (auth.uid === $uid || auth.uid === $fromUid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+          }
+        }
+      },
+      "acceptances": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          "$fromUid": {
+            ".write": "auth != null && (auth.uid === $uid || auth.uid === $fromUid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+          }
+        }
+      },
+      "removals": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          "$fromUid": {
+            ".write": "auth != null && (auth.uid === $uid || auth.uid === $fromUid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+          }
+        }
+      },
+      "dmAlerts": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          "$fromUid": {
+            ".write": "auth != null && (auth.uid === $uid || auth.uid === $fromUid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+          }
+        }
+      },
+      "invites": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.token.admin === true || root.child('admins').child(auth.uid).exists())",
+          ".write": "auth != null"
+        }
+      },
+      "dms": {
+        "$threadId": {
+          ".read": "auth != null && $threadId.contains(auth.uid)",
+          ".write": "auth != null && $threadId.contains(auth.uid)"
+        }
+      }
+    },
+    "rooms": {
+      ".read": true,
+      "$roomId": {
+        ".read": true,
+        ".write": true,
+        "meta": {
+          "moderators": {
+            "$modUid": {
+              ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists() || root.child('rooms').child($roomId).child('meta').child('ownerUid').val() === auth.uid || !root.child('rooms').child($roomId).child('meta').child('ownerUid').exists())"
+            }
+          }
+        }
+      }
+    }
+  }
+}
