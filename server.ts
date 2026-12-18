@@ -272,7 +272,7 @@ async function startServer() {
         if (data && data.version) return String(data.version).trim();
       }
     } catch (e) {}
-    return "2.0.1";
+    return "2.0.2";
   }
 
   // API de Saúde e Versão (Usada pelo Auto-Updater do PWA)

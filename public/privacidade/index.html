@@ -123,80 +123,98 @@
         <img src="/pwa-192x192.png" alt="Logo Sussurro RPG" />
         <div>
           <h1>Política de Privacidade</h1>
-          <small>Sussurro RPG — Última atualização: 24 de novembro de 2026</small>
+          <small>Sussurro RPG — Última atualização: 17 de dezembro de 2026</small>
         </div>
       </div>
       <a class="back-btn" href="/">Voltar ao Sussurro RPG</a>
     </header>
 
     <section class="card">
-      <span class="badge">Comunicação P2P sem gravação em servidor</span>
+      <span class="badge">Comunicação P2P sem gravação de áudio ou vídeo</span>
       <h2>1. Visão Geral</h2>
       <p>
         O aplicativo <strong>Sussurro RPG</strong> (disponível para Windows / Microsoft Store, Desktop e Web em
         <a href="https://sussurro-rpg.web.app">https://sussurro-rpg.web.app</a>), desenvolvido por <strong>Hardiscore</strong>,
-        respeita a sua privacidade. Não exigimos criação de conta, senha ou cadastro de dados pessoais sensíveis, nem exibimos anúncios ou vendemos informações a terceiros.
+        respeita a sua privacidade. Você pode usar o aplicativo livremente no modo <strong>Entrar sem conta (visitante local)</strong> ou optar por criar uma <strong>conta opcional</strong> (com e-mail/senha ou <strong>Entrar com Google</strong>) para sincronizar seu perfil, salas e amigos. Não exibimos anúncios nem vendemos informações a terceiros.
       </p>
     </section>
 
     <section class="card">
-      <h2>2. Permissões e Dados Utilizados</h2>
+      <h2>2. Contas Opcionais, Perfil e Recursos Sociais</h2>
+      <p>
+        Os dados abaixo são coletados apenas quando você opta por criar ou acessar uma conta no Sussurro RPG:
+      </p>
       <ul>
         <li>
-          <strong>Microfone:</strong> utilizado exclusivamente quando você entra em uma sala de voz para capturar e transmitir a sua fala em tempo real aos participantes conectados, incluindo recursos locais de redução de ruído e Push-to-Talk.
+          <strong>Autenticação e Perfil:</strong> endereço de e-mail (ou informações básicas de login fornecidas pelo Google Authentication), nome de exibição, identificador único (<code>@usuário</code>) e avatar configurados por você.
+        </li>
+        <li>
+          <strong>Salas Salvas e Permanentes:</strong> títulos, códigos e lista de salas recentes/permanentes associadas à sua conta para facilitar o reingresso em suas mesas.
+        </li>
+        <li>
+          <strong>Amigos e Mensagens Diretas (DM):</strong> lista de amizades, solicitações enviadas/recebidas e mensagens diretas trocadas com outros usuários autenticados dentro do aplicativo.
+        </li>
+        <li>
+          <strong>Modo Visitante:</strong> caso opte por entrar sem conta, nenhum dado pessoal ou histórico social é vinculado a um perfil em nuvem — apenas seu apelido temporário é exibido aos participantes da sala atual.
+        </li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>3. Permissões do Dispositivo e Processamento Local</h2>
+      <ul>
+        <li>
+          <strong>Microfone:</strong> utilizado exclusivamente quando você entra em uma sala de voz para capturar e transmitir a sua fala em tempo real. Inclui processamento <strong>100% local</strong> no dispositivo (como supressão neural de ruído RNNoise, calibragem de ganho e Push-to-Talk).
         </li>
         <li>
           <strong>Câmera (Webcam):</strong> utilizada apenas quando você opta por ativar o vídeo ou testar a pré-visualização no lobby, incluindo aplicação local de filtros e avatares visuais no seu dispositivo.
         </li>
         <li>
-          <strong>Captura de Tela e Áudio do Sistema/Aplicativo:</strong> utilizada exclusivamente mediante sua ação explícita ao clicar em compartilhar tela ou janela dentro de uma chamada.
+          <strong>Captura de Tela e Áudio do Sistema/Aplicativo:</strong> utilizada exclusivamente mediante sua ação explícita ao iniciar um compartilhamento de tela ou janela dentro de uma chamada.
         </li>
         <li>
-          <strong>Identificação na Sala:</strong> o apelido, papel na mesa (Jogador, Mestre ou Observador) e avatar escolhidos por você são exibidos aos demais participantes da mesma sala.
+          <strong>Atalhos Globais em 2º Plano (Desktop Windows):</strong> quando configurados por você para Push-to-Talk ou silenciamento rápido durante jogos, os eventos de tecla ou botão de mouse são processados apenas localmente na memória e nunca são gravados ou enviados a servidores.
         </li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>3. Transmissão de Áudio, Vídeo e Sinalização</h2>
+      <h2>4. Transmissão P2P, Sinalização e Logs Técnicos</h2>
       <p>
-        As chamadas de voz, vídeo e compartilhamento de tela utilizam a tecnologia <strong>WebRTC ponto a ponto (P2P)</strong> diretamente entre os participantes da sala.
-        <strong>O Sussurro RPG não grava, armazena ou monitora áudio, vídeo ou imagens de tela em servidores próprios.</strong>
+        As chamadas de voz, vídeo e compartilhamento de tela utilizam tecnologia <strong>WebRTC ponto a ponto (P2P)</strong> diretamente entre os participantes da sala.
+        <strong>O Sussurro RPG não grava, armazena ou monitora áudio, vídeo ou capturas de tela em servidor.</strong>
       </p>
       <p>
-        Para que os dispositivos consigam se encontrar na rede e trocar mensagens rápidas durante a sessão, o aplicativo utiliza:
+        Para funcionamento das chamadas, contas e diagnóstico de estabilidade, o aplicativo utiliza:
       </p>
       <ul>
-        <li><strong>Google Firebase Realtime Database:</strong> armazena temporariamente apenas os metadados técnicos da sala ativa (sinais WebRTC SDP/ICE, lista de presença da chamada, chat temporário e rolagens de dados), sendo removidos automaticamente ao encerrar ou sair da sala.</li>
+        <li><strong>Google Firebase (Authentication &amp; Realtime Database):</strong> gerencia autenticação opcional de contas, amizades/DMs, salas salvas e sinalização temporária da chamada ativa (sinais WebRTC SDP/ICE, presença, chat da sala e rolagens de dados).</li>
+        <li><strong>Logs técnicos de erro e diagnóstico:</strong> em caso de falha inesperada no aplicativo, podem ser registrados detalhes técnicos mínimos de diagnóstico (como mensagem/pilha do erro, versão do app, plataforma e identificador da sala em que ocorreu a falha) para correção de bugs. Nenhum áudio, vídeo ou conteúdo de conversa privada é incluído nesses registros.</li>
         <li><strong>Servidores STUN públicos (Google):</strong> auxiliam na descoberta do endereço de rede público (IP) necessário para estabelecer a conexão WebRTC entre os participantes.</li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>4. Armazenamento Local no Dispositivo</h2>
+      <h2>5. Armazenamento Local no Dispositivo</h2>
       <p>
-        Preferências de uso — como apelido escolhido, dispositivos de áudio e vídeo padrão, configurações de ruído, atalhos de teclado e avatar local — ficam salvas apenas no armazenamento local do seu próprio aplicativo/navegador (<code>localStorage</code>) e podem ser apagadas a qualquer momento limpando os dados do aplicativo.
+        Preferências de uso — como apelido de visitante, dispositivos de áudio e vídeo padrão, nível do supressor de ruído, atalhos de teclado e ajustes visuais — ficam salvas no armazenamento local do aplicativo/navegador (<code>localStorage</code>) e podem ser apagadas a qualquer momento limpando os dados do aplicativo.
       </p>
     </section>
 
     <section class="card">
-      <h2>5. Compartilhamento com Terceiros</h2>
+      <h2>6. Compartilhamento com Terceiros</h2>
       <p>
-        Não vendemos, alugamos ou compartilhamos dados de usuários com corretores de dados, redes de anúncios ou terceiros para fins comerciais. O tráfego de sinalização ocorre exclusivamente por infraestrutura de rede (Firebase / Google STUN ou servidor TURN configurado pelo próprio usuário) estritamente necessária para conectar a chamada.
+        Não vendemos, alugamos ou compartilhamos dados de usuários com corretores de dados, redes de anúncios ou terceiros para fins comerciais. A infraestrutura externa utilizada limita-se estritamente ao funcionamento técnico do serviço (Google Firebase para contas/sinalização em tempo real e servidores STUN, ou servidor TURN configurado pelo próprio usuário para chamadas WebRTC).
       </p>
     </section>
 
     <section class="card">
-      <h2>6. Segurança e Privacidade de Menores</h2>
+      <h2>7. Privacidade de Menores, Exclusão de Dados e Contato</h2>
       <p>
-        Como o Sussurro RPG oferece comunicação aberta por voz, vídeo e texto em salas criadas pelos próprios usuários, recomendamos que menores de idade utilizem o aplicativo sob supervisão de responsáveis e apenas em salas privadas com pessoas conhecidas.
+        Como o Sussurro RPG oferece comunicação por voz, vídeo e texto em salas criadas pelos próprios usuários, recomendamos que menores de idade utilizem o aplicativo sob supervisão de responsáveis e apenas em salas privadas com pessoas conhecidas.
       </p>
-    </section>
-
-    <section class="card">
-      <h2>7. Contato e Solicitações</h2>
       <p>
-        Em caso de dúvidas sobre esta Política de Privacidade ou solicitações relacionadas aos seus dados, entre em contato pelo e-mail:
+        Você pode solicitar a exclusão da sua conta e dos dados associados (<code>@usuário</code>, salas salvas, amizades e histórico) ou tirar dúvidas sobre esta Política de Privacidade pelo e-mail
         <a href="mailto:sus.sussurro@gmail.com">sus.sussurro@gmail.com</a> ou pelo repositório oficial em
         <a href="https://github.com/Hardiscore/Sussuro" target="_blank" rel="noopener noreferrer">github.com/Hardiscore/Sussuro</a>.
       </p>

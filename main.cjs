@@ -99,6 +99,7 @@ let powerSaveBlockerId = null;
 let presenceOverlayWindow = null;
 let presenceOverlayReadyPromise = null;
 let presenceOverlayHideTimer = null;
+let activeDesktopAuthServer = null;
 
 
 // Suporte a Atualização Automática via GitHub Releases (electron-updater)
@@ -1096,6 +1097,15 @@ if (gotSingleInstanceLock) {
         sendToRenderer('app-update-error', { message: err.message, logPath: getUpdaterLogPath() });
       });
 
+      try {
+        const electronAutoUpdater = require('electron').autoUpdater;
+        if (electronAutoUpdater && typeof electronAutoUpdater.on === 'function') {
+          electronAutoUpdater.on('before-quit-for-update', () => {
+            cleanupResourcesBeforeQuit(true);
+          });
+        }
+      } catch (e) {}
+
       // Aguarda o HTML carregar antes de checar atualizações para não perder eventos IPC
       if (mainWindow) {
         mainWindow.webContents.once('did-finish-load', () => {
@@ -1127,13 +1137,66 @@ if (gotSingleInstanceLock) {
   });
 }
 
-app.on('before-quit', () => {
+function cleanupResourcesBeforeQuit(destroyAllWindows = false) {
   isQuitting = true;
-  destroyTrayMenuWindow();
+  minimizeToTray = false;
+  try { destroyTrayMenuWindow(); } catch (e) {}
+  try { destroyPresenceOverlayWindow(); } catch (e) {}
   if (tray) {
     try { tray.destroy(); } catch (e) {}
     tray = null;
   }
+  try { unregisterActiveHotkey(); } catch (e) {}
+  try { globalShortcut.unregisterAll(); } catch (e) {}
+  if (instancePipeServer) {
+    try { instancePipeServer.close(); } catch (e) {}
+    instancePipeServer = null;
+  }
+  if (activeDesktopAuthServer) {
+    try { activeDesktopAuthServer.close(); } catch (e) {}
+    activeDesktopAuthServer = null;
+  }
+  if (typeof stopAppAudioCapture === 'function') {
+    try { stopAppAudioCapture(); } catch (e) {}
+  }
+  if (powerSaveBlockerId !== null) {
+    try {
+      if (powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+        powerSaveBlocker.stop(powerSaveBlockerId);
+      }
+    } catch (e) {}
+    powerSaveBlockerId = null;
+  }
+  if (uIOhook && uIOhookStarted) {
+    try {
+      uIOhook.stop();
+      uIOhookStarted = false;
+      console.log('[uIOhook] Hook global de teclado e mouse encerrado com sucesso.');
+    } catch (err) {
+      console.warn('[uIOhook] Erro ao encerrar uIOhook:', err);
+    }
+  }
+  if (destroyAllWindows) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.removeAllListeners('close');
+        mainWindow.destroy();
+      } catch (e) {}
+      mainWindow = null;
+    }
+    try {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (win && !win.isDestroyed()) {
+          win.removeAllListeners('close');
+          win.destroy();
+        }
+      }
+    } catch (e) {}
+  }
+}
+
+app.on('before-quit', () => {
+  cleanupResourcesBeforeQuit(false);
 });
 
 app.on('window-all-closed', () => {
@@ -1245,10 +1308,14 @@ ipcMain.on('restart-and-install-update', (_event, opts = {}) => {
     if (reopenInTray) {
       writeStoreUpdaterState({ reopenInTray: true, reopenInTrayAt: Date.now() });
     }
-    console.log('[AutoUpdater] Executando quitAndInstall(true, true) modo silencioso...');
+    console.log('[AutoUpdater] Encerrando recursos e executando quitAndInstall(true, true)...');
+    cleanupResourcesBeforeQuit(true);
     // isSilent: true (não exibe janela feia/quadrada do Windows, atualiza silenciosamente)
     // isForceRunAfter: true (reabre o app automaticamente logo após atualizar)
     autoUpdater.quitAndInstall(true, true);
+    setTimeout(() => {
+      try { app.exit(0); } catch (e) {}
+    }, 350);
   }
 });
 
@@ -1689,7 +1756,6 @@ ipcMain.on('open-external', (event, url) => {
 });
 
 // Ponte segura via loopback local (127.0.0.1) para Login Google no app Desktop empacotado (file://)
-let activeDesktopAuthServer = null;
 ipcMain.handle('start-desktop-google-auth', async () => {
   if (activeDesktopAuthServer) {
     try { activeDesktopAuthServer.close(); } catch (e) {}
@@ -2714,29 +2780,5 @@ ipcMain.on('unregister-global-hotkey', () => {
 });
 
 app.on('will-quit', () => {
-  destroyTrayMenuWindow();
-  destroyPresenceOverlayWindow();
-  unregisterActiveHotkey();
-  globalShortcut.unregisterAll();
-  if (instancePipeServer) {
-    try { instancePipeServer.close(); } catch (e) {}
-    instancePipeServer = null;
-  }
-  if (powerSaveBlockerId !== null) {
-    try {
-      if (powerSaveBlocker.isStarted(powerSaveBlockerId)) {
-        powerSaveBlocker.stop(powerSaveBlockerId);
-      }
-    } catch (e) {}
-    powerSaveBlockerId = null;
-  }
-  if (uIOhook && uIOhookStarted) {
-    try {
-      uIOhook.stop();
-      uIOhookStarted = false;
-      console.log('[uIOhook] Hook global de teclado e mouse encerrado com sucesso.');
-    } catch (err) {
-      console.warn('[uIOhook] Erro ao encerrar uIOhook:', err);
-    }
-  }
+  cleanupResourcesBeforeQuit(false);
 });

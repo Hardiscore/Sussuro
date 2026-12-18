@@ -478,7 +478,7 @@ export class TavernWebRTC {
     this._rnnoiseAttachToken = 0;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.0.1';
+    this.appVersion = options.appVersion || '2.0.2';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
