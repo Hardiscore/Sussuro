@@ -66,7 +66,7 @@
           <img class="welcome-logo" src="/pwa-512x512.png" alt="Sussurro RPG" width="112" height="112" loading="lazy" />
         </div>
         <div class="welcome-heading-group">
-          <span class="update-ready-tag">v2.0.0</span>
+          <span class="update-ready-tag">v2.0.1</span>
           <h1 class="welcome-title">Sussurros de uma mesa de RPG</h1>
           <p class="welcome-subtitle">Chamadas de voz e vídeo em baixa latência com ferramentas integradas para suas sessões.</p>
         </div>
@@ -93,7 +93,11 @@
       try {
         var html = document.documentElement;
         var isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
-        var hasInviteParam = /(?:^|[?&])(sala|desktop_google_auth)=/.test(window.location.search || '');
+        var searchStr = window.location.search || '';
+        var hasInviteParam = /(?:^|[?&])(sala|desktop_google_auth)=/.test(searchStr);
+        if (/(?:^|[?&])desktop_google_auth=1(?:&|$)/.test(searchStr)) {
+          html.classList.add('desktop-google-auth-only');
+        }
         if (html.classList.contains('is-electron') || isStandalone || hasInviteParam) return;
         html.classList.add('show-welcome');
         // Celular/tablet = navegador móvel ou tela de toque como principal (janela estreita no PC continua "desktop")
@@ -183,7 +187,7 @@
             <div class="pwa-install-banner-info">
               <div class="pwa-install-icon">📲</div>
               <div>
-                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.0.0)</div>
+                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.0.1)</div>
                 <div class="pwa-install-sub">Roda em tela cheia, atualiza sozinho e mantém sua voz ativa em 2º plano. Se o Android exibir aviso do Play Protect, toque em <strong>"Instalar assim mesmo"</strong>.</div>
               </div>
             </div>
@@ -1105,7 +1109,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.0.0</span>
+              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.0.1</span>
             </div>
           </div>
         </div>
@@ -1194,22 +1198,35 @@
 
             <div class="form-group" style="margin-top: 10px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px;">
               <label class="role-option" style="cursor: pointer;">
-                <input type="radio" name="noise-suppression-mode" value="rnnoise" style="accent-color: var(--accent-blurple);" />
-                <span><strong>1:Supressor de ruído</strong></span>
+                <input type="radio" name="noise-suppression-mode" value="rnnoise" checked style="accent-color: var(--accent-blurple);" />
+                <span><strong>1: Supressor Neural (RNNoise IA)</strong> <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">— Remove chuva, trânsito, latidos e ventilador</span></span>
               </label>
 
               <label class="role-option" style="cursor: pointer;">
                 <input type="radio" name="noise-suppression-mode" value="none" style="accent-color: var(--accent-blurple);" />
-                <span><strong>2:Microfone aberto</strong></span>
+                <span><strong>2: Microfone aberto</strong> <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">— Sem filtro (áudio 100% puro)</span></span>
               </label>
 
               <label class="role-option" style="cursor: pointer;">
-                <input type="radio" name="noise-suppression-mode" value="noisegate" checked style="accent-color: var(--accent-blurple);" />
-                <span><strong>3:Portão de ruído (Noise Gate)</strong></span>
+                <input type="radio" name="noise-suppression-mode" value="noisegate" style="accent-color: var(--accent-blurple);" />
+                <span><strong>3: Portão de ruído (Noise Gate)</strong> <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">— Corte simples por volume mínimo</span></span>
               </label>
             </div>
 
-            <div class="form-group" style="margin-bottom: 0;" id="noise-gate-slider-group">
+            <div class="form-group" style="margin-bottom: 0;" id="noise-suppression-aggressiveness-group">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                <label class="form-label" style="margin: 0;" for="slider-noise-aggressiveness">Agressividade do Supressor Neural:</label>
+                <span id="noise-aggressiveness-val" style="font-family: monospace; font-size: 13px; font-weight: 700; color: var(--accent-blurple);">65% • Equilibrado</span>
+              </div>
+              <input type="range" id="slider-noise-aggressiveness" class="tile-volume-slider" min="10" max="100" value="65" step="5" />
+              <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+                <span>10% Suave (preserva sussurros)</span>
+                <span>65% Equilibrado</span>
+                <span>100% Máximo (cães, chuva e rua)</span>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 0; display: none;" id="noise-gate-slider-group">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                 <label class="form-label" style="margin: 0;" for="slider-noise-gate">Sensibilidade do Portão de Ruído (Noise Gate):</label>
                 <span id="noise-gate-threshold-val" style="font-family: monospace; font-size: 13px; font-weight: 700; color: var(--accent-gold);">14</span>
@@ -1685,10 +1702,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.0.0</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.0.1</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v2.0.0</strong>
+                    Versão atual: <strong>v2.0.1</strong>
                   </div>
                 </div>
               </div>
@@ -1859,11 +1876,11 @@
           <div class="version-compare-card">
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Sua versão instalada:</span>
-              <span class="version-badge your-ver" id="mismatch-your-version">v2.0.0</span>
+              <span class="version-badge your-ver" id="mismatch-your-version">v2.0.1</span>
             </div>
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Versão requerida na chamada:</span>
-              <span class="version-badge room-ver" id="mismatch-room-version">v2.0.0</span>
+              <span class="version-badge room-ver" id="mismatch-room-version">v2.0.1</span>
             </div>
           </div>
           <p class="warning-help-text">
@@ -1933,7 +1950,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v2.0.0</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v2.0.1</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -1993,7 +2010,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.0.0</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.0.1</span>
         </div>
 
         <p class="update-ready-desc">
@@ -2490,6 +2507,7 @@
               <option value="error">Erros</option>
               <option value="warn">Avisos</option>
             </select>
+            <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-copy-all-logs" title="Copiar todos os logs filtrados">📋 Copiar Tudo</button>
             <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-clear-user-logs" title="Limpar logs salvos deste usuário">🧹 Limpar</button>
           </div>
           <div class="admin-list" id="admin-logs-list">

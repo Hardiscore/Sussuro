@@ -273,16 +273,25 @@ function createWindow() {
 
   const startHiddenInTray = !pendingDeepLinkInvite && !pendingBringToFront && consumePendingReopenInTray();
 
+  const primaryArea = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
+  const initWidth = Math.max(400, Math.min(448, primaryArea.width - 24));
+  const initHeight = Math.max(340, Math.min(580, primaryArea.height - 24));
+  const initX = Math.round(primaryArea.x + (primaryArea.width - initWidth) / 2);
+  const initY = Math.round(primaryArea.y + (primaryArea.height - initHeight) / 2);
+
   mainWindow = new BrowserWindow({
     title: 'Sussurro - RPG Voice & Video',
     icon: iconPath,
-    width: 1280,
-    height: 800,
-    minWidth: 860,
-    minHeight: 580,
+    x: initX,
+    y: initY,
+    width: initWidth,
+    height: initHeight,
+    minWidth: 400,
+    minHeight: 340,
+    maximizable: false,
     show: !startHiddenInTray,
-    backgroundColor: '#1e1f22', // Discord Dark
-    frame: false, // Permite barra de título customizada estilo Discord
+    backgroundColor: '#0b0d12',
+    frame: false, // Permite barra de título customizada
     titleBarStyle: 'hidden',
     fullscreenable: true,
     webPreferences: {
@@ -1548,12 +1557,114 @@ ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
 // ==========================================
 // Handlers IPC para Controle de Janela
 // ==========================================
+let desktopWindowMode = 'compact'; // 'compact' | 'large-modal' | 'call'
+let savedCallWindowBounds = null;
+let savedCallWindowMaximized = false;
+
+ipcMain.on('set-window-layout', (_event, payload = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const nextMode = ['call', 'large-modal', 'compact'].includes(payload?.mode) ? payload.mode : 'compact';
+  const prevMode = desktopWindowMode;
+
+  try {
+    if (prevMode === 'call' && nextMode !== 'call') {
+      savedCallWindowMaximized = mainWindow.isMaximized();
+      if (savedCallWindowMaximized) {
+        mainWindow.unmaximize();
+      } else {
+        savedCallWindowBounds = mainWindow.getBounds();
+      }
+    } else if (nextMode === 'compact' && mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    }
+
+    const cur = mainWindow.getBounds();
+    const display = screen.getDisplayMatching(cur) || screen.getPrimaryDisplay();
+    const wa = display?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
+
+    if (nextMode === 'call') {
+      mainWindow.setMinimumSize(860, 580);
+      mainWindow.setMaximizable(true);
+      mainWindow.setResizable(true);
+      if (prevMode !== 'call') {
+        if (savedCallWindowBounds) {
+          const w = Math.max(860, Math.min(savedCallWindowBounds.width, wa.width));
+          const h = Math.max(580, Math.min(savedCallWindowBounds.height, wa.height));
+          const x = Math.max(wa.x, Math.min(savedCallWindowBounds.x, wa.x + wa.width - w));
+          const y = Math.max(wa.y, Math.min(savedCallWindowBounds.y, wa.y + wa.height - h));
+          mainWindow.setBounds({ x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) });
+        } else {
+          const w = Math.min(1280, Math.max(860, wa.width - 24));
+          const h = Math.min(800, Math.max(580, wa.height - 24));
+          const x = Math.round(wa.x + (wa.width - w) / 2);
+          const y = Math.round(wa.y + (wa.height - h) / 2);
+          mainWindow.setBounds({ x, y, width: w, height: h });
+        }
+        if (savedCallWindowMaximized && mainWindow.isVisible()) {
+          mainWindow.maximize();
+        }
+      }
+      desktopWindowMode = 'call';
+      return;
+    }
+
+    if (nextMode === 'large-modal') {
+      mainWindow.setMinimumSize(780, 540);
+      mainWindow.setMaximizable(true);
+      mainWindow.setResizable(true);
+      if (prevMode !== 'large-modal') {
+        const w = Math.min(Math.max(780, Math.round(payload?.width || 1120)), wa.width - 24);
+        const h = Math.min(Math.max(540, Math.round(payload?.height || 740)), wa.height - 24);
+        const x = Math.round(wa.x + (wa.width - w) / 2);
+        const y = Math.round(wa.y + (wa.height - h) / 2);
+        mainWindow.setBounds({ x, y, width: w, height: h });
+      }
+      desktopWindowMode = 'large-modal';
+      return;
+    }
+
+    // Modo compacto (Login, Página do Usuário e Modais menores)
+    mainWindow.setMaximizable(false);
+    mainWindow.setMinimumSize(400, 320);
+
+    const targetW = Math.max(400, Math.min(Math.round(Number(payload?.width) || 448), wa.width - 24));
+    const targetH = Math.max(320, Math.min(Math.round(Number(payload?.height) || 420), wa.height - 24));
+
+    let nextX;
+    let nextY;
+    if (prevMode !== 'compact') {
+      nextX = Math.round(wa.x + (wa.width - targetW) / 2);
+      nextY = Math.round(wa.y + (wa.height - targetH) / 2);
+    } else {
+      nextX = Math.round(cur.x + (cur.width - targetW) / 2);
+      nextY = cur.y;
+      if (nextX < wa.x + 8) nextX = wa.x + 8;
+      if (nextX + targetW > wa.x + wa.width - 8) nextX = Math.max(wa.x + 8, wa.x + wa.width - targetW - 8);
+      if (nextY + targetH > wa.y + wa.height - 8) nextY = Math.max(wa.y + 8, wa.y + wa.height - targetH - 8);
+      if (nextY < wa.y + 8) nextY = wa.y + 8;
+    }
+
+    if (
+      prevMode !== 'compact' ||
+      Math.abs(cur.width - targetW) > 1 ||
+      Math.abs(cur.height - targetH) > 1 ||
+      Math.abs(cur.x - nextX) > 1 ||
+      Math.abs(cur.y - nextY) > 1
+    ) {
+      mainWindow.setBounds({ x: Math.round(nextX), y: Math.round(nextY), width: targetW, height: targetH });
+    }
+    desktopWindowMode = 'compact';
+  } catch (err) {
+    console.warn('[WindowLayout] Aviso ao ajustar tamanho da janela:', err?.message || err);
+  }
+});
+
 ipcMain.on('window-minimize', () => {
   if (mainWindow) mainWindow.minimize();
 });
 
 ipcMain.on('window-maximize', () => {
-  if (mainWindow) {
+  if (mainWindow && mainWindow.isMaximizable()) {
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize();
     } else {

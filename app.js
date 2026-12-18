@@ -7,7 +7,7 @@
 
 import { RoomChat } from './chat.js';
 import { ObserverChat } from './observer-chat.js';
-import { TavernWebRTC, getSavedIceServers, saveIceServers, DEFAULT_ICE_SERVERS } from './webrtc.js';
+import { TavernWebRTC, getSavedIceServers, saveIceServers, DEFAULT_ICE_SERVERS, createRnnoiseAudioNode } from './webrtc.js';
 import {
   getStoredFirebaseConfig,
   saveFirebaseConfig,
@@ -92,6 +92,7 @@ const STORAGE_KEYS = {
   MIC_MODE: 'tavern_mic_mode',
   MIC_HOTKEY: 'tavern_mic_hotkey',
   NOISE_SUPPRESSION_MODE: 'tavern_noise_suppression_mode',
+  NOISE_SUPPRESSION_AGGRESSIVENESS: 'tavern_noise_suppression_aggressiveness',
   NOISE_GATE_THRESHOLD: 'tavern_noise_gate_threshold',
   MIC_GAIN: 'tavern_mic_gain',
   LAYOUT_MODE: 'tavern_layout_mode',
@@ -364,7 +365,8 @@ const StorageService = {
       mirrorVideo: this.get(STORAGE_KEYS.MIRROR_VIDEO, 'true') !== 'false',
       micMode: this.get(STORAGE_KEYS.MIC_MODE, 'toggle'),
       micHotkey: this.get(STORAGE_KEYS.MIC_HOTKEY, '='),
-      noiseSuppressionMode: this.get(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, 'noisegate'),
+      noiseSuppressionMode: this.get(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, 'rnnoise'),
+      noiseSuppressionAggressiveness: Math.max(10, Math.min(100, parseInt(this.get(STORAGE_KEYS.NOISE_SUPPRESSION_AGGRESSIVENESS, '65'), 10) || 65)),
       noiseGateThreshold: parseInt(this.get(STORAGE_KEYS.NOISE_GATE_THRESHOLD, '14'), 10) || 14,
       micGain: Math.max(50, Math.min(300, parseInt(this.get(STORAGE_KEYS.MIC_GAIN, '160'), 10) || 160)),
       layoutMode: this.get(STORAGE_KEYS.LAYOUT_MODE, 'movel'),
@@ -437,6 +439,10 @@ const StorageService = {
 
   saveNoiseSuppressionMode(mode) {
     return this.set(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, mode);
+  },
+
+  saveNoiseSuppressionAggressiveness(val) {
+    return this.set(STORAGE_KEYS.NOISE_SUPPRESSION_AGGRESSIVENESS, val);
   },
 
   saveSoundFeedback(enabled) {
@@ -664,7 +670,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.0.1';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -771,6 +777,7 @@ const state = {
   isRecordingHotkey: false,
   // Supressão de Ruído & Noise Gate & Ganho
   noiseSuppressionMode: savedPrefs.noiseSuppressionMode,
+  noiseSuppressionAggressiveness: savedPrefs.noiseSuppressionAggressiveness,
   noiseGateThreshold: savedPrefs.noiseGateThreshold,
   micGain: savedPrefs.micGain,
   // Layouts de tela
@@ -1445,6 +1452,174 @@ function setupElectronTitlebar() {
         }
       }).catch(() => {});
     }
+
+    if (typeof window.electronAPI.setWindowLayout === 'function') {
+      let layoutRafId = null;
+      let lastLayoutSignature = '';
+
+      const measureElementOuterHeight = (el) => {
+        if (!el) return 0;
+        const style = getComputedStyle(el);
+        if (style.display === 'none') return 0;
+        const mt = parseFloat(style.marginTop) || 0;
+        const mb = parseFloat(style.marginBottom) || 0;
+        return el.offsetHeight + mt + mb;
+      };
+
+      const computeIntrinsicLobbyHeight = () => {
+        const card = document.querySelector('#lobby-screen .lobby-card');
+        if (!card) return 540;
+        const cardStyle = getComputedStyle(card);
+        let h = (parseFloat(cardStyle.paddingTop) || 0) + (parseFloat(cardStyle.paddingBottom) || 0);
+        for (const child of card.children) {
+          if (child.classList.contains('lobby-card-glow') || child.classList.contains('hidden')) continue;
+          h += measureElementOuterHeight(child);
+        }
+        return h;
+      };
+
+      const computeIntrinsicUserHomeHeight = () => {
+        const card = document.querySelector('#user-home-screen .user-home-card');
+        if (!card) return 380;
+        const header = card.querySelector('.user-home-header');
+        const nameEditor = card.querySelector('.user-home-name-editor');
+        const body = card.querySelector('.user-home-body');
+        const bottomBar = card.querySelector('.user-home-bottom-bar');
+
+        let h = header ? header.offsetHeight : 0;
+        if (nameEditor && !nameEditor.classList.contains('hidden')) {
+          h += nameEditor.offsetHeight;
+        }
+        if (body) {
+          const bodyStyle = getComputedStyle(body);
+          const bodyPaddingY = (parseFloat(bodyStyle.paddingTop) || 0) + (parseFloat(bodyStyle.paddingBottom) || 0);
+          const gap = parseFloat(bodyStyle.rowGap || bodyStyle.gap) || 10;
+          let visibleSections = 0;
+          let sectionsHeight = 0;
+          for (const sec of body.children) {
+            if (sec.classList.contains('hidden')) continue;
+            const secStyle = getComputedStyle(sec);
+            if (secStyle.display === 'none') continue;
+            sectionsHeight += sec.offsetHeight;
+            visibleSections++;
+          }
+          h += bodyPaddingY + sectionsHeight + (visibleSections > 1 ? gap * (visibleSections - 1) : 0);
+        }
+        h += bottomBar ? bottomBar.offsetHeight : 0;
+        return h;
+      };
+
+      const syncDesktopWindowLayout = () => {
+        layoutRafId = null;
+        const root = document.documentElement;
+        const callScreen = document.getElementById('call-screen');
+        const inCall = !!state.isInCall || (callScreen && !callScreen.classList.contains('hidden'));
+        const settingsOpen = !document.getElementById('settings-modal')?.classList.contains('hidden');
+        const adminOpen = !document.getElementById('admin-panel-modal')?.classList.contains('hidden');
+
+        root.classList.toggle('in-call-mode', inCall);
+
+        if (inCall) {
+          root.classList.remove('desktop-compact-mode', 'desktop-friends-expanded');
+          const sig = 'call';
+          if (sig !== lastLayoutSignature) {
+            lastLayoutSignature = sig;
+            window.electronAPI.setWindowLayout({ mode: 'call' });
+          }
+          return;
+        }
+
+        if (settingsOpen || adminOpen) {
+          root.classList.remove('desktop-compact-mode', 'desktop-friends-expanded');
+          const sig = 'large-modal:1120x740';
+          if (sig !== lastLayoutSignature) {
+            lastLayoutSignature = sig;
+            window.electronAPI.setWindowLayout({ mode: 'large-modal', width: 1120, height: 740 });
+          }
+          return;
+        }
+
+        root.classList.add('desktop-compact-mode');
+
+        const userHomeScreen = document.getElementById('user-home-screen');
+        const isUserHomeVisible = !!(userHomeScreen && !userHomeScreen.classList.contains('hidden'));
+        const friendsExpanded = !!(isUserHomeVisible && state.friendsPanelOpen && StorageService.hasActiveAccount());
+        root.classList.toggle('desktop-friends-expanded', friendsExpanded);
+
+        const titlebarHeight = titlebar ? titlebar.offsetHeight || 32 : 32;
+        const chromeFrameY = titlebarHeight + 2;
+
+        let targetWidth = friendsExpanded ? 838 : 448;
+        const cardIntrinsicHeight = isUserHomeVisible
+          ? computeIntrinsicUserHomeHeight()
+          : computeIntrinsicLobbyHeight();
+
+        let targetHeight = cardIntrinsicHeight + chromeFrameY + (friendsExpanded ? 16 : 0);
+        if (friendsExpanded) {
+          targetHeight = Math.max(targetHeight, 580);
+        }
+
+        const visibleModals = [...document.querySelectorAll('.modal-backdrop:not(.hidden), .modal:not(.hidden)')]
+          .filter((m) => m.id !== 'settings-modal' && m.id !== 'admin-panel-modal');
+        if (visibleModals.length > 0) {
+          const topModal = visibleModals[visibleModals.length - 1];
+          const modalCard = topModal.querySelector('.update-ready-card, .screenshare-window, .global-error-card') || topModal.firstElementChild;
+          if (modalCard) {
+            const modalHeight = modalCard.scrollHeight + chromeFrameY + 24;
+            targetHeight = Math.max(targetHeight, modalHeight);
+          }
+          if (topModal.id === 'screenshare-modal') {
+            targetWidth = Math.max(targetWidth, 680);
+          }
+        }
+
+        const clampedWidth = Math.max(412, Math.min(920, Math.ceil(targetWidth)));
+        const clampedHeight = Math.max(320, Math.min(780, Math.ceil(targetHeight)));
+        const sig = `compact:${clampedWidth}x${clampedHeight}:${friendsExpanded ? 1 : 0}`;
+        if (sig !== lastLayoutSignature) {
+          lastLayoutSignature = sig;
+          window.electronAPI.setWindowLayout({ mode: 'compact', width: clampedWidth, height: clampedHeight });
+        }
+      };
+
+      const scheduleDesktopLayoutSync = () => {
+        if (layoutRafId !== null) return;
+        layoutRafId = requestAnimationFrame(syncDesktopWindowLayout);
+      };
+
+      window.__syncDesktopWindowLayout = scheduleDesktopLayoutSync;
+
+      const observer = new MutationObserver(() => scheduleDesktopLayoutSync());
+      const observeTargets = [
+        document.getElementById('lobby-screen'),
+        document.getElementById('user-home-screen'),
+        document.getElementById('call-screen'),
+        document.getElementById('lobby-account-section'),
+        document.getElementById('desktop-google-auth-panel'),
+        document.getElementById('user-home-name-editor'),
+        document.querySelector('#user-home-screen .user-home-body'),
+        ...document.querySelectorAll('.modal-backdrop, .modal')
+      ].filter(Boolean);
+
+      observeTargets.forEach((target) => {
+        const isContainer = target.classList?.contains('user-home-body') || target.id === 'lobby-account-section';
+        observer.observe(target, {
+          attributes: true,
+          attributeFilter: ['class'],
+          childList: isContainer,
+          subtree: isContainer
+        });
+      });
+
+      if (typeof ResizeObserver === 'function') {
+        const resizeObs = new ResizeObserver(() => scheduleDesktopLayoutSync());
+        document.querySelectorAll('.modal-backdrop .update-ready-card, #lobby-screen .lobby-card > *, #user-home-screen .user-home-body > *')
+          .forEach((el) => resizeObs.observe(el));
+      }
+
+      document.documentElement.classList.add('desktop-compact-mode');
+      scheduleDesktopLayoutSync();
+    }
   } else {
     // No Navegador Web, Android ou PWA instalado, oculta completamente a barra de janela do topo
     document.documentElement.classList.remove('is-electron');
@@ -1505,12 +1680,18 @@ function initDesktopGoogleAuthBridge() {
     const params = new URLSearchParams(window.location.search || '');
     if (params.get('desktop_google_auth') !== '1') return false;
 
+    document.documentElement.classList.add('desktop-google-auth-only');
+
     const port = parseInt(params.get('port') || '0', 10);
     const nonce = String(params.get('nonce') || '').trim();
     const accountSection = document.getElementById('lobby-account-section');
     const desktopPanel = document.getElementById('desktop-google-auth-panel');
     const statusEl = document.getElementById('desktop-google-auth-status');
     const goBtn = document.getElementById('btn-desktop-google-auth-go');
+
+    document.getElementById('windows-download-lobby-card')?.classList.add('hidden');
+    document.getElementById('pwa-lobby-install-card')?.classList.add('hidden');
+    document.getElementById('btn-open-settings')?.classList.add('hidden');
 
     if (accountSection) accountSection.classList.add('hidden');
     if (desktopPanel) desktopPanel.classList.remove('hidden');
@@ -1899,6 +2080,7 @@ function showLoginScreen() {
     lobbyScreen.classList.remove('hidden');
     lobbyScreen.scrollTop = 0;
   }
+  window.__syncDesktopWindowLayout?.();
 }
 
 function syncUserHomeProfileHeader() {
@@ -2005,6 +2187,7 @@ function showUserHomeScreen() {
     syncMyPresenceToRtdb();
   }
   fetchActiveRoomsFromFirebase();
+  window.__syncDesktopWindowLayout?.();
 }
 
 function updatePrivateRoomBtnUI() {
@@ -2135,7 +2318,10 @@ async function createPermanentRoomInFirebase(roomId, displayName, isPrivate) {
   const checkRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}/meta.json`, { cache: 'no-store' });
   if (checkRes.ok) {
     const existingMeta = await checkRes.json().catch(() => null);
-    if (existingMeta && existingMeta.isPermanent === true && existingMeta.ownerClientId && existingMeta.ownerClientId !== ownerClientId) {
+    const myUid = state.authUser?.uid || null;
+    const isSameOwner = (existingMeta?.ownerUid && myUid && existingMeta.ownerUid === myUid)
+      || (existingMeta?.ownerClientId && existingMeta.ownerClientId === ownerClientId);
+    if (existingMeta && existingMeta.isPermanent === true && (existingMeta.ownerClientId || existingMeta.ownerUid) && !isSameOwner) {
       throw new Error('ALREADY_OWNED_BY_OTHER');
     }
   }
@@ -2920,6 +3106,7 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
               isPrivate: isPrivateRoom,
               isPermanent: metaPermanent,
               ownerClientId: metaData?.ownerClientId || null,
+              ownerUid: metaData?.ownerUid || null,
               latestActivity: Math.max(...peerList.map(p => p.joinedAt || 0), metaData?.updatedAt || metaData?.createdAt || 0)
             };
 
@@ -2948,19 +3135,24 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
       // Descobre e valida salas permanentes apenas quando o usuário estiver conectado em uma conta
       if (StorageService.hasActiveAccount()) {
         const myOwnerId = StorageService.getClientOwnerId();
+        const myUid = state.authUser?.uid || null;
         for (const [rid, liveInfo] of inspectedRooms.entries()) {
-          if (liveInfo.isPermanent && liveInfo.ownerClientId && liveInfo.ownerClientId === myOwnerId) {
+          const isMine = (liveInfo.ownerUid && myUid && liveInfo.ownerUid === myUid)
+            || (liveInfo.ownerClientId && liveInfo.ownerClientId === myOwnerId);
+          if (liveInfo.isPermanent && isMine) {
             StorageService.addOwnedPermanentRoom({
               id: rid,
               name: liveInfo.name,
               isPrivate: liveInfo.isPrivate,
-              ownerClientId: liveInfo.ownerClientId
+              ownerClientId: liveInfo.ownerClientId,
+              ownerUid: liveInfo.ownerUid || null
             }, { skipRemoteSync: true });
             StorageService.saveRoom(rid, {
               name: liveInfo.name,
               isPrivate: liveInfo.isPrivate,
               isPermanent: true,
               ownerClientId: liveInfo.ownerClientId,
+              ownerUid: liveInfo.ownerUid || null,
               skipRemoteSync: true
             });
           }
@@ -3082,6 +3274,7 @@ function renderUserSavedRooms() {
   }
 
   const myOwnerId = StorageService.getClientOwnerId();
+  const myUid = state.authUser?.uid || null;
   const ownedPerm = StorageService.getOwnedPermanentRooms();
   const savedRooms = StorageService.getSavedRooms();
 
@@ -3111,7 +3304,8 @@ function renderUserSavedRooms() {
     const isPerm = live ? !!live.isPermanent : !!room.isPermanent;
     const isPriv = live ? !!live.isPrivate : !!room.isPrivate;
     const ownerClientId = (live && live.ownerClientId) || room.ownerClientId || null;
-    const isOwner = isPerm && ownerClientId && ownerClientId === myOwnerId;
+    const ownerUid = (live && live.ownerUid) || room.ownerUid || null;
+    const isOwner = isPerm && ((ownerUid && myUid && ownerUid === myUid) || (ownerClientId && ownerClientId === myOwnerId));
     const displayName = (live && live.name) || room.name || room.id;
     const onlineCount = live ? (live.peerCount || 0) : 0;
     const statusText = onlineCount > 0
@@ -3391,6 +3585,7 @@ function setupRoomSectionCollapses() {
       if (!section) return;
       const collapsed = section.classList.toggle('is-collapsed');
       header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      window.__syncDesktopWindowLayout?.();
     };
     header.addEventListener('click', toggleSection);
     header.addEventListener('keydown', (e) => {
@@ -3529,9 +3724,7 @@ function setFriendsPanelOpen(open) {
   if (!next) {
     closeFriendDm();
   }
-  if (window.electronAPI && typeof window.electronAPI.setFriendsDrawerExpanded === 'function') {
-    window.electronAPI.setFriendsDrawerExpanded(next);
-  }
+  window.__syncDesktopWindowLayout?.();
 }
 
 function updateFriendsUnreadBadge() {
@@ -4137,9 +4330,59 @@ function formatTimeAgo(timestamp) {
 // ============================================================================
 let lobbyStream = null;
 let lobbyAudioCtx = null;
+let lobbyAudioSource = null;
+let lobbyHighpassFilter = null;
+let lobbyRnnoiseProcessor = null;
 let lobbyAudioGain = null;
 let lobbyAudioAnalyser = null;
 let lobbyAudioInterval = null;
+let lobbyRnnoiseAttachToken = 0;
+
+function getLobbyEffectiveHighpassFreq() {
+  if (state.noiseSuppressionMode === 'none') return 10;
+  if (state.noiseSuppressionMode === 'noisegate') return 80;
+  const a = (state.noiseSuppressionAggressiveness || 65) / 100;
+  return Math.round(70 + a * 90);
+}
+
+function rewireLobbyAudioGraph() {
+  if (!lobbyHighpassFilter || !lobbyAudioGain) return;
+  try { lobbyHighpassFilter.disconnect(); } catch (e) {}
+  if (lobbyRnnoiseProcessor?.node) {
+    try { lobbyRnnoiseProcessor.node.disconnect(); } catch (e) {}
+  }
+  if (state.noiseSuppressionMode === 'rnnoise' && lobbyRnnoiseProcessor?.node) {
+    lobbyHighpassFilter.connect(lobbyRnnoiseProcessor.node);
+    lobbyRnnoiseProcessor.node.connect(lobbyAudioGain);
+  } else {
+    lobbyHighpassFilter.connect(lobbyAudioGain);
+  }
+}
+
+async function attachLobbyRnnoiseIfNeeded() {
+  const ctx = lobbyAudioCtx;
+  if (!ctx || state.noiseSuppressionMode !== 'rnnoise' || state.isInCall) return;
+  if (lobbyRnnoiseProcessor?.node) {
+    rewireLobbyAudioGraph();
+    return;
+  }
+  const token = ++lobbyRnnoiseAttachToken;
+  try {
+    const proc = await createRnnoiseAudioNode(ctx, () => ({
+      enabled: state.noiseSuppressionMode === 'rnnoise',
+      aggressiveness: state.noiseSuppressionAggressiveness,
+      micGain: state.micGain
+    }));
+    if (token !== lobbyRnnoiseAttachToken || lobbyAudioCtx !== ctx || state.isInCall) {
+      proc.destroy();
+      return;
+    }
+    lobbyRnnoiseProcessor = proc;
+    rewireLobbyAudioGraph();
+  } catch (e) {
+    rewireLobbyAudioGraph();
+  }
+}
 
 function isStandalonePwaEnv() {
   try {
@@ -4327,14 +4570,16 @@ async function initLobbyPreview(fromUserGesture = false) {
       } catch (e) {}
     }
 
-    const isRnnoise = state.noiseSuppressionMode === 'rnnoise';
-    const useEchoAndAgc = state.noiseSuppressionMode !== 'none';
+    const isGate = state.noiseSuppressionMode === 'noisegate';
+    const useEcho = state.noiseSuppressionMode !== 'none';
+    const useBrowserAgc = isGate;
+    const useBrowserNs = false;
     const useSimpleMobileRequest = fromUserGesture && isMobileTouchOrPwa() && isDefaultAlias;
     const audioConstraints = useSimpleMobileRequest
       ? true
       : (resolvedAudioId && resolvedAudioId !== 'default' && resolvedAudioId !== 'communications')
-        ? { deviceId: { ideal: resolvedAudioId }, echoCancellation: useEchoAndAgc, noiseSuppression: isRnnoise, autoGainControl: useEchoAndAgc }
-        : { echoCancellation: useEchoAndAgc, noiseSuppression: isRnnoise, autoGainControl: useEchoAndAgc };
+        ? { deviceId: { ideal: resolvedAudioId }, echoCancellation: useEcho, noiseSuppression: useBrowserNs, autoGainControl: useBrowserAgc }
+        : { echoCancellation: useEcho, noiseSuppression: useBrowserNs, autoGainControl: useBrowserAgc };
 
     const bothStream = await navigator.mediaDevices.getUserMedia({
       audio: audioConstraints,
@@ -4425,29 +4670,53 @@ async function initLobbyPreview(fromUserGesture = false) {
   // Medidor de áudio do Lobby (e aba Configurações enquanto fora da chamada)
   if (acquiredAudio) {
     try {
+      lobbyRnnoiseAttachToken++;
       if (lobbyAudioInterval) {
         clearInterval(lobbyAudioInterval);
         lobbyAudioInterval = null;
+      }
+      if (lobbyRnnoiseProcessor) {
+        lobbyRnnoiseProcessor.destroy();
+        lobbyRnnoiseProcessor = null;
       }
       if (lobbyAudioCtx) {
         lobbyAudioCtx.close().catch(() => {});
         lobbyAudioCtx = null;
       }
+      lobbyAudioSource = null;
+      lobbyHighpassFilter = null;
       lobbyAudioGain = null;
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (AudioCtx) {
-        lobbyAudioCtx = new AudioCtx();
+        try {
+          lobbyAudioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+        } catch (rateErr) {
+          lobbyAudioCtx = new AudioCtx();
+        }
         if (lobbyAudioCtx.state === 'suspended') {
           lobbyAudioCtx.resume().catch(() => {});
         }
-        const source = lobbyAudioCtx.createMediaStreamSource(lobbyStream);
+        lobbyAudioSource = lobbyAudioCtx.createMediaStreamSource(lobbyStream);
+        lobbyHighpassFilter = lobbyAudioCtx.createBiquadFilter();
+        lobbyHighpassFilter.type = 'highpass';
+        lobbyHighpassFilter.frequency.setValueAtTime(getLobbyEffectiveHighpassFreq(), lobbyAudioCtx.currentTime);
+
         lobbyAudioGain = lobbyAudioCtx.createGain();
         lobbyAudioGain.gain.setValueAtTime((state.micGain || 160) / 100, lobbyAudioCtx.currentTime);
         lobbyAudioAnalyser = lobbyAudioCtx.createAnalyser();
         lobbyAudioAnalyser.fftSize = 256;
-        source.connect(lobbyAudioGain);
+
+        lobbyAudioSource.connect(lobbyHighpassFilter);
+        rewireLobbyAudioGraph();
         lobbyAudioGain.connect(lobbyAudioAnalyser);
+        const lobbySilentPull = lobbyAudioCtx.createGain();
+        lobbySilentPull.gain.setValueAtTime(0, lobbyAudioCtx.currentTime);
+        lobbyAudioAnalyser.connect(lobbySilentPull);
+        lobbySilentPull.connect(lobbyAudioCtx.destination);
+        if (state.noiseSuppressionMode === 'rnnoise') {
+          attachLobbyRnnoiseIfNeeded();
+        }
 
         const buffer = new Uint8Array(lobbyAudioAnalyser.frequencyBinCount);
         const settingsFillEl = document.getElementById('settings-audio-meter-fill');
@@ -4460,6 +4729,21 @@ async function initLobbyPreview(fromUserGesture = false) {
           const pct = Math.min(100, Math.round((avg / 55) * 100));
           if (fillEl) fillEl.style.width = pct + '%';
           if (settingsFillEl && !state.isInCall) settingsFillEl.style.width = pct + '%';
+
+          if (!state.isInCall) {
+            let isPassing = avg > 6;
+            if (state.noiseSuppressionMode === 'rnnoise' && lobbyRnnoiseProcessor) {
+              const m = lobbyRnnoiseProcessor.getMetrics();
+              if (Date.now() - m.updatedAt < 400) {
+                isPassing = !!m.gateOpen;
+              }
+            } else if (state.noiseSuppressionMode === 'noisegate') {
+              isPassing = avg >= (4 + state.noiseGateThreshold * 0.6);
+            } else if (state.noiseSuppressionMode === 'none') {
+              isPassing = true;
+            }
+            updateNoiseGateIndicator(isPassing, Math.round(avg), state.noiseGateThreshold);
+          }
 
           if (previewBox) {
             const pImg = document.getElementById('lobby-preview-custom-img');
@@ -4791,10 +5075,22 @@ async function startCall(roomId, options = {}) {
   if (lobbyVideo) {
     lobbyVideo.srcObject = null;
   }
+  lobbyRnnoiseAttachToken++;
   if (lobbyAudioInterval) {
     clearInterval(lobbyAudioInterval);
     lobbyAudioInterval = null;
   }
+  if (lobbyRnnoiseProcessor) {
+    lobbyRnnoiseProcessor.destroy();
+    lobbyRnnoiseProcessor = null;
+  }
+  if (lobbyAudioCtx) {
+    lobbyAudioCtx.close().catch(() => {});
+    lobbyAudioCtx = null;
+  }
+  lobbyAudioSource = null;
+  lobbyHighpassFilter = null;
+  lobbyAudioGain = null;
 
   // Transiciona telas
   setFriendsPanelOpen(false);
@@ -4803,6 +5099,7 @@ async function startCall(roomId, options = {}) {
   document.getElementById('call-screen')?.classList.remove('hidden');
   document.getElementById('call-room-title').textContent = roomId;
   state.isInCall = true;
+  window.__syncDesktopWindowLayout?.();
   syncMyPresenceToRtdb();
 
   // Inicia MediaSession + Keep-Alive de áudio IMEDIATAMENTE dentro do clique do usuário
@@ -4842,6 +5139,7 @@ async function startCall(roomId, options = {}) {
     audioDeviceId: state.selectedAudioDeviceId,
     videoDeviceId: state.selectedVideoDeviceId,
     noiseSuppressionMode: state.noiseSuppressionMode,
+    noiseSuppressionAggressiveness: state.noiseSuppressionAggressiveness,
     noiseGateThreshold: state.noiseGateThreshold,
     micGain: state.micGain,
     hayfaPcMode: !!state.hayfaPcMode,
@@ -5199,7 +5497,11 @@ function leaveCall(options = {}) {
   }
 
   if (state.webrtc) {
-    state.webrtc.leaveRoom();
+    try {
+      state.webrtc.leaveRoom();
+    } catch (err) {
+      console.warn('[Call] Aviso ao encerrar WebRTC:', err);
+    }
     state.webrtc = null;
   }
   cleanupAllRemoteAudioGains();
@@ -5269,6 +5571,7 @@ function leaveCall(options = {}) {
   document.getElementById('room-invite-modal')?.classList.add('hidden');
   document.getElementById('no-audio-warning-banner')?.classList.add('hidden');
   showUserHomeScreen();
+  window.__syncDesktopWindowLayout?.();
 }
 
 // ============================================================================
@@ -7368,6 +7671,33 @@ function setNoiseSuppression(enabled) {
   updateNoiseGateIndicator(true, 0, state.noiseGateThreshold);
 }
 
+function formatNoiseAggressivenessLabel(val) {
+  const num = Math.max(10, Math.min(100, parseInt(val, 10) || 65));
+  let tier = 'Equilibrado';
+  if (num <= 30) tier = 'Suave';
+  else if (num <= 55) tier = 'Moderado';
+  else if (num <= 75) tier = 'Equilibrado';
+  else if (num <= 90) tier = 'Agressivo';
+  else tier = 'Máximo';
+  return `${num}% • ${tier}`;
+}
+
+function setNoiseSuppressionAggressiveness(val) {
+  const aggressiveness = Math.max(10, Math.min(100, parseInt(val, 10) || 65));
+  state.noiseSuppressionAggressiveness = aggressiveness;
+  StorageService.saveNoiseSuppressionAggressiveness(aggressiveness);
+  const label = document.getElementById('noise-aggressiveness-val');
+  if (label) label.textContent = formatNoiseAggressivenessLabel(aggressiveness);
+  if (lobbyHighpassFilter && lobbyAudioCtx) {
+    try {
+      lobbyHighpassFilter.frequency.setTargetAtTime(getLobbyEffectiveHighpassFreq(), lobbyAudioCtx.currentTime, 0.02);
+    } catch (e) {}
+  }
+  if (state.webrtc) {
+    state.webrtc.setNoiseSuppressionAggressiveness(aggressiveness);
+  }
+}
+
 function setNoiseGateThreshold(val) {
   const threshold = Math.max(2, Math.min(40, parseInt(val, 10) || 14));
   state.noiseGateThreshold = threshold;
@@ -7406,12 +7736,13 @@ function updateNoiseGateIndicator(isPassingVoice, currentAvg, threshold) {
     badge.style.color = 'var(--text-muted)';
     return;
   }
+  const suffix = state.noiseSuppressionMode === 'rnnoise' ? ' (IA)' : '';
   if (isPassingVoice) {
-    badge.textContent = '🎙️ Voz Transmitindo';
+    badge.textContent = `🎙️ Voz Transmitindo${suffix}`;
     badge.style.background = 'rgba(35, 165, 90, 0.15)';
     badge.style.color = 'var(--accent-green)';
   } else {
-    badge.textContent = '🛡️ Ruído Bloqueado';
+    badge.textContent = `🛡️ Ruído Bloqueado${suffix}`;
     badge.style.background = 'rgba(240, 178, 50, 0.15)';
     badge.style.color = 'var(--accent-gold)';
   }
@@ -8970,11 +9301,36 @@ function setNoiseSuppressionMode(mode) {
   if (sliderGroup) {
     sliderGroup.style.display = (mode === 'noisegate') ? 'block' : 'none';
   }
+  const aggGroup = document.getElementById('noise-suppression-aggressiveness-group');
+  if (aggGroup) {
+    aggGroup.style.display = (mode === 'rnnoise') ? 'block' : 'none';
+  }
+  if (lobbyHighpassFilter && lobbyAudioCtx) {
+    try {
+      lobbyHighpassFilter.frequency.setTargetAtTime(getLobbyEffectiveHighpassFreq(), lobbyAudioCtx.currentTime, 0.02);
+    } catch (e) {}
+  }
+  if (!state.isInCall && lobbyStream) {
+    if (mode === 'rnnoise') {
+      if (lobbyRnnoiseProcessor?.node) rewireLobbyAudioGraph();
+      else attachLobbyRnnoiseIfNeeded();
+    } else {
+      rewireLobbyAudioGraph();
+    }
+    const track = lobbyStream.getAudioTracks()[0];
+    if (track && typeof track.applyConstraints === 'function') {
+      track.applyConstraints({
+        echoCancellation: mode !== 'none',
+        noiseSuppression: false,
+        autoGainControl: mode === 'noisegate'
+      }).catch(() => {});
+    }
+  }
   if (state.webrtc) {
     state.webrtc.setNoiseSuppressionMode(mode);
   }
   updateNoiseGateIndicator(true, 0, state.noiseGateThreshold);
-  showLayoutNotification(`Supressor de ruído alterado para: ${mode === 'rnnoise' ? 'Supressor de ruído' : mode === 'noisegate' ? 'Portão de ruído (Noise Gate)' : 'Microfone aberto'}`);
+  showLayoutNotification(`Supressor de ruído alterado para: ${mode === 'rnnoise' ? 'Supressor Neural (RNNoise IA)' : mode === 'noisegate' ? 'Portão de ruído (Noise Gate)' : 'Microfone aberto'}`);
 }
 
 // ============================================================================
@@ -9689,11 +10045,14 @@ function setupSettingsModal() {
     };
   }
 
-  // Controles de Supressão de Ruído (RNNoise, Noise Gate, Nenhum)
+  // Controles de Supressão de Ruído (RNNoise IA, Noise Gate, Nenhum)
   const radioNoiseModes = modal.querySelectorAll('input[name="noise-suppression-mode"]');
   const sliderGroup = document.getElementById('noise-gate-slider-group');
   const sliderNoiseGate = document.getElementById('slider-noise-gate');
   const thresholdVal = document.getElementById('noise-gate-threshold-val');
+  const aggGroup = document.getElementById('noise-suppression-aggressiveness-group');
+  const sliderAgg = document.getElementById('slider-noise-aggressiveness');
+  const aggVal = document.getElementById('noise-aggressiveness-val');
 
   radioNoiseModes.forEach(radio => {
     if (radio.value === state.noiseSuppressionMode) {
@@ -9703,6 +10062,18 @@ function setupSettingsModal() {
       setNoiseSuppressionMode(e.target.value);
     };
   });
+
+  if (aggGroup) {
+    aggGroup.style.display = (state.noiseSuppressionMode === 'rnnoise') ? 'block' : 'none';
+  }
+
+  if (sliderAgg) {
+    sliderAgg.value = state.noiseSuppressionAggressiveness;
+    if (aggVal) aggVal.textContent = formatNoiseAggressivenessLabel(state.noiseSuppressionAggressiveness);
+    sliderAgg.oninput = (e) => {
+      setNoiseSuppressionAggressiveness(e.target.value);
+    };
+  }
 
   if (sliderGroup) {
     sliderGroup.style.display = (state.noiseSuppressionMode === 'noisegate') ? 'block' : 'none';
@@ -11987,6 +12358,13 @@ function isStandalonePwa() {
 
 function setupPwaAndOfflineSupport() {
   const isElectron = !!(window.electronAPI && window.electronAPI.isElectron);
+  const isDesktopGoogleAuthFlow = (() => {
+    try {
+      return new URLSearchParams(window.location.search || '').get('desktop_google_auth') === '1';
+    } catch (e) {
+      return false;
+    }
+  })();
   const statusBadge = document.getElementById('titlebar-status');
   const btnTitlebarInstall = document.getElementById('btn-titlebar-pwa-install');
   const lobbyInstallCard = document.getElementById('pwa-lobby-install-card');
@@ -11996,7 +12374,7 @@ function setupPwaAndOfflineSupport() {
   const offlineBanner = document.getElementById('offline-indicator-banner');
 
   // Registra Service Worker com checagem imediata de atualização (updateViaCache: 'none')
-  if (!isElectron && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+  if (!isElectron && !isDesktopGoogleAuthFlow && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
     const isPreviewOrIframe = (window.self !== window.top) || (typeof window !== 'undefined' && window.location.hostname.includes('run.app'));
 
     let refreshingSw = false;
@@ -12044,7 +12422,7 @@ function setupPwaAndOfflineSupport() {
   const titleDownloadWindows = document.getElementById('windows-download-title');
 
   const refreshInstallUi = () => {
-    if (isElectron) {
+    if (isElectron || isDesktopGoogleAuthFlow) {
       lobbyInstallCard?.classList.add('hidden');
       windowsDownloadCard?.classList.add('hidden');
       return;
@@ -12073,7 +12451,7 @@ function setupPwaAndOfflineSupport() {
   };
 
   // Consulta a release marcada como Latest no GitHub para apontar o botão direto para o arquivo .exe
-  if (!isElectron && btnDownloadWindowsExe) {
+  if (!isElectron && !isDesktopGoogleAuthFlow && btnDownloadWindowsExe) {
     fetch('https://api.github.com/repos/Hardiscore/Sussuro/releases/latest', {
       headers: { 'Accept': 'application/vnd.github.v3+json' }
     })
@@ -12621,27 +12999,6 @@ function setupWelcomeScreen() {
   }
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', setupWelcomeScreen);
-} else {
-  setupWelcomeScreen();
-}
-
-// Garante limpeza de presença na chamada ao recarregar/fechar janela ou aba
-const handleWindowExitCleanup = () => {
-  if (telemetrySyncDirty && state.authUser?.uid) {
-    flushUserLogsToRtdb().catch(() => {});
-  }
-  if (state.authUser?.uid) {
-    syncCurrentUserUsage({ force: false }).catch(() => {});
-  }
-  if (state.isInCall && state.webrtc && typeof state.webrtc.sendUnloadCleanup === 'function') {
-    state.webrtc.sendUnloadCleanup();
-  }
-};
-window.addEventListener('pagehide', handleWindowExitCleanup);
-window.addEventListener('beforeunload', handleWindowExitCleanup);
-
 // ============================================================================
 // TELEMETRIA DOS ÚLTIMOS 20 LOGS DE ERRO / DESCONEXÃO POR USUÁRIO
 // ============================================================================
@@ -12692,7 +13049,7 @@ function recordUserTelemetryLog(entry = {}) {
     if (!message) return;
     const level = ['error', 'disconnect', 'warn'].includes(entry.level) ? entry.level : 'error';
     const category = String(entry.category || 'runtime').slice(0, 24);
-    const details = entry.details ? String(entry.details).slice(0, 400) : null;
+    const details = entry.details ? String(entry.details).slice(0, 2000) : null;
     const roomId = entry.roomId || state.currentRoomId || null;
     const now = Date.now();
     const info = getSettingsPlatformInfo();
@@ -13145,6 +13502,8 @@ const adminUiState = {
   usageSummary: null,
   hasUsageAlert: false,
   selectedLogUid: '',
+  renderedLogs: [],
+  expandedLogIds: new Set(),
   isLoading: false,
   pendingConfirmAction: null
 };
@@ -13492,6 +13851,51 @@ function renderAdminRoomsList() {
   }).join('');
 }
 
+function getAdminLogKey(log, index) {
+  return String(log?.id || `${log?.ts || 0}_${log?.category || 'runtime'}_${index}`);
+}
+
+function formatAdminLogFullText(log, userObj = null) {
+  const levelLabel = log?.level === 'disconnect' ? 'DESCONEXÃO' : (log?.level === 'warn' ? 'AVISO' : 'ERRO');
+  const lines = [
+    `[${formatAdminTimestamp(log?.ts)}] [${levelLabel}] [${log?.category || 'runtime'}]`,
+    userObj ? `Usuário: ${userObj.nickname || userObj.username || userObj.uid} (${userObj.handle ? `@${userObj.handle}` : userObj.uid})` : null,
+    log?.roomId ? `Sala: ${log.roomId}` : null,
+    (log?.platform || log?.appVersion) ? `Plataforma: ${[log.platform, log.appVersion ? `v${log.appVersion}` : ''].filter(Boolean).join(' ')}` : null,
+    (log?.count && log.count > 1) ? `Ocorrências: x${Number(log.count)}` : null,
+    `Mensagem: ${log?.message || 'Sem mensagem'}`,
+    log?.details ? `Detalhes / Stack:\n${log.details}` : null
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
+async function copyTextSafely(text) {
+  const str = String(text || '');
+  if (!str) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(str);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, str.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function renderAdminLogsList({ fetchRemote = false } = {}) {
   const listEl = document.getElementById('admin-logs-list');
   const uid = document.getElementById('select-admin-log-user')?.value || adminUiState.selectedLogUid || '';
@@ -13500,6 +13904,7 @@ async function renderAdminLogsList({ fetchRemote = false } = {}) {
   if (!listEl) return;
 
   if (!uid) {
+    adminUiState.renderedLogs = [];
     listEl.innerHTML = '<div class="lobby-rooms-empty">Selecione um usuário acima ou clique em "Logs" na aba Usuários.</div>';
     return;
   }
@@ -13521,12 +13926,16 @@ async function renderAdminLogsList({ fetchRemote = false } = {}) {
   }
 
   const filtered = logs.filter((l) => levelFilter === 'all' || l.level === levelFilter);
+  adminUiState.renderedLogs = filtered;
+
   if (!filtered.length) {
     listEl.innerHTML = '<div class="lobby-rooms-empty">Nenhum log registrado para este usuário neste filtro.</div>';
     return;
   }
 
-  listEl.innerHTML = filtered.map((l) => {
+  listEl.innerHTML = filtered.map((l, idx) => {
+    const logKey = getAdminLogKey(l, idx);
+    const isExpanded = adminUiState.expandedLogIds.has(logKey);
     const levelClass = l.level === 'disconnect' ? 'level-disconnect' : (l.level === 'warn' ? 'level-warn' : 'level-error');
     const levelLabel = l.level === 'disconnect' ? 'DESCONEXÃO' : (l.level === 'warn' ? 'AVISO' : 'ERRO');
     const metaBadges = [
@@ -13537,14 +13946,25 @@ async function renderAdminLogsList({ fetchRemote = false } = {}) {
       (l.count && l.count > 1) ? `<span class="admin-badge is-warn">x${Number(l.count)}</span>` : ''
     ].filter(Boolean).join('');
 
+    const fullText = formatAdminLogFullText(l, userObj);
+
     return `
-      <div class="admin-log-entry ${levelClass}">
+      <div class="admin-log-entry ${levelClass}${isExpanded ? ' is-expanded' : ''}" data-log-idx="${idx}" data-log-key="${escapeHtml(logKey)}">
         <div class="admin-log-head">
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">${metaBadges}</div>
-          <span>${escapeHtml(formatAdminTimestamp(l.ts))}</span>
+          <div class="admin-log-head-right">
+            <span>${escapeHtml(formatAdminTimestamp(l.ts))}</span>
+            <div class="admin-log-actions">
+              <button type="button" class="btn-admin-log-act" data-log-action="expand" title="${isExpanded ? 'Recolher detalhes do log' : 'Expandir detalhes completos do log'}">${isExpanded ? '▾ Recolher' : '▸ Expandir'}</button>
+              <button type="button" class="btn-admin-log-act" data-log-action="copy" title="Copiar este log completo">📋 Copiar</button>
+            </div>
+          </div>
         </div>
         <div class="admin-log-msg">${escapeHtml(l.message || 'Sem mensagem')}</div>
         ${l.details ? `<div class="admin-log-details">${escapeHtml(l.details)}</div>` : ''}
+        <div class="admin-log-expanded-box">
+          <pre class="admin-log-full-pre">${escapeHtml(fullText)}</pre>
+        </div>
       </div>
     `;
   }).join('');
@@ -13601,9 +14021,11 @@ function setupAdminPanelUI() {
   const roomSearch = document.getElementById('input-admin-room-search');
   const logUserSelect = document.getElementById('select-admin-log-user');
   const logLevelSelect = document.getElementById('select-admin-log-level');
+  const btnCopyAllLogs = document.getElementById('btn-admin-copy-all-logs');
   const btnClearLogs = document.getElementById('btn-admin-clear-user-logs');
   const usersList = document.getElementById('admin-users-list');
   const roomsList = document.getElementById('admin-rooms-list');
+  const logsList = document.getElementById('admin-logs-list');
 
   const confirmModal = document.getElementById('confirm-admin-action-modal');
   const btnConfirmAction = document.getElementById('btn-confirm-admin-action');
@@ -13647,6 +14069,70 @@ function setupAdminPanelUI() {
   }
   if (logLevelSelect) {
     logLevelSelect.addEventListener('change', () => renderAdminLogsList({ fetchRemote: false }));
+  }
+
+  if (logsList) {
+    logsList.addEventListener('click', async (e) => {
+      const actBtn = e.target.closest('[data-log-action]');
+      if (!actBtn) return;
+      const entryEl = actBtn.closest('.admin-log-entry');
+      if (!entryEl) return;
+      const idx = parseInt(entryEl.dataset.logIdx || '-1', 10);
+      const logKey = entryEl.dataset.logKey || '';
+      const logObj = adminUiState.renderedLogs[idx];
+      const action = actBtn.dataset.logAction;
+
+      if (action === 'expand') {
+        const nextExpanded = !entryEl.classList.contains('is-expanded');
+        entryEl.classList.toggle('is-expanded', nextExpanded);
+        if (logKey) {
+          if (nextExpanded) adminUiState.expandedLogIds.add(logKey);
+          else adminUiState.expandedLogIds.delete(logKey);
+        }
+        actBtn.textContent = nextExpanded ? '▾ Recolher' : '▸ Expandir';
+        actBtn.title = nextExpanded ? 'Recolher detalhes do log' : 'Expandir detalhes completos do log';
+      } else if (action === 'copy' && logObj) {
+        const userObj = (adminUiState.users || []).find(u => u.uid === adminUiState.selectedLogUid) || null;
+        const text = formatAdminLogFullText(logObj, userObj);
+        const copied = await copyTextSafely(text);
+        if (copied) {
+          actBtn.classList.add('is-copied');
+          actBtn.textContent = '✓ Copiado';
+          setAdminFeedback('Log copiado para a área de transferência.');
+          setTimeout(() => {
+            if (actBtn.isConnected) {
+              actBtn.classList.remove('is-copied');
+              actBtn.textContent = '📋 Copiar';
+            }
+          }, 1800);
+        } else {
+          setAdminFeedback('Não foi possível copiar automaticamente. Selecione o texto do log e pressione Ctrl+C.', true);
+        }
+      }
+    });
+  }
+
+  if (btnCopyAllLogs) {
+    btnCopyAllLogs.addEventListener('click', async () => {
+      const logs = adminUiState.renderedLogs || [];
+      if (!logs.length) {
+        setAdminFeedback('Não há logs visíveis para copiar neste filtro.', true);
+        return;
+      }
+      const userObj = (adminUiState.users || []).find(u => u.uid === adminUiState.selectedLogUid) || null;
+      const combined = logs.map((l, i) => `--- Log #${i + 1} ---\n${formatAdminLogFullText(l, userObj)}`).join('\n\n');
+      const copied = await copyTextSafely(combined);
+      if (copied) {
+        const prevText = btnCopyAllLogs.textContent;
+        btnCopyAllLogs.textContent = '✓ Copiados';
+        setAdminFeedback(`${logs.length} log(s) copiado(s) para a área de transferência.`);
+        setTimeout(() => {
+          if (btnCopyAllLogs.isConnected) btnCopyAllLogs.textContent = prevText || '📋 Copiar Tudo';
+        }, 1800);
+      } else {
+        setAdminFeedback('Não foi possível copiar automaticamente. Expanda o log e copie manualmente.', true);
+      }
+    });
   }
 
   if (btnClearLogs) {
@@ -13819,4 +14305,23 @@ function setupAdminPanelUI() {
   }
 }
 
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', setupWelcomeScreen);
+} else {
+  setupWelcomeScreen();
+}
 
+// Garante limpeza de presença na chamada ao recarregar/fechar janela ou aba
+const handleWindowExitCleanup = () => {
+  if (telemetrySyncDirty && state.authUser?.uid) {
+    flushUserLogsToRtdb().catch(() => {});
+  }
+  if (state.authUser?.uid) {
+    syncCurrentUserUsage({ force: false }).catch(() => {});
+  }
+  if (state.isInCall && state.webrtc && typeof state.webrtc.sendUnloadCleanup === 'function') {
+    state.webrtc.sendUnloadCleanup();
+  }
+};
+window.addEventListener('pagehide', handleWindowExitCleanup);
+window.addEventListener('beforeunload', handleWindowExitCleanup);

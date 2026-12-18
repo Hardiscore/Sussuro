@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   minimize: () => ipcRenderer.send('window-minimize'),
   maximize: () => ipcRenderer.send('window-maximize'),
   close: () => ipcRenderer.send('window-close'),
+  setWindowLayout: (payload) => ipcRenderer.send('set-window-layout', payload),
 
   // Utilitários de Sistema
   openExternal: (url) => ipcRenderer.send('open-external', url),
