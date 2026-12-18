@@ -22,12 +22,27 @@ import {
   getStoredFirebaseConfig,
   BUILTIN_FIREBASE_CONFIG
 } from './firebase-config.js';
-import { Rnnoise } from '@shiguredo/rnnoise-wasm';
 
 let _rnnoiseLoadPromise = null;
 export async function ensureRnnoiseLoaded() {
   if (!_rnnoiseLoadPromise) {
-    _rnnoiseLoadPromise = Rnnoise.load().catch((err) => {
+    _rnnoiseLoadPromise = (async () => {
+      let mod = null;
+      try {
+        mod = await import('@shiguredo/rnnoise-wasm');
+      } catch (primaryErr) {
+        try {
+          const fallbackPath = './node_modules/@shiguredo/rnnoise-wasm/dist/rnnoise.js';
+          mod = await import(/* @vite-ignore */ fallbackPath);
+        } catch (fallbackErr) {
+          throw primaryErr || fallbackErr;
+        }
+      }
+      if (!mod || !mod.Rnnoise) {
+        throw new Error('Módulo Rnnoise indisponível');
+      }
+      return mod.Rnnoise.load();
+    })().catch((err) => {
       _rnnoiseLoadPromise = null;
       throw err;
     });
@@ -478,7 +493,7 @@ export class TavernWebRTC {
     this._rnnoiseAttachToken = 0;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.0.2';
+    this.appVersion = options.appVersion || '2.0.3';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
