@@ -52,39 +52,42 @@ export async function ensureRnnoiseLoaded() {
 
 /**
  * Cria um nó de processamento neural RNNoise + Portão VAD calibrável pela agressividade (10% a 100%).
- * Funciona em 48kHz nativo ou com resampling linear automático em qualquer dispositivo/navegador.
+ * Usa AudioWorklet com ring buffer em thread dedicada de áudio (com fallback automático para
+ * ScriptProcessorNode de 2048 amostras) para eliminar estalos de interface e desvios de clock.
  */
 export async function createRnnoiseAudioNode(audioContext, getConfig) {
   const rnnoise = await ensureRnnoiseLoaded();
+  if (audioContext.state === 'closed') {
+    throw new Error('AudioContext encerrado antes de iniciar RNNoise');
+  }
+
   const frameSize = rnnoise.frameSize || 480;
   const primaryState = rnnoise.createDenoiseState();
-  const secondaryState = rnnoise.createDenoiseState();
 
   const srcRate = audioContext.sampleRate || 48000;
   const targetRate = 48000;
   const needsResample = Math.abs(srcRate - targetRate) > 1;
-  const bufferSize = 1024;
-  const scriptNode = audioContext.createScriptProcessor(bufferSize, 1, 1);
-
-  const inQueue = new Float32Array(32768);
-  let inLen = 0;
-  const initialSeed = Math.max(frameSize, Math.ceil(bufferSize * (targetRate / srcRate)) + frameSize);
-  const outQueue = new Float32Array(32768);
-  let outLen = Math.min(outQueue.length - bufferSize, initialSeed);
-  outQueue.fill(0, 0, outLen);
-
   const frameBuf = new Float32Array(frameSize);
-  const secondFrameBuf = new Float32Array(frameSize);
-  const tmpResampledIn = new Float32Array(8192);
-  let prevInSample = 0;
-  let inPhase = 0;
-  let outPhase = 0;
 
   let vadEma = 0;
   let gateOpen = false;
   let hangoverCounter = 0;
-  let currentGateGain = 1.0;
+  let currentGateGain = 0.0;
   let destroyed = false;
+  let prevEnabled = null;
+
+  // Envelope suave em 48kHz (~8ms de ataque, ~55ms de decaimento) para zerar estalos na abertura/fechamento do portão
+  const gateAttackCoeff = 1 - Math.exp(-1 / (targetRate * 0.008));
+  const gateReleaseCoeff = 1 - Math.exp(-1 / (targetRate * 0.055));
+
+  const softLimitSample = (s) => {
+    if (!Number.isFinite(s)) return 0;
+    const abs = Math.abs(s);
+    if (abs <= 0.88) return s;
+    const excess = (abs - 0.88) / 0.12;
+    const limited = 0.88 + 0.11 * Math.tanh(excess);
+    return s < 0 ? -limited : limited;
+  };
 
   const metrics = {
     vad: 0,
@@ -94,17 +97,395 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
     updatedAt: 0
   };
 
+  const resetDspState = () => {
+    vadEma = 0;
+    gateOpen = false;
+    hangoverCounter = 0;
+    currentGateGain = 0.0;
+  };
+
+  const processRnnoiseFrame = (inSamples, outSamples) => {
+    const cfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
+    const enabled = !!cfg.enabled;
+    const aggressiveness = Math.max(10, Math.min(100, Number(cfg.aggressiveness) || 40));
+    const micGainFactor = Math.max(1.0, Math.min(3.0, (Number(cfg.micGain) || 160) / 100));
+
+    if (enabled !== prevEnabled) {
+      prevEnabled = enabled;
+      if (!enabled) resetDspState();
+    }
+
+    if (!enabled) {
+      outSamples.set(inSamples);
+      metrics.gateOpen = true;
+      metrics.updatedAt = Date.now();
+      return;
+    }
+
+    for (let i = 0; i < frameSize; i++) {
+      const s = inSamples[i];
+      const clamped = Number.isFinite(s) ? (s > 1 ? 1 : s < -1 ? -1 : s) : 0;
+      frameBuf[i] = clamped * 32767.0;
+    }
+
+    const effectiveVad = primaryState.processFrame(frameBuf);
+
+    let sumSq = 0;
+    for (let i = 0; i < frameSize; i++) {
+      const s = softLimitSample(frameBuf[i] / 32767.0);
+      frameBuf[i] = s;
+      sumSq += s * s;
+    }
+    const denoisedRms = Math.sqrt(sumSq / frameSize);
+
+    const a = aggressiveness / 100; // 0.10 .. 1.00
+    const openVadThreshold = 0.18 + a * 0.56; // 0.236 .. 0.740
+    const closeVadThreshold = openVadThreshold * 0.64; // Histerese evita vibração do portão em sílabas
+    const rmsFloor = (0.0004 + a * 0.0032) / micGainFactor;
+    const attackAlpha = 0.70 - a * 0.38;
+    const hangoverFrames = Math.round(56 - a * 30); // 530ms .. 260ms
+    const closedFloor = a >= 0.45 ? 0.0 : (1 - a / 0.45) * 0.06;
+
+    vadEma = vadEma * (1 - attackAlpha) + effectiveVad * attackAlpha;
+    const activeThreshold = gateOpen ? closeVadThreshold : openVadThreshold;
+    const isSpeechFrame =
+      (vadEma >= activeThreshold && denoisedRms >= rmsFloor) ||
+      (effectiveVad >= Math.min(0.92, openVadThreshold + 0.10) && denoisedRms >= rmsFloor * 1.35);
+
+    if (isSpeechFrame) {
+      gateOpen = true;
+      hangoverCounter = hangoverFrames;
+    } else if (hangoverCounter > 0) {
+      hangoverCounter--;
+      gateOpen = true;
+    } else {
+      gateOpen = false;
+    }
+
+    const targetGain = gateOpen ? 1.0 : closedFloor;
+    const rampCoeff = targetGain > currentGateGain ? gateAttackCoeff : gateReleaseCoeff;
+
+    for (let i = 0; i < frameSize; i++) {
+      currentGateGain += (targetGain - currentGateGain) * rampCoeff;
+      outSamples[i] = frameBuf[i] * currentGateGain;
+    }
+
+    metrics.vad = effectiveVad;
+    metrics.vadEma = vadEma;
+    metrics.gateOpen = gateOpen;
+    metrics.denoisedRms = denoisedRms;
+    metrics.updatedAt = Date.now();
+  };
+
+  // Caminho principal: AudioWorkletNode em thread dedicada de áudio + bridge de 480 amostras sem alocação contínua
+  if (typeof AudioWorkletNode !== 'undefined' && audioContext.audioWorklet && typeof URL?.createObjectURL === 'function') {
+    const workletCode = `
+      class RnnoiseBridgeProcessor extends AudioWorkletProcessor {
+        constructor(options) {
+          super();
+          const opts = (options && options.processorOptions) || {};
+          this.frameSize = opts.frameSize || 480;
+          this.targetRate = 48000;
+          this.srcRate = sampleRate || 48000;
+          this.needsResample = Math.abs(this.srcRate - this.targetRate) > 1;
+          this.stepIn = this.srcRate / this.targetRate;
+          this.stepOut = this.targetRate / this.srcRate;
+
+          this.ringSize = 16384;
+          this.ringMask = 16383;
+          this.inRing = new Float32Array(this.ringSize);
+          this.inWrite = 0;
+          this.inRead = 0;
+          this.inCount = 0;
+
+          this.outRing = new Float32Array(this.ringSize);
+          this.outWrite = 0;
+          this.outRead = 0;
+          this.outCount = 0;
+
+          this.rawInBuf = new Float32Array(4096);
+          this.rawInLen = 0;
+          this.inPhase = 0;
+
+          this.outPhase = 0;
+          this.prebufferSamples = this.frameSize * 2; // ~20ms de folga anti-jitter
+          this.maxOutSamples = this.frameSize * 8; // ~80ms teto de latência
+          this.primed = false;
+
+          this.enabled = opts.enabled !== false;
+          this.destroyed = false;
+          this.wetMix = 0.0;
+          this.fadeInGain = 0.0;
+          this.lastOutSample = 0.0;
+
+          this.port.onmessage = (event) => {
+            const msg = event.data;
+            if (!msg) return;
+            if (msg.type === 'destroy') {
+              this.destroyed = true;
+              return;
+            }
+            if (msg.type === 'config') {
+              const nextEnabled = !!msg.enabled;
+              if (nextEnabled !== this.enabled) {
+                this.enabled = nextEnabled;
+                if (!nextEnabled) {
+                  this.inWrite = this.inRead = this.inCount = 0;
+                  this.outWrite = this.outRead = this.outCount = 0;
+                  this.rawInLen = 0;
+                  this.inPhase = 0;
+                  this.outPhase = 0;
+                  this.primed = false;
+                  this.fadeInGain = 0.0;
+                }
+              }
+              return;
+            }
+            if (msg instanceof Float32Array) {
+              const len = msg.length;
+              for (let i = 0; i < len; i++) {
+                this.outRing[this.outWrite] = msg[i];
+                this.outWrite = (this.outWrite + 1) & this.ringMask;
+              }
+              this.outCount += len;
+              if (this.outCount > this.maxOutSamples) {
+                const trim = this.outCount - this.prebufferSamples;
+                this.outRead = (this.outRead + trim) & this.ringMask;
+                this.outCount -= trim;
+                this.outPhase = 0;
+                this.fadeInGain = 0.0;
+              }
+              if (!this.primed && this.outCount >= this.prebufferSamples) {
+                this.primed = true;
+              }
+            }
+          };
+        }
+
+        _pushIn48k(s) {
+          if (this.inCount >= this.ringSize - 1) {
+            this.inRead = (this.inRead + this.frameSize) & this.ringMask;
+            this.inCount -= this.frameSize;
+          }
+          this.inRing[this.inWrite] = s;
+          this.inWrite = (this.inWrite + 1) & this.ringMask;
+          this.inCount++;
+        }
+
+        process(inputs, outputs) {
+          const outCh = outputs[0] && outputs[0][0];
+          if (!outCh) return true;
+          const n = outCh.length;
+
+          if (this.destroyed) {
+            outCh.fill(0);
+            return false;
+          }
+
+          const inCh = inputs[0] && inputs[0][0];
+          if (this.enabled) {
+            if (!this.needsResample) {
+              if (inCh) {
+                for (let i = 0; i < inCh.length; i++) {
+                  this._pushIn48k(inCh[i]);
+                }
+              } else {
+                for (let i = 0; i < n; i++) this._pushIn48k(0);
+              }
+            } else {
+              const srcLen = inCh ? inCh.length : n;
+              if (this.rawInLen + srcLen <= this.rawInBuf.length) {
+                if (inCh) this.rawInBuf.set(inCh, this.rawInLen);
+                else this.rawInBuf.fill(0, this.rawInLen, this.rawInLen + srcLen);
+                this.rawInLen += srcLen;
+              }
+              while (this.inPhase + 1 < this.rawInLen) {
+                const idx = this.inPhase | 0;
+                const frac = this.inPhase - idx;
+                const s0 = this.rawInBuf[idx];
+                const s1 = this.rawInBuf[idx + 1];
+                this._pushIn48k(s0 + (s1 - s0) * frac);
+                this.inPhase += this.stepIn;
+              }
+              const consumedIn = Math.min(this.rawInLen, Math.floor(this.inPhase));
+              if (consumedIn > 0) {
+                this.rawInBuf.copyWithin(0, consumedIn, this.rawInLen);
+                this.rawInLen -= consumedIn;
+                this.inPhase -= consumedIn;
+              }
+            }
+
+            while (this.inCount >= this.frameSize) {
+              const frame = new Float32Array(this.frameSize);
+              for (let i = 0; i < this.frameSize; i++) {
+                frame[i] = this.inRing[this.inRead];
+                this.inRead = (this.inRead + 1) & this.ringMask;
+              }
+              this.inCount -= this.frameSize;
+              this.port.postMessage(frame, [frame.buffer]);
+            }
+          }
+
+          const targetWet = this.enabled ? 1.0 : 0.0;
+          const mixStep = 1.0 / 192.0; // ~4ms crossfade entre bypass e RNNoise
+
+          for (let i = 0; i < n; i++) {
+            if (this.wetMix < targetWet) {
+              this.wetMix = Math.min(targetWet, this.wetMix + mixStep);
+            } else if (this.wetMix > targetWet) {
+              this.wetMix = Math.max(targetWet, this.wetMix - mixStep);
+            }
+
+            let wetSample = 0.0;
+            if (this.primed) {
+              if (!this.needsResample) {
+                if (this.outCount > 0) {
+                  wetSample = this.outRing[this.outRead];
+                  this.outRead = (this.outRead + 1) & this.ringMask;
+                  this.outCount--;
+                  if (this.fadeInGain < 1.0) {
+                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.008);
+                    wetSample *= this.fadeInGain;
+                  }
+                  this.lastOutSample = wetSample;
+                } else {
+                  // Sub-fluxo eventual: decai suavemente a partir da última amostra (zero estalo)
+                  this.lastOutSample *= 0.985;
+                  wetSample = this.lastOutSample;
+                  this.fadeInGain = 0.0;
+                }
+              } else {
+                const idx0 = Math.floor(this.outPhase);
+                if (idx0 + 1 < this.outCount) {
+                  const frac = this.outPhase - idx0;
+                  const s0 = this.outRing[(this.outRead + idx0) & this.ringMask];
+                  const s1 = this.outRing[(this.outRead + idx0 + 1) & this.ringMask];
+                  wetSample = s0 + (s1 - s0) * frac;
+                  this.outPhase += this.stepOut;
+                  if (this.fadeInGain < 1.0) {
+                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.008);
+                    wetSample *= this.fadeInGain;
+                  }
+                  this.lastOutSample = wetSample;
+                } else {
+                  this.lastOutSample *= 0.985;
+                  wetSample = this.lastOutSample;
+                  this.fadeInGain = 0.0;
+                }
+              }
+            }
+
+            const drySample = inCh ? inCh[i] : 0.0;
+            outCh[i] = drySample * (1.0 - this.wetMix) + wetSample * this.wetMix;
+          }
+
+          if (this.primed && this.needsResample) {
+            const consumedOut = Math.min(Math.max(0, this.outCount - 1), Math.floor(this.outPhase));
+            if (consumedOut > 0) {
+              this.outRead = (this.outRead + consumedOut) & this.ringMask;
+              this.outCount -= consumedOut;
+              this.outPhase -= consumedOut;
+            }
+          }
+
+          return true;
+        }
+      }
+      registerProcessor('rnnoise-bridge-processor', RnnoiseBridgeProcessor);
+    `;
+
+    let blobUrl = null;
+    try {
+      blobUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+      await audioContext.audioWorklet.addModule(blobUrl);
+      if (destroyed || audioContext.state === 'closed') {
+        throw new Error('AudioContext fechado durante addModule');
+      }
+      const initialCfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
+      let lastPostedEnabled = !!initialCfg.enabled;
+      const workletNode = new AudioWorkletNode(audioContext, 'rnnoise-bridge-processor', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        processorOptions: {
+          frameSize,
+          enabled: lastPostedEnabled
+        }
+      });
+
+      const cfgInterval = setInterval(() => {
+        if (destroyed) {
+          clearInterval(cfgInterval);
+          return;
+        }
+        const cfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
+        const nextEnabled = !!cfg.enabled;
+        if (nextEnabled !== lastPostedEnabled) {
+          lastPostedEnabled = nextEnabled;
+          try { workletNode.port.postMessage({ type: 'config', enabled: nextEnabled }); } catch (e) {}
+        }
+      }, 60);
+
+      workletNode.port.onmessage = (event) => {
+        if (destroyed) return;
+        const inFrame = event.data;
+        if (!(inFrame instanceof Float32Array) || inFrame.length !== frameSize) return;
+        processRnnoiseFrame(inFrame, inFrame);
+        try {
+          workletNode.port.postMessage(inFrame, [inFrame.buffer]);
+        } catch (e) {}
+      };
+
+      return {
+        node: workletNode,
+        getMetrics: () => metrics,
+        destroy: () => {
+          if (destroyed) return;
+          destroyed = true;
+          clearInterval(cfgInterval);
+          try { workletNode.port.postMessage({ type: 'destroy' }); } catch (e) {}
+          try { workletNode.port.onmessage = null; } catch (e) {}
+          try { workletNode.disconnect(); } catch (e) {}
+          try { primaryState.destroy(); } catch (e) {}
+        }
+      };
+    } catch (workletErr) {
+      console.warn('[WebRTC] AudioWorklet RNNoise indisponível, usando ScriptProcessor 2048:', workletErr);
+    } finally {
+      if (blobUrl) {
+        try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+      }
+    }
+  }
+
+  // Fallback resiliente: ScriptProcessorNode de 2048 amostras (~42ms) sem cortes abruptos em sub-fluxo
+  const bufferSize = 2048;
+  const scriptNode = audioContext.createScriptProcessor(bufferSize, 1, 1);
+
+  const inQueue = new Float32Array(32768);
+  let inLen = 0;
+  const initialSeed = Math.max(frameSize, Math.ceil(bufferSize * (targetRate / srcRate)) + frameSize);
+  const outQueue = new Float32Array(32768);
+  let outLen = Math.min(outQueue.length - bufferSize, initialSeed);
+  outQueue.fill(0, 0, outLen);
+
+  const rawInQueue = new Float32Array(8192);
+  let rawInLen = 0;
+  const tmpInFrame = new Float32Array(frameSize);
+  const tmpOutFrame = new Float32Array(frameSize);
+  let inPhase = 0;
+  let outPhase = 0;
+  let lastOutSample = 0;
+
   const resetQueues = () => {
     inLen = 0;
     outLen = Math.min(outQueue.length - bufferSize, initialSeed);
     outQueue.fill(0, 0, outLen);
-    prevInSample = 0;
+    rawInLen = 0;
     inPhase = 0;
     outPhase = 0;
-    vadEma = 0;
-    gateOpen = false;
-    hangoverCounter = 0;
-    currentGateGain = 1.0;
+    lastOutSample = 0;
+    resetDspState();
   };
 
   scriptNode.onaudioprocess = (event) => {
@@ -118,8 +499,6 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
 
     const cfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
     const enabled = !!cfg.enabled;
-    const aggressiveness = Math.max(10, Math.min(100, Number(cfg.aggressiveness) || 65));
-    const micGainFactor = Math.max(1.0, Math.min(3.0, (Number(cfg.micGain) || 160) / 100));
 
     if (!enabled) {
       if (inLen > 0) resetQueues();
@@ -128,7 +507,6 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
       return;
     }
 
-    // 1) Empurra amostras de entrada para a fila em 48kHz
     if (!needsResample) {
       const space = inQueue.length - inLen;
       const toCopy = Math.min(input.length, space);
@@ -138,131 +516,70 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
       }
     } else {
       const stepIn = srcRate / targetRate;
-      let count = 0;
-      while (inPhase < input.length && count < tmpResampledIn.length) {
+      const spaceRaw = rawInQueue.length - rawInLen;
+      const toCopyRaw = Math.min(input.length, spaceRaw);
+      if (toCopyRaw > 0) {
+        rawInQueue.set(input.subarray(0, toCopyRaw), rawInLen);
+        rawInLen += toCopyRaw;
+      }
+      while (inPhase + 1 < rawInLen && inLen < inQueue.length) {
         const idx0 = Math.floor(inPhase);
         const frac = inPhase - idx0;
-        const s0 = idx0 < 0 ? prevInSample : input[idx0];
-        const s1 = idx0 + 1 < input.length ? input[idx0 + 1] : input[input.length - 1];
-        tmpResampledIn[count++] = s0 + (s1 - s0) * frac;
+        inQueue[inLen++] = rawInQueue[idx0] + (rawInQueue[idx0 + 1] - rawInQueue[idx0]) * frac;
         inPhase += stepIn;
       }
-      inPhase -= input.length;
-      if (input.length > 0) prevInSample = input[input.length - 1];
-      const space = inQueue.length - inLen;
-      const toCopy = Math.min(count, space);
-      if (toCopy > 0) {
-        inQueue.set(tmpResampledIn.subarray(0, toCopy), inLen);
-        inLen += toCopy;
+      const consumedIn = Math.min(rawInLen, Math.floor(inPhase));
+      if (consumedIn > 0) {
+        rawInQueue.copyWithin(0, consumedIn, rawInLen);
+        rawInLen -= consumedIn;
+        inPhase -= consumedIn;
       }
     }
 
-    // 2) Processa todos os blocos completos de 480 amostras (10ms @ 48kHz)
-    const a = aggressiveness / 100; // 0.10 .. 1.00
-    const vadThreshold = 0.20 + a * 0.64; // 0.264 .. 0.840
-    const rmsFloor = (0.0005 + a * 0.0038) / micGainFactor; // Escala com o ganho manual para preservar mics muito baixos
-    const attackAlpha = 0.72 - a * 0.44; // 0.676 .. 0.280
-    const hangoverFrames = Math.round(52 - a * 34); // 490ms .. 180ms
-    const closedFloor = a >= 0.40 ? 0.0 : (1 - a / 0.40) * 0.08;
-    const secondPassBlend = aggressiveness >= 70 ? Math.min(1, (aggressiveness - 70) / 30) : 0;
-
     while (inLen >= frameSize) {
-      for (let i = 0; i < frameSize; i++) {
-        frameBuf[i] = inQueue[i] * 32767.0;
-      }
+      tmpInFrame.set(inQueue.subarray(0, frameSize));
       inQueue.copyWithin(0, frameSize, inLen);
       inLen -= frameSize;
 
-      const vad1 = primaryState.processFrame(frameBuf);
-      let effectiveVad = vad1;
-
-      if (secondPassBlend > 0.01) {
-        secondFrameBuf.set(frameBuf);
-        const vad2 = secondaryState.processFrame(secondFrameBuf);
-        const keepPrimary = 1 - secondPassBlend;
-        for (let i = 0; i < frameSize; i++) {
-          frameBuf[i] = (frameBuf[i] * keepPrimary + secondFrameBuf[i] * secondPassBlend) / 32767.0;
-        }
-        effectiveVad = vad1 * (1 - secondPassBlend * 0.35) + vad2 * (secondPassBlend * 0.35);
-      } else {
-        for (let i = 0; i < frameSize; i++) {
-          frameBuf[i] /= 32767.0;
-        }
-      }
-
-      let sumSq = 0;
-      for (let i = 0; i < frameSize; i++) {
-        const s = frameBuf[i];
-        sumSq += s * s;
-      }
-      const denoisedRms = Math.sqrt(sumSq / frameSize);
-
-      vadEma = vadEma * (1 - attackAlpha) + effectiveVad * attackAlpha;
-      const isSpeechFrame =
-        (vadEma >= vadThreshold && denoisedRms >= rmsFloor) ||
-        (effectiveVad >= Math.min(0.95, vadThreshold + 0.12) && denoisedRms >= rmsFloor * 1.45);
-
-      if (isSpeechFrame) {
-        gateOpen = true;
-        hangoverCounter = hangoverFrames;
-      } else if (hangoverCounter > 0) {
-        hangoverCounter--;
-        gateOpen = true;
-      } else {
-        gateOpen = false;
-      }
-
-      const targetGain = gateOpen ? 1.0 : closedFloor;
-      const rampCoeff = targetGain > currentGateGain ? 0.065 : 0.018;
+      processRnnoiseFrame(tmpInFrame, tmpOutFrame);
 
       if (outLen + frameSize <= outQueue.length) {
-        for (let i = 0; i < frameSize; i++) {
-          currentGateGain += (targetGain - currentGateGain) * rampCoeff;
-          outQueue[outLen + i] = frameBuf[i] * currentGateGain;
-        }
+        outQueue.set(tmpOutFrame, outLen);
         outLen += frameSize;
       }
-
-      metrics.vad = effectiveVad;
-      metrics.vadEma = vadEma;
-      metrics.gateOpen = gateOpen;
-      metrics.denoisedRms = denoisedRms;
-      metrics.updatedAt = Date.now();
     }
 
-    // 3) Entrega exatamente output.length amostras para o Web Audio
     if (!needsResample) {
       const available = Math.min(output.length, outLen);
       if (available > 0) {
         output.set(outQueue.subarray(0, available), 0);
+        lastOutSample = output[available - 1];
         outQueue.copyWithin(0, available, outLen);
         outLen -= available;
       }
-      if (available < output.length) {
-        output.fill(0, available);
+      for (let i = available; i < output.length; i++) {
+        lastOutSample *= 0.985;
+        output[i] = lastOutSample;
       }
     } else {
       const stepOut = targetRate / srcRate;
-      let consumed = 0;
       for (let i = 0; i < output.length; i++) {
         const idx0 = Math.floor(outPhase);
-        const frac = outPhase - idx0;
         if (idx0 + 1 < outLen) {
+          const frac = outPhase - idx0;
           output[i] = outQueue[idx0] + (outQueue[idx0 + 1] - outQueue[idx0]) * frac;
-        } else if (idx0 < outLen) {
-          output[i] = outQueue[idx0];
+          lastOutSample = output[i];
+          outPhase += stepOut;
         } else {
-          output[i] = 0;
+          lastOutSample *= 0.985;
+          output[i] = lastOutSample;
         }
-        outPhase += stepOut;
       }
-      consumed = Math.min(outLen, Math.floor(outPhase));
+      const consumed = Math.min(Math.max(0, outLen - 1), Math.floor(outPhase));
       if (consumed > 0) {
         outQueue.copyWithin(0, consumed, outLen);
         outLen -= consumed;
         outPhase -= consumed;
-      } else if (outLen === 0) {
-        outPhase = 0;
       }
     }
   };
@@ -276,7 +593,6 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
       try { scriptNode.onaudioprocess = null; } catch (e) {}
       try { scriptNode.disconnect(); } catch (e) {}
       try { primaryState.destroy(); } catch (e) {}
-      try { secondaryState.destroy(); } catch (e) {}
     }
   };
 }
@@ -403,17 +719,28 @@ export class TavernWebRTC {
       accountHandle: options.accountHandle || null,
       accountUsername: options.accountUsername || null,
       clientOwnerId: options.clientOwnerId || null,
+      sessionId: options.sessionId || ('sess_' + Math.random().toString(36).substring(2, 10)),
       isAdmin: !!options.isAdmin,
       audioMuted: false,
       videoOff: false,
       isScreenSharing: false,
       hasScreenAudio: false,
       // Observador: só assiste/ouve os jogadores; fala apenas com outros observadores
-      observer: !!options.observer,
+      observer: !!(options.observer && !options.adminMonitor),
+      // Modo Admin: apenas administra e monitora em sigilo (sem mic/cam e isolado inclusive de observadores)
+      adminMonitor: !!(options.adminMonitor && options.isAdmin),
       // Sala privada: ocultada da lista pública de salas online
       roomPrivate: !!options.isPrivate
     };
-    this.isObserver = !!options.observer;
+    this._takenOver = false;
+    this.isAdminMonitor = !!(options.adminMonitor && options.isAdmin);
+    this.isObserver = this.isAdminMonitor ? false : !!options.observer;
+    if (this.isAdminMonitor) {
+      this.userInfo.audioMuted = true;
+      this.userInfo.videoOff = true;
+      this.userInfo.observer = false;
+      this.userInfo.adminMonitor = true;
+    }
     this.isPrivate = !!options.isPrivate;
     this.isPermanent = !!options.isPermanent;
     // Todos os registros da sala no Firebase (inclui quem foi ignorado), usado no limite de 15 pessoas
@@ -483,17 +810,18 @@ export class TavernWebRTC {
     this.noiseSuppressionMode = options.noiseSuppressionMode || 'rnnoise';
     this.noiseGateThreshold = options.noiseGateThreshold !== undefined ? options.noiseGateThreshold : 14;
     this.noiseSuppressionAggressiveness = options.noiseSuppressionAggressiveness !== undefined
-      ? Math.max(10, Math.min(100, Number(options.noiseSuppressionAggressiveness) || 65))
-      : 65;
+      ? Math.max(10, Math.min(100, Number(options.noiseSuppressionAggressiveness) || 40))
+      : 40;
     this.micGain = options.micGain !== undefined ? Math.max(50, Math.min(300, Number(options.micGain) || 160)) : 160;
     this.highpassFilter = null;
     this.micBoostGain = null;
     this.micCompressor = null;
+    this.micLimiter = null;
     this.rnnoiseProcessor = null;
     this._rnnoiseAttachToken = 0;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.0.3';
+    this.appVersion = options.appVersion || '2.0.4';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -614,6 +942,18 @@ export class TavernWebRTC {
     if (this.localStream) {
       this.localStream.getTracks().forEach(t => t.stop());
       this.localStream = null;
+    }
+
+    // Modo Admin isolado nunca solicita microfone/câmera nem transmite mídia
+    if (this.isAdminMonitor) {
+      this.hasAudioDevice = false;
+      this.userInfo.audioMuted = true;
+      this.userInfo.videoOff = true;
+      this.userInfo.noAudioDevice = true;
+      this.localStream = new MediaStream();
+      this.userInfo.voiceStreamId = null;
+      this.onLocalStreamReady(this.localStream, this.getRawVideoStream());
+      return this.localStream;
     }
 
     const isExplicitAudioId = !!(this.selectedAudioDeviceId && this.selectedAudioDeviceId !== 'default' && this.selectedAudioDeviceId !== 'communications');
@@ -747,6 +1087,9 @@ export class TavernWebRTC {
    * Solicita/reativa apenas o microfone em uma chamada já ativa (sem derrubar a câmera ou conexão)
    */
   async requestMicrophoneAccess() {
+    if (this.isAdminMonitor) {
+      return { ok: false, error: new Error('Modo Admin não utiliza microfone') };
+    }
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       return { ok: false, error: new Error('getUserMedia indisponível') };
     }
@@ -897,8 +1240,8 @@ export class TavernWebRTC {
   _getEffectiveHighpassFreq() {
     if (this.noiseSuppressionMode === 'none') return 10;
     if (this.noiseSuppressionMode === 'noisegate') return 80;
-    const a = (this.noiseSuppressionAggressiveness || 65) / 100;
-    return Math.round(70 + a * 90); // 79Hz (10%) -> 129Hz (65%) -> 160Hz (100%)
+    const a = (this.noiseSuppressionAggressiveness || 40) / 100;
+    return Math.round(70 + a * 90); // 79Hz (10%) -> 106Hz (40%) -> 160Hz (100%)
   }
 
   _rewireAudioChain() {
@@ -965,7 +1308,7 @@ export class TavernWebRTC {
       if (!AudioCtx) return;
 
       try {
-        this.audioContext = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+        this.audioContext = new AudioCtx({ sampleRate: 48000, latencyHint: 'balanced' });
       } catch (rateErr) {
         this.audioContext = new AudioCtx();
       }
@@ -1003,6 +1346,23 @@ export class TavernWebRTC {
       this.micCompressor.attack.setValueAtTime(0.003, this.audioContext.currentTime);
       this.micCompressor.release.setValueAtTime(0.16, this.audioContext.currentTime);
 
+      // Limitador macio final (soft-clipper) para impedir estalos digitais no encoder Opus com ganho alto
+      this.micLimiter = this.audioContext.createWaveShaper();
+      const limiterSamples = 2048;
+      const limiterCurve = new Float32Array(limiterSamples);
+      for (let i = 0; i < limiterSamples; i++) {
+        const x = (i * 2) / (limiterSamples - 1) - 1;
+        const abs = Math.abs(x);
+        if (abs <= 0.85) {
+          limiterCurve[i] = x;
+        } else {
+          const shaped = 0.85 + 0.135 * Math.tanh((abs - 0.85) / 0.15);
+          limiterCurve[i] = x < 0 ? -shaped : shaped;
+        }
+      }
+      this.micLimiter.curve = limiterCurve;
+      this.micLimiter.oversample = '2x';
+
       // Analisador após RNNoise + ganho para refletir somente voz limpa
       this.analyser = this.audioContext.createAnalyser();
       this.analyser.fftSize = 1024;
@@ -1012,13 +1372,14 @@ export class TavernWebRTC {
       this.audioDestination = this.audioContext.createMediaStreamDestination();
 
       // CONEXÃO DE ÁUDIO:
-      // source -> highpass -> [rnnoiseNode (se ativo)] -> micBoostGain -> analyser & noiseGateGain -> compressor -> destino
+      // source -> highpass -> [rnnoiseNode (se ativo)] -> micBoostGain -> analyser & noiseGateGain -> compressor -> limiter -> destino
       source.connect(this.highpassFilter);
       this._rewireAudioChain();
       this.micBoostGain.connect(this.analyser);
       this.micBoostGain.connect(this.noiseGateGain);
       this.noiseGateGain.connect(this.micCompressor);
-      this.micCompressor.connect(this.audioDestination);
+      this.micCompressor.connect(this.micLimiter);
+      this.micLimiter.connect(this.audioDestination);
 
       // Mantém o grafo ativo em 100% dos navegadores (mesmo sem peers conectados) sem vazar som local
       const silentPull = this.audioContext.createGain();
@@ -1067,6 +1428,7 @@ export class TavernWebRTC {
       let wasSpeaking = false;
       let gateIsOpen = false;
       let lastSpokeTime = 0;
+      let lastGateGainTarget = 1.0;
 
       if (this.audioMeterInterval) clearInterval(this.audioMeterInterval);
 
@@ -1082,7 +1444,8 @@ export class TavernWebRTC {
             this.onSpeakingState('local', false, 0);
             this.onNoiseGateState(false, 0, this.noiseGateThreshold);
           }
-          if (this.noiseGateGain && this.audioContext) {
+          if (this.noiseGateGain && this.audioContext && lastGateGainTarget !== 0.0) {
+            lastGateGainTarget = 0.0;
             this.noiseGateGain.gain.setTargetAtTime(0.0, this.audioContext.currentTime, 0.02);
           }
           return;
@@ -1128,7 +1491,7 @@ export class TavernWebRTC {
         } else {
           if (isRnnoise) {
             // Fallback enquanto WASM inicializa ou em segundo plano
-            const a = (this.noiseSuppressionAggressiveness || 65) / 100;
+            const a = (this.noiseSuppressionAggressiveness || 40) / 100;
             openThreshold = 1.0 + a * 2.8;
             closeThreshold = Math.max(0.4, openThreshold * 0.45);
             hangoverMs = Math.round(520 - a * 300);
@@ -1149,16 +1512,25 @@ export class TavernWebRTC {
         }
 
         if (this.audioContext && this.noiseGateGain) {
+          let nextGainTarget = 1.0;
+          let nextTau = 0.012;
           if (isNone || this.isBackgroundAudioMode) {
-            this.noiseGateGain.gain.setTargetAtTime(1.0, this.audioContext.currentTime, 0.01);
+            nextGainTarget = 1.0;
+            nextTau = 0.012;
           } else if (isRnnoise && this.rnnoiseProcessor) {
-            // Em RNNoise neural ativo, o próprio processador já aplica o portão VAD de 10ms sem cliques
-            this.noiseGateGain.gain.setTargetAtTime(1.0, this.audioContext.currentTime, 0.01);
+            // Em RNNoise neural ativo, o próprio processador já aplica o portão VAD com envelope suave sem cliques
+            nextGainTarget = 1.0;
+            nextTau = 0.012;
           } else if (gateIsOpen) {
-            this.noiseGateGain.gain.setTargetAtTime(1.0, this.audioContext.currentTime, 0.005);
+            nextGainTarget = 1.0;
+            nextTau = 0.008;
           } else {
-            const fallbackClosedGain = isRnnoise && this.noiseSuppressionAggressiveness >= 45 ? 0.0 : 0.03;
-            this.noiseGateGain.gain.setTargetAtTime(fallbackClosedGain, this.audioContext.currentTime, 0.10);
+            nextGainTarget = isRnnoise && this.noiseSuppressionAggressiveness >= 45 ? 0.0 : 0.03;
+            nextTau = 0.085;
+          }
+          if (nextGainTarget !== lastGateGainTarget) {
+            lastGateGainTarget = nextGainTarget;
+            this.noiseGateGain.gain.setTargetAtTime(nextGainTarget, this.audioContext.currentTime, nextTau);
           }
         }
 
@@ -1231,7 +1603,7 @@ export class TavernWebRTC {
    * Define o nível de agressividade do supressor neural RNNoise (10% a 100%)
    */
   setNoiseSuppressionAggressiveness(aggressiveness) {
-    this.noiseSuppressionAggressiveness = Math.max(10, Math.min(100, Number(aggressiveness) || 65));
+    this.noiseSuppressionAggressiveness = Math.max(10, Math.min(100, Number(aggressiveness) || 40));
     if (this.highpassFilter && this.audioContext) {
       this.highpassFilter.frequency.setTargetAtTime(this._getEffectiveHighpassFreq(), this.audioContext.currentTime, 0.02);
     }
@@ -1381,6 +1753,10 @@ export class TavernWebRTC {
    * Define explicitamente o estado de áudio (ativado ou desativado)
    */
   setAudioEnabled(enabled) {
+    if (this.isAdminMonitor) {
+      this.userInfo.audioMuted = true;
+      return true;
+    }
     this.userInfo.audioMuted = !enabled;
     if (enabled && this.audioContext && this.audioContext.state === 'suspended') {
       this.audioContext.resume().catch(() => {});
@@ -1407,6 +1783,7 @@ export class TavernWebRTC {
    * Muta ou desmuta microfone
    */
   toggleAudio(forceState = null) {
+    if (this.isAdminMonitor) return true;
     const nextMuted = forceState !== null ? forceState : !this.userInfo.audioMuted;
     return this.setAudioEnabled(!nextMuted);
   }
@@ -1430,6 +1807,10 @@ export class TavernWebRTC {
    * Liga ou desliga câmera (adquire dispositivo sob demanda se estava desligada ao entrar)
    */
   async toggleVideo(forceState = null) {
+    if (this.isAdminMonitor) {
+      this.userInfo.videoOff = true;
+      return true;
+    }
     let videoTrack = this.localStream?.getVideoTracks()[0];
     const wantVideoOn = forceState !== null ? !forceState : this.userInfo.videoOff;
 
@@ -1615,6 +1996,7 @@ export class TavernWebRTC {
    * nunca reutilizando o slot reservado da câmera (evita tela preta ao abrir câmera/transmissão).
    */
   ensureScreenTracksAttached(peerObj) {
+    if (this.isAdminMonitor || this.isObserver) return false;
     if (!this.isScreenSharing || !this.screenStream || !peerObj || !peerObj.connection) return false;
     const pc = peerObj.connection;
     if (pc.connectionState === 'closed') return false;
@@ -1644,6 +2026,7 @@ export class TavernWebRTC {
    * Inicia compartilhamento de tela ou janela de aplicativo com opções completas de áudio e resolução
    */
   async startScreenShare(options = {}) {
+    if (this.isAdminMonitor || this.isObserver) return false;
     const {
       sourceId = null,
       sourceType = 'screen', // 'screen' (tela inteira) ou 'window' (janela de aplicativo)
@@ -2302,28 +2685,33 @@ export class TavernWebRTC {
       }
 
       if (!existingPeers.exists()) {
-        await remove(ref(this.firebaseDb, `rooms/${this.roomId}/chat`));
-        await remove(ref(this.firebaseDb, `rooms/${this.roomId}/observerChat`));
-        if (isPerm) {
-          const preservedMeta = {
-            ...(metaVal && typeof metaVal === 'object' ? metaVal : {}),
-            isPermanent: true,
-            isPrivate: metaVal && typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!this.isPrivate,
-            updatedAt: Date.now()
-          };
-          this.isPrivate = !!preservedMeta.isPrivate;
-          await set(metaRef, removeUndefined(preservedMeta)).catch(() => {});
-        } else if (this.isPrivate) {
-          await set(metaRef, { isPrivate: true, updatedAt: Date.now() });
+        if (this.isAdminMonitor) {
+          // Admin entrando em sala vazia ou em transição não apaga chats nem altera meta da sala
+          this.isPrivate = !!(metaVal && metaVal.isPrivate);
         } else {
-          await remove(metaRef).catch(() => {});
+          await remove(ref(this.firebaseDb, `rooms/${this.roomId}/chat`));
+          await remove(ref(this.firebaseDb, `rooms/${this.roomId}/observerChat`));
+          if (isPerm) {
+            const preservedMeta = {
+              ...(metaVal && typeof metaVal === 'object' ? metaVal : {}),
+              isPermanent: true,
+              isPrivate: metaVal && typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!this.isPrivate,
+              updatedAt: Date.now()
+            };
+            this.isPrivate = !!preservedMeta.isPrivate;
+            await set(metaRef, removeUndefined(preservedMeta)).catch(() => {});
+          } else if (this.isPrivate) {
+            await set(metaRef, { isPrivate: true, updatedAt: Date.now() });
+          } else {
+            await remove(metaRef).catch(() => {});
+          }
         }
       } else {
         const peersObj = existingPeers.val() || {};
-        const anyPrivatePeer = Object.values(peersObj).some(p => p && p.roomPrivate === true);
+        const anyPrivatePeer = Object.values(peersObj).some(p => p && p.roomPrivate === true && !p.adminMonitor);
         if (metaVal?.isPrivate === true || anyPrivatePeer) {
           this.isPrivate = true;
-          if (metaVal?.isPrivate !== true) {
+          if (!this.isAdminMonitor && metaVal?.isPrivate !== true) {
             const nextMeta = {
               ...(metaVal && typeof metaVal === 'object' ? metaVal : {}),
               isPrivate: true,
@@ -2483,8 +2871,12 @@ export class TavernWebRTC {
       unsubscribeSignals();
       Promise.resolve(remove(myPeerRef))
         .then(() => remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals/${myPeerIdSnapshot}`)))
-        .then(() => get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/peers`)))
+        .then(() => {
+          if (this._takenOver) return null;
+          return get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/peers`));
+        })
         .then(async (snap) => {
+          if (!snap) return;
           // Se ninguém sobrou, preserva salas permanentes e apaga apenas salas temporárias
           if (!snap.exists()) {
             const metaSnap = await get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta`)).catch(() => null);
@@ -2776,18 +3168,20 @@ export class TavernWebRTC {
     // Se já criamos uma entrada antecipada (ex.: oferta chegou antes de peersRef), promove os metadados reais
     if (this.peers.has(peerId)) {
       const existing = this.peers.get(peerId);
-      const wasObserver = !!existing.peerInfo?.observer;
-      const nowObserver = !!(peerInfo && peerInfo.observer);
+      const wasObserver = !!(existing.peerInfo?.observer && !existing.peerInfo?.adminMonitor);
+      const wasAdminMonitor = !!existing.peerInfo?.adminMonitor;
+      const nowObserver = !!(peerInfo && peerInfo.observer && !peerInfo.adminMonitor);
+      const nowAdminMonitor = !!(peerInfo && peerInfo.adminMonitor);
       const mergedPeerInfo = { ...existing.peerInfo, ...peerInfo, _isPlaceholder: false };
       if (peerInfo && peerInfo.customAvatar === undefined && existing.peerInfo?.customAvatar !== undefined) {
         mergedPeerInfo.customAvatar = existing.peerInfo.customAvatar;
       }
       existing.peerInfo = mergedPeerInfo;
-      if (nowObserver !== wasObserver) {
+      if (nowObserver !== wasObserver || nowAdminMonitor !== wasAdminMonitor) {
         // Tipo de participante mudou em relação ao placeholder: recria com trilhas corretas
         this.closePeer(peerId);
       } else {
-        if (!nowObserver && existing.remoteStream) {
+        if (!nowObserver && !nowAdminMonitor && existing.remoteStream) {
           this.onPeerStreamAdded(peerId, existing.peerInfo, existing.remoteStream);
         }
         if (typeof this.onPeerInfoUpdated === 'function') {
@@ -2800,12 +3194,15 @@ export class TavernWebRTC {
 
     // Se alguém travou/caiu e reentrou rapidamente com o mesmo nome enquanto a conexão antiga já está morta/falhando, remove o fantasma antigo
     const normalizedNewName = (peerInfo?.name || '').trim().toLowerCase();
-    const peerIsObserver = !!(peerInfo && peerInfo.observer);
+    const peerIsAdminMonitor = !!(peerInfo && peerInfo.adminMonitor);
+    const peerIsObserver = !!(peerInfo && peerInfo.observer && !peerIsAdminMonitor);
     if (normalizedNewName) {
       for (const [oldId, oldPeer] of Array.from(this.peers.entries())) {
         if (oldId === peerId) continue;
         const oldName = (oldPeer.peerInfo?.name || '').trim().toLowerCase();
-        if (oldName === normalizedNewName && !!oldPeer.peerInfo?.observer === peerIsObserver) {
+        const oldIsObserver = !!(oldPeer.peerInfo?.observer && !oldPeer.peerInfo?.adminMonitor);
+        const oldIsAdminMonitor = !!oldPeer.peerInfo?.adminMonitor;
+        if (oldName === normalizedNewName && oldIsObserver === peerIsObserver && oldIsAdminMonitor === peerIsAdminMonitor) {
           const pc = oldPeer.connection;
           const hbRec = this.peerLocalHeartbeats.get(oldId);
           const hbSilentMs = hbRec ? (Date.now() - hbRec.localAt) : 0;
@@ -2822,9 +3219,9 @@ export class TavernWebRTC {
       }
     }
 
-    const playerPeers = [...this.peers.values()].filter(p => !p.peerInfo?.observer).length;
-    // Jogadores: até 15 na mesa. Observadores não tiram vaga de jogador (ver scheduleObserverCapacityCheck)
-    if ((!peerIsObserver && playerPeers >= (this.isObserver ? 15 : 14)) || this.peers.size >= 20) {
+    const playerPeers = [...this.peers.values()].filter(p => !p.peerInfo?.observer && !p.peerInfo?.adminMonitor).length;
+    // Jogadores: até 15 na mesa. Observadores e Modo Admin não tiram vaga de jogador
+    if ((!peerIsObserver && !peerIsAdminMonitor && playerPeers >= ((this.isObserver || this.isAdminMonitor) ? 15 : 14)) || this.peers.size >= 25) {
       console.warn(`[WebRTC] Limite da malha de 15 participantes atingido. Ignorando ${peerId}`);
       return;
     }
@@ -2839,7 +3236,7 @@ export class TavernWebRTC {
 
     // Se estivermos transmitindo tela quando o novo participante entrar:
     // Garante que as faixas de tela sejam adicionadas imediatamente à conexão deste novo peer
-    if (this.isScreenSharing && this.screenStream) {
+    if (this.isScreenSharing && this.screenStream && !this.isAdminMonitor && !this.isObserver) {
       this.broadcastMetadata();
       this.ensureScreenTracksAttached(peerObj);
     }
@@ -2877,7 +3274,7 @@ export class TavernWebRTC {
 
     // Se o participante que acabou de ser detectado já estiver transmitindo tela,
     // envia um pedido de renegociação para garantir que receberemos os fluxos de vídeo/áudio de tela
-    if (peerInfo && peerInfo.isScreenSharing) {
+    if (peerInfo && peerInfo.isScreenSharing && !peerIsObserver && !peerIsAdminMonitor) {
       setTimeout(() => {
         if (!this._leftRoom && this.peers.has(peerId)) {
           this.sendSignal(peerId, { type: 'request-screen-renegotiation' });
@@ -2929,8 +3326,11 @@ export class TavernWebRTC {
 
     // Adiciona faixas locais de microfone e câmera à conexão.
     // Observador: nada vai para os jogadores; para outros observadores vai só a voz.
-    const peerIsObserver = !!(peerInfo && peerInfo.observer);
-    if (this.localStream && (!this.isObserver || peerIsObserver)) {
+    // Modo Admin: nunca envia áudio nem vídeo para ninguém.
+    const peerIsAdminMonitor = !!(peerInfo && peerInfo.adminMonitor);
+    const peerIsObserver = !!(peerInfo && peerInfo.observer && !peerIsAdminMonitor);
+    const peerIsPassiveOnly = peerIsObserver || peerIsAdminMonitor;
+    if (this.localStream && !this.isAdminMonitor && (!this.isObserver || peerIsObserver)) {
       const tracks = this.isObserver ? this.localStream.getAudioTracks() : this.localStream.getTracks();
       tracks.forEach(track => {
         const sender = pc.addTrack(track, this.localStream);
@@ -2942,26 +3342,32 @@ export class TavernWebRTC {
       });
     }
 
-    // Garante transceivers sendrecv dedicados para voz e câmera ANTES de anexar a transmissão de tela,
+    // Garante transceivers dedicados para voz e câmera ANTES de anexar a transmissão de tela,
     // evitando que addTrack da tela roube o slot reservado para a câmera
     try {
       const transceivers = pc.getTransceivers();
       const screenTracks = this.screenStream ? this.screenStream.getTracks() : [];
       const hasAudioTr = transceivers.some(t => t.sender && t.sender.track && t.sender.track.kind === 'audio' && !screenTracks.includes(t.sender.track));
       const hasVideoTr = transceivers.some(t => t.sender && t.sender.track && t.sender.track.kind === 'video' && !screenTracks.includes(t.sender.track));
-      const localStreams = this.localStream ? [this.localStream] : [];
+      const localStreams = (this.localStream && !this.isAdminMonitor) ? [this.localStream] : [];
+      const defaultAudioDir = this.isAdminMonitor
+        ? (peerIsPassiveOnly ? 'inactive' : 'recvonly')
+        : 'sendrecv';
+      const defaultVideoDir = this.isAdminMonitor
+        ? ((peerIsPassiveOnly || this.audioOnlyDataSaver) ? 'inactive' : 'recvonly')
+        : 'sendrecv';
 
       if (!hasAudioTr) {
-        peerData.voiceTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv', streams: localStreams });
+        peerData.voiceTransceiver = pc.addTransceiver('audio', { direction: defaultAudioDir, streams: localStreams });
       }
       if (!hasVideoTr) {
-        peerData.cameraTransceiver = pc.addTransceiver('video', { direction: 'sendrecv', streams: localStreams });
+        peerData.cameraTransceiver = pc.addTransceiver('video', { direction: defaultVideoDir, streams: localStreams });
       }
       this.applyVideoReceivePreference(pc, peerData);
     } catch (e) {}
 
     // Se estiver transmitindo tela ao conectar novo participante, anexa faixas da tela em transceivers sendonly próprios
-    if (this.isScreenSharing && this.screenStream) {
+    if (this.isScreenSharing && this.screenStream && !this.isAdminMonitor && !this.isObserver) {
       this.ensureScreenTracksAttached(peerData);
     }
 
@@ -3041,7 +3447,7 @@ export class TavernWebRTC {
         peerData.health.cycles = 0;
         peerData.health.lastProgress = Date.now();
         this.applyQualityProfileToConnection(pc, peerData.adaptiveProfile || 'balanced');
-        if (!peerData._tileNotified && !peerData.peerInfo?.observer) {
+        if (!peerData._tileNotified && !peerData.peerInfo?.observer && !peerData.peerInfo?.adminMonitor) {
           peerData._tileNotified = true;
           this.onPeerStreamAdded(peerId, peerData.peerInfo || peerInfo, peerData.remoteStream);
         }
@@ -3059,8 +3465,15 @@ export class TavernWebRTC {
       let stream = event.streams && event.streams[0] ? event.streams[0] : null;
       const latestInfo = peerData.peerInfo || peerInfo;
 
-      // Mídia vinda de observador: jogadores ignoram; observadores só recebem a voz (sem tile no grid)
+      // Modo Admin remoto: nunca emite nem recebe mídia útil
+      if (latestInfo?.adminMonitor) return;
+
+      // Mídia vinda de observador:
+      // - Modo Admin local ignora completamente observadores (não conversa nem ouve observadores)
+      // - Jogadores só recebem quando há sussurro explícito
+      // - Observadores recebem apenas a voz entre observadores (sem tile no grid)
       if (latestInfo?.observer) {
+        if (this.isAdminMonitor) return;
         if (track.kind !== 'audio') return;
         if (!this.isObserver) {
           // Sussurro: o observador manda a voz só para este jogador (sem tile e sem repassar)
@@ -3291,7 +3704,7 @@ export class TavernWebRTC {
    * Envia avatar customizado exclusivamente via WebRTC DataChannel (zero tráfego no Firebase)
    */
   sendAvatarToChannel(channel) {
-    if (!channel || channel.readyState !== 'open' || this.isObserver) return;
+    if (!channel || channel.readyState !== 'open' || this.isObserver || this.isAdminMonitor) return;
     const avatar = this.userInfo?.customAvatar || null;
     try {
       if (!avatar || avatar.length <= 24000) {
@@ -3318,7 +3731,7 @@ export class TavernWebRTC {
   }
 
   broadcastAvatarViaDataChannel() {
-    if (this.isObserver || this._leftRoom) return;
+    if (this.isObserver || this.isAdminMonitor || this._leftRoom) return;
     for (const peer of this.peers.values()) {
       if (peer?.dataChannel && peer.dataChannel.readyState === 'open') {
         this.sendAvatarToChannel(peer.dataChannel);
@@ -3682,7 +4095,10 @@ export class TavernWebRTC {
       }
 
       this.cleanupRemoteAudioAnalyser(peerId);
-      const audioExpected = !(peerData.peerInfo?.observer && !this.isObserver && !peerData.whisperActive);
+      const audioExpected = !(
+        peerData.peerInfo?.adminMonitor ||
+        (peerData.peerInfo?.observer && (!this.isObserver || this.isAdminMonitor) && !peerData.whisperActive)
+      );
       if (audioExpected && pc && pc.connectionState !== 'closed' && !peerData.isPolite) {
         console.warn(`[WebRTC][áudio] Áudio remoto de ${peerId} sem faixa ativa após tolerância (${reason}). Renegociando.`);
         this.retryNegotiation(peerId, 'audio-track-ended');
@@ -3732,7 +4148,7 @@ export class TavernWebRTC {
     // Sussurro: o observador avisa que está falando só comigo (não cria peer novo por isso)
     if (signal.type === 'whisper-state') {
       const whisperPeer = this.peers.get(fromPeerId);
-      if (whisperPeer && whisperPeer.peerInfo?.observer && !this.isObserver) {
+      if (whisperPeer && whisperPeer.peerInfo?.observer && !this.isObserver && !this.isAdminMonitor) {
         whisperPeer.whisperActive = !!signal.active;
         this.onWhisperState(fromPeerId, whisperPeer.peerInfo, !!signal.active, whisperPeer.whisperStream || null);
       }
@@ -4107,6 +4523,7 @@ export class TavernWebRTC {
    * Envia uma mensagem ou rolagem de dados RPG para todos os participantes
    */
   broadcastRpgAction(actionData) {
+    if (this.isAdminMonitor) return;
     const actionId = `${this.myPeerId}_${Date.now()}_${++this._actionSeq}`;
     const rawObj = removeUndefined({
       actionId,
@@ -4173,7 +4590,7 @@ export class TavernWebRTC {
    */
   notifyObserversChanged() {
     const observers = [...this.peers.values()]
-      .filter(p => p.peerInfo?.observer)
+      .filter(p => p.peerInfo?.observer && !p.peerInfo?.adminMonitor)
       .map(p => ({ peerId: p.peerId, name: p.peerInfo.name || 'Observador' }));
     this.onObserversChanged(observers);
   }
@@ -4183,11 +4600,12 @@ export class TavernWebRTC {
    * por último libera a vaga. Cada observador checa só a si mesmo.
    */
   scheduleObserverCapacityCheck() {
-    if (!this.isObserver) return;
+    if (!this.isObserver || this.isAdminMonitor) return;
     if (this.capacityCheckTimer) clearTimeout(this.capacityCheckTimer);
     this.capacityCheckTimer = setTimeout(() => {
       this.capacityCheckTimer = null;
-      const everyone = [...this.roomRoster.values(), { id: this.myPeerId, ...this.userInfo }];
+      const everyone = [...this.roomRoster.values(), { id: this.myPeerId, ...this.userInfo }]
+        .filter(p => !p?.adminMonitor);
       const excess = everyone.length - 15;
       if (excess <= 0) return;
       const newestObservers = everyone
@@ -4208,10 +4626,10 @@ export class TavernWebRTC {
    * @returns {string[]} jogadores que estão recebendo o sussurro agora
    */
   setWhisperTargets(ids) {
-    if (!this.isObserver) return [];
+    if (!this.isObserver || this.isAdminMonitor) return [];
     const wanted = new Set((ids || []).filter(id => {
       const p = this.peers.get(id);
-      return !!(p && p.connection && !p.peerInfo?.observer);
+      return !!(p && p.connection && !p.peerInfo?.observer && !p.peerInfo?.adminMonitor);
     }));
     for (const id of [...this.whisperTargets]) {
       if (!wanted.has(id)) this.stopWhisperTo(id);
@@ -4223,8 +4641,9 @@ export class TavernWebRTC {
   }
 
   startWhisperTo(peerId) {
+    if (!this.isObserver || this.isAdminMonitor) return false;
     const peer = this.peers.get(peerId);
-    if (!peer || !peer.connection || peer.peerInfo?.observer) return false;
+    if (!peer || !peer.connection || peer.peerInfo?.observer || peer.peerInfo?.adminMonitor) return false;
     const track = this.getActiveOutgoingAudioTrack();
     if (!track) return false;
     if (!peer.whisperSender) {
@@ -4287,8 +4706,11 @@ export class TavernWebRTC {
       const now = Date.now();
       const name = peerData.peerInfo?.name || peerId;
       const remoteMuted = !!peerData.peerInfo?.audioMuted;
-      // Observador não manda áudio para jogador (só quando está sussurrando): não é falha
-      const audioExpected = !(peerData.peerInfo?.observer && !this.isObserver && !peerData.whisperActive);
+      // Observador não manda áudio para jogador/Modo Admin; Modo Admin nunca manda áudio: não é falha
+      const audioExpected = !(
+        peerData.peerInfo?.adminMonitor ||
+        (peerData.peerInfo?.observer && (!this.isObserver || this.isAdminMonitor) && !peerData.whisperActive)
+      );
 
       if (bytes < h.lastBytes) {
         h.lastBytes = bytes;
@@ -4898,6 +5320,8 @@ export class TavernWebRTC {
       try { this.audioContext.close(); } catch(e) {}
       this.audioContext = null;
     }
+    this.micCompressor = null;
+    this.micLimiter = null;
 
     this.teardownAppAudio();
 
@@ -5071,6 +5495,8 @@ export class TavernWebRTC {
     try {
       const screenTracks = this.screenStream ? this.screenStream.getTracks() : [];
       const transceivers = pc.getTransceivers();
+      const isPassive = this.isObserver || this.isAdminMonitor;
+      const peerIsPassiveOnly = !!(peerData?.peerInfo?.observer || peerData?.peerInfo?.adminMonitor);
       for (const tr of transceivers) {
         if (!tr || tr.direction === 'stopped') continue;
         const senderKind = tr.sender?.track?.kind;
@@ -5083,15 +5509,17 @@ export class TavernWebRTC {
         }
 
         const isCameraTr = (peerData && tr === peerData.cameraTransceiver) || !!(tr.sender?.track && tr.sender.track.kind === 'video');
-        if (this.audioOnlyDataSaver) {
-          if (isCameraTr && !this.isObserver && !this.userInfo.videoOff && tr.sender?.track) {
+        if (this.isAdminMonitor && peerIsPassiveOnly) {
+          if (tr.direction !== 'inactive') tr.direction = 'inactive';
+        } else if (this.audioOnlyDataSaver) {
+          if (isCameraTr && !isPassive && !this.userInfo.videoOff && tr.sender?.track) {
             if (tr.direction !== 'sendonly') tr.direction = 'sendonly';
           } else {
             if (tr.direction !== 'inactive') tr.direction = 'inactive';
           }
         } else {
           if (isCameraTr) {
-            const desired = this.isObserver ? 'recvonly' : 'sendrecv';
+            const desired = isPassive ? 'recvonly' : 'sendrecv';
             if (tr.direction !== desired) tr.direction = desired;
           } else {
             // Transceiver de tela remota recebida

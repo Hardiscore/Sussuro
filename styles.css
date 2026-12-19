@@ -2061,6 +2061,45 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   border-radius: 10px !important;
 }
 
+.btn-admin-monitor-room {
+  background: rgba(251, 191, 36, 0.14) !important;
+  border-color: rgba(251, 191, 36, 0.42) !important;
+  color: #fde68a !important;
+}
+
+.btn-admin-monitor-room:hover {
+  background: rgba(251, 191, 36, 0.24) !important;
+  border-color: rgba(251, 191, 36, 0.65) !important;
+  color: #fef3c7 !important;
+}
+
+.admin-direct-room-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(251, 191, 36, 0.06);
+  border: 1px dashed rgba(251, 191, 36, 0.32);
+}
+
+.admin-pagination-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.admin-pagination-info {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
 .admin-list {
   flex: 1;
   min-height: 0;
@@ -6993,6 +7032,43 @@ html.observer-mode #chat-form {
   width: auto;
   padding: 0 8px;
   color: var(--accent-green);
+}
+
+/* ==========================================================================
+   MODO ADMIN ISOLADO (apenas administra e assiste; não fala com ninguém)
+   ========================================================================== */
+.room-tag-admin-monitor {
+  background: rgba(251, 191, 36, 0.16);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+.admin-panel-call-btn {
+  display: none;
+  border-color: rgba(251, 191, 36, 0.4) !important;
+  background: rgba(251, 191, 36, 0.12) !important;
+}
+
+html.admin-monitor-mode .admin-panel-call-btn {
+  display: inline-flex;
+}
+
+html.admin-monitor-mode #mic-control-group,
+html.admin-monitor-mode #cam-control-group,
+html.admin-monitor-mode #btn-share-screen,
+html.admin-monitor-mode #btn-open-filters,
+html.admin-monitor-mode #btn-toggle-dice-panel,
+html.admin-monitor-mode #btn-control-settings,
+html.admin-monitor-mode #btn-become-observer,
+html.admin-monitor-mode #btn-observer-join-main,
+html.admin-monitor-mode #btn-whisper,
+html.admin-monitor-mode #btn-gm-mute-all,
+html.admin-monitor-mode #btn-copy-room-id,
+html.admin-monitor-mode #chat-form,
+html.admin-monitor-mode #chat-tabs,
+html.admin-monitor-mode #observer-chat-view,
+html.admin-monitor-mode #no-audio-warning-banner {
+  display: none !important;
 }
 
 /* ==========================================================================

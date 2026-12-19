@@ -128,6 +128,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getCustomAssets: () => ipcRenderer.invoke('get-custom-assets'),
   startDesktopGoogleAuth: () => ipcRenderer.invoke('start-desktop-google-auth'),
   showPresenceOverlay: (payload) => ipcRenderer.send('show-presence-overlay', payload),
-  clearPresenceOverlay: () => ipcRenderer.send('clear-presence-overlay')
+  clearPresenceOverlay: () => ipcRenderer.send('clear-presence-overlay'),
+  syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload)
 });
 

@@ -67,7 +67,7 @@
           <img class="welcome-logo" src="/pwa-512x512.png" alt="Sussurro RPG" width="112" height="112" loading="lazy" />
         </div>
         <div class="welcome-heading-group">
-          <span class="update-ready-tag">v2.0.3</span>
+          <span class="update-ready-tag">v2.0.4</span>
           <h1 class="welcome-title">Sussurros de uma mesa de RPG</h1>
           <p class="welcome-subtitle">Chamadas de voz e vídeo em baixa latência com ferramentas integradas para suas sessões.</p>
         </div>
@@ -188,7 +188,7 @@
             <div class="pwa-install-banner-info">
               <div class="pwa-install-icon">📲</div>
               <div>
-                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.0.3)</div>
+                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.0.4)</div>
                 <div class="pwa-install-sub">Roda em tela cheia, atualiza sozinho e mantém sua voz ativa em 2º plano. Se o Android exibir aviso do Play Protect, toque em <strong>"Instalar assim mesmo"</strong>.</div>
               </div>
             </div>
@@ -550,6 +550,7 @@
             <span class="room-tag room-tag-private hidden" id="call-private-badge" data-tooltip="Sala privada (não aparece na lista pública)">🔒 Privada</span>
             <span class="room-tag" id="call-participant-count" data-tooltip="Participantes na sala">1/15</span>
             <span class="room-tag hidden" id="call-observer-count" data-tooltip="Pessoas assistindo como observador">👁 0</span>
+            <span class="room-tag room-tag-admin-monitor hidden" id="call-admin-monitor-badge" data-tooltip="Você está invisível para jogadores e observadores, apenas administrando.">🛡️ Modo Admin</span>
           </div>
 
           <button class="btn btn-secondary btn-copy-room" id="btn-copy-room-id" title="Convidar amigos (código e link da sala)" type="button">
@@ -614,6 +615,9 @@
             </button>
             <button class="control-btn observer-join-main-btn" id="btn-observer-join-main" data-tooltip="Participar da chamada" type="button">
               <span style="font-size: 12px; font-weight: 700; padding: 0 4px;">Participar</span>
+            </button>
+            <button class="control-btn admin-panel-call-btn hidden" id="btn-call-open-admin" data-tooltip="Painel Admin (Moderação)" type="button">
+              <span style="font-size: 14px; line-height: 1;">🛡️</span>
             </button>
 
             <!-- Sair da Sala -->
@@ -786,6 +790,11 @@
               <button type="button" class="mobile-menu-item hidden is-gm" id="mobile-menu-gm-mute-all">
                 <span class="mobile-menu-item-icon">👑</span>
                 <span class="mobile-menu-item-label">Silenciar Todos (Mestre)</span>
+              </button>
+
+              <button type="button" class="mobile-menu-item hidden" id="mobile-menu-admin-panel">
+                <span class="mobile-menu-item-icon">🛡️</span>
+                <span class="mobile-menu-item-label">Painel Admin (Moderação)</span>
               </button>
 
               <button type="button" class="mobile-menu-item" id="mobile-menu-settings">
@@ -1110,7 +1119,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.0.3</span>
+              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.0.4</span>
             </div>
           </div>
         </div>
@@ -1217,12 +1226,12 @@
             <div class="form-group" style="margin-bottom: 0;" id="noise-suppression-aggressiveness-group">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                 <label class="form-label" style="margin: 0;" for="slider-noise-aggressiveness">Agressividade do Supressor Neural:</label>
-                <span id="noise-aggressiveness-val" style="font-family: monospace; font-size: 13px; font-weight: 700; color: var(--accent-blurple);">65% • Equilibrado</span>
+                <span id="noise-aggressiveness-val" style="font-family: monospace; font-size: 13px; font-weight: 700; color: var(--accent-blurple);">40% • Moderado</span>
               </div>
-              <input type="range" id="slider-noise-aggressiveness" class="tile-volume-slider" min="10" max="100" value="65" step="5" />
+              <input type="range" id="slider-noise-aggressiveness" class="tile-volume-slider" min="10" max="100" value="40" step="5" />
               <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 4px;">
                 <span>10% Suave (preserva sussurros)</span>
-                <span>65% Equilibrado</span>
+                <span>40% Moderado (Padrão)</span>
                 <span>100% Máximo (cães, chuva e rua)</span>
               </div>
             </div>
@@ -1703,10 +1712,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.0.3</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.0.4</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v2.0.3</strong>
+                    Versão atual: <strong>v2.0.4</strong>
                   </div>
                 </div>
               </div>
@@ -1877,11 +1886,11 @@
           <div class="version-compare-card">
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Sua versão instalada:</span>
-              <span class="version-badge your-ver" id="mismatch-your-version">v2.0.3</span>
+              <span class="version-badge your-ver" id="mismatch-your-version">v2.0.4</span>
             </div>
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Versão requerida na chamada:</span>
-              <span class="version-badge room-ver" id="mismatch-room-version">v2.0.3</span>
+              <span class="version-badge room-ver" id="mismatch-room-version">v2.0.4</span>
             </div>
           </div>
           <p class="warning-help-text">
@@ -1951,7 +1960,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v2.0.3</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v2.0.4</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -2011,7 +2020,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.0.3</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.0.4</span>
         </div>
 
         <p class="update-ready-desc">
@@ -2472,7 +2481,8 @@
         <!-- Aba Usuários -->
         <div class="admin-tab-pane" id="admin-pane-users">
           <div class="admin-toolbar">
-            <input type="text" class="form-input admin-search-input" id="input-admin-user-search" placeholder="Filtrar por @usuário, apelido, e-mail ou UID..." autocomplete="off" />
+            <input type="text" class="form-input admin-search-input" id="input-admin-user-search" placeholder="Buscar por @usuário, apelido, e-mail ou UID..." autocomplete="off" />
+            <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-user-search" title="Buscar no banco sem baixar tudo">🔍 Buscar</button>
             <select class="form-select admin-filter-select" id="select-admin-user-filter">
               <option value="all">Todos os usuários</option>
               <option value="online">Somente online</option>
@@ -2484,15 +2494,28 @@
           <div class="admin-list" id="admin-users-list">
             <div class="lobby-rooms-empty">Carregando usuários...</div>
           </div>
+          <div class="admin-pagination-footer hidden" id="admin-users-footer">
+            <span class="admin-pagination-info" id="admin-users-pagination-info">Mostrando 0 contas</span>
+            <button type="button" class="btn btn-secondary btn-admin-small hidden" id="btn-admin-load-more-users">Carregar mais (15)</button>
+          </div>
         </div>
 
         <!-- Aba Salas & Chamadas -->
         <div class="admin-tab-pane hidden" id="admin-pane-rooms">
+          <div class="admin-direct-room-bar">
+            <input type="text" class="form-input admin-search-input" id="input-admin-direct-room" placeholder="Código exato de sala denunciada (ex: taverna-abc-123)..." autocomplete="off" />
+            <button type="button" class="btn btn-secondary btn-admin-small btn-admin-monitor-room" id="btn-admin-direct-monitor" title="Entrar oculto nesta sala sem falar com jogadores nem observadores">🛡️ Entrar em Modo Admin</button>
+          </div>
           <div class="admin-toolbar">
-            <input type="text" class="form-input admin-search-input" id="input-admin-room-search" placeholder="Filtrar sala por nome, código ou participante..." autocomplete="off" />
+            <input type="text" class="form-input admin-search-input" id="input-admin-room-search" placeholder="Buscar sala por código, nome ou participante..." autocomplete="off" />
+            <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-room-search" title="Buscar salas por código ou nome">🔍 Buscar</button>
           </div>
           <div class="admin-list" id="admin-rooms-list">
             <div class="lobby-rooms-empty">Nenhuma sala ativa ou permanente encontrada.</div>
+          </div>
+          <div class="admin-pagination-footer hidden" id="admin-rooms-footer">
+            <span class="admin-pagination-info" id="admin-rooms-pagination-info">Mostrando 0 salas</span>
+            <button type="button" class="btn btn-secondary btn-admin-small hidden" id="btn-admin-load-more-rooms">Carregar mais salas</button>
           </div>
         </div>
 
@@ -2515,6 +2538,33 @@
             <div class="lobby-rooms-empty">Selecione um usuário acima ou clique em "Logs" na aba Usuários.</div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal de Aviso: Mesma Conta Conectada em Outro Dispositivo na Mesma Chamada -->
+  <div id="duplicate-session-call-modal" class="modal-backdrop hidden" style="z-index: 100028;" role="dialog" aria-modal="true" aria-labelledby="duplicate-session-title">
+    <div class="update-ready-card" style="max-width: 430px;">
+      <div class="update-ready-decor-glow" style="background: radial-gradient(ellipse at center, rgba(245, 158, 11, 0.3) 0%, transparent 72%);"></div>
+      <div class="update-ready-content" style="width: 100%; margin-bottom: 16px;">
+        <div class="update-ready-header">
+          <span class="update-ready-tag" style="background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245, 158, 11, 0.4);">Sessão Ativa</span>
+          <h2 class="update-ready-title" id="duplicate-session-title">Conta Já Conectada</h2>
+        </div>
+        <p class="update-ready-desc" id="duplicate-session-desc">
+          Sua conta já está conectada nesta chamada em outro dispositivo. Se você prosseguir, o outro dispositivo será desconectado da sala.
+        </p>
+        <div class="update-ready-info-box">
+          <span>Sala: <strong id="duplicate-session-room-label">---</strong></span>
+        </div>
+      </div>
+      <div class="update-ready-actions">
+        <button id="btn-confirm-duplicate-session-takeover" class="btn-update-primary" type="button">
+          Prosseguir e Desconectar Outro
+        </button>
+        <button id="btn-cancel-duplicate-session-takeover" class="btn-update-secondary" type="button">
+          Cancelar
+        </button>
       </div>
     </div>
   </div>

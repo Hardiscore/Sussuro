@@ -1607,6 +1607,13 @@ export async function subscribeUserModeration(user, handlers = {}) {
     }
   }));
 
+  unsubs.push(onValue(ref(db, `users/${uid}/callTakeover`), (snap) => {
+    const val = snap.val();
+    if (val && typeof val === 'object' && val.roomId && val.newSessionId) {
+      handlers.onCallTakeover?.(val);
+    }
+  }));
+
   return () => {
     unsubs.forEach((fn) => {
       try { if (typeof fn === 'function') fn(); } catch (e) {}
@@ -1628,6 +1635,7 @@ export async function saveUserLogsToRtdb(user, logsArray) {
   if (!user || !user.uid || !Array.isArray(logsArray)) return false;
   try {
     const idToken = await user.getIdToken();
+    const uidEnc = encodeURIComponent(user.uid);
     const compact = logsArray.slice(-20).map((entry) => ({
       id: String(entry.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
       ts: Number(entry.ts) || Date.now(),
@@ -1640,11 +1648,23 @@ export async function saveUserLogsToRtdb(user, logsArray) {
       appVersion: String(entry.appVersion || '').slice(0, 20),
       count: Number(entry.count) > 1 ? Number(entry.count) : 1
     }));
+    const stats = {
+      total: compact.length,
+      errors: compact.filter(l => l.level === 'error' || l.level === 'disconnect').length,
+      lastTs: compact.reduce((max, l) => Math.max(max, Number(l.ts) || 0), 0) || null
+    };
     const res = await rtdbFetchJson(
-      `users/${encodeURIComponent(user.uid)}/logs.json`,
+      `users/${uidEnc}/logs.json`,
       { method: 'PUT', body: JSON.stringify(compact) },
       idToken
     );
+    if (res.ok) {
+      await rtdbFetchJson(
+        `users/${uidEnc}/logStats.json`,
+        { method: 'PUT', body: JSON.stringify(stats) },
+        idToken
+      ).catch(() => {});
+    }
     return res.ok;
   } catch (e) {
     return false;
@@ -1771,34 +1791,192 @@ export async function adminDismissUsageAlert(user, alertId) {
   return res.ok;
 }
 
-export async function adminFetchDashboardData(user) {
-  if (!user || !user.uid) throw new Error('Usuário não autenticado.');
-  const idToken = await user.getIdToken();
-  const { monthKey, dayKey } = getUsageDateKeys();
+const ADMIN_DEFAULT_USER_LIMIT = 15;
+const ADMIN_DEFAULT_ROOM_LIMIT = 15;
+const ADMIN_MAX_ROOM_SCAN_KEYS = 45;
+const ADMIN_MAX_USER_SCAN_KEYS = 45;
 
-  const [usersRes, adminsRes, roomsShallowRes, bansRes, usageAlertsRes] = await Promise.all([
-    rtdbFetchJson('users.json', {}, idToken),
-    rtdbFetchJson('admins.json', {}, idToken).catch(() => null),
-    rtdbFetchJson('rooms.json?shallow=true', {}, idToken).catch(() => null),
-    rtdbFetchJson('moderation/bans.json', {}, idToken).catch(() => null),
-    rtdbFetchJson('moderation/usageAlerts.json', { skipUsageTrack: true }, idToken).catch(() => null)
+function normalizeAdminUsageRecord(rawUsage, monthKey, dayKey) {
+  if (!rawUsage || typeof rawUsage !== 'object') return null;
+  const sameMonth = rawUsage.monthKey === monthKey;
+  const sameDay = sameMonth && rawUsage.dayKey === dayKey;
+  return {
+    monthKey: rawUsage.monthKey || monthKey,
+    dayKey: rawUsage.dayKey || dayKey,
+    monthDownloadBytes: sameMonth ? (Number(rawUsage.monthDownloadBytes) || 0) : 0,
+    monthUploadBytes: sameMonth ? (Number(rawUsage.monthUploadBytes) || 0) : 0,
+    todayDownloadBytes: sameDay ? (Number(rawUsage.todayDownloadBytes) || 0) : 0,
+    todayUploadBytes: sameDay ? (Number(rawUsage.todayUploadBytes) || 0) : 0,
+    monthReads: sameMonth ? (Number(rawUsage.monthReads) || 0) : 0,
+    monthWrites: sameMonth ? (Number(rawUsage.monthWrites) || 0) : 0,
+    windowDownloadBytes: sameDay ? (Number(rawUsage.windowDownloadBytes) || 0) : 0,
+    windowReads: sameDay ? (Number(rawUsage.windowReads) || 0) : 0,
+    byCategory: (sameMonth && rawUsage.byCategory && typeof rawUsage.byCategory === 'object') ? rawUsage.byCategory : {},
+    updatedAt: rawUsage.updatedAt || null
+  };
+}
+
+async function fetchAdminUserCard(uid, { idToken, adminsObj = {}, bansObj = {}, monthKey, dayKey } = {}) {
+  if (!uid) return null;
+  const uidEnc = encodeURIComponent(uid);
+  const [profRes, presRes, usageRes, logStatsRes] = await Promise.all([
+    rtdbFetchJson(`users/${uidEnc}/profile.json`, {}, idToken).catch(() => null),
+    rtdbFetchJson(`users/${uidEnc}/presence.json`, {}, idToken).catch(() => null),
+    rtdbFetchJson(`users/${uidEnc}/usage.json`, { skipUsageTrack: true }, idToken).catch(() => null),
+    rtdbFetchJson(`users/${uidEnc}/logStats.json`, {}, idToken).catch(() => null)
   ]);
 
-  if (usersRes.status === 401 || usersRes.status === 403) {
+  if (profRes && (profRes.status === 401 || profRes.status === 403)) {
     throw new Error('Sem permissão de administrador nas regras do Firebase (/users).');
   }
-  if (!usersRes.ok) {
-    throw new Error(`Falha ao carregar usuários (HTTP ${usersRes.status}).`);
+
+  const profile = (profRes && profRes.ok ? await profRes.json().catch(() => null) : null) || null;
+  const presence = (presRes && presRes.ok ? await presRes.json().catch(() => null) : null) || null;
+  const rawUsage = (usageRes && usageRes.ok ? await usageRes.json().catch(() => null) : null) || null;
+  const logStats = (logStatsRes && logStatsRes.ok ? await logStatsRes.json().catch(() => null) : null) || null;
+
+  const adminEntry = adminsObj[uid];
+  const isAdmin = adminEntry === true || (adminEntry && typeof adminEntry === 'object' && adminEntry.active !== false);
+  const banEntry = bansObj[uid];
+  const isBanned = !!(banEntry && typeof banEntry === 'object' && (banEntry.banned || banEntry.deleted));
+
+  // Evita retornar registros fantasma totalmente vazios (ex.: UID já apagado)
+  if (!profile && !presence && !rawUsage && !isAdmin && !isBanned) {
+    return null;
   }
 
-  const usersObj = (await usersRes.json().catch(() => null)) || {};
-  const adminsObj = (adminsRes && adminsRes.ok ? await adminsRes.json().catch(() => null) : null) || {};
-  const roomKeysObj = (roomsShallowRes && roomsShallowRes.ok ? await roomsShallowRes.json().catch(() => null) : null) || {};
-  const rootDateHdr = roomsShallowRes && roomsShallowRes.headers ? roomsShallowRes.headers.get('date') : null;
-  const rootServerNow = rootDateHdr ? Date.parse(rootDateHdr) : NaN;
-  const bansObj = (bansRes && bansRes.ok ? await bansRes.json().catch(() => null) : null) || {};
-  const usageAlertsObj = (usageAlertsRes && usageAlertsRes.ok ? await usageAlertsRes.json().catch(() => null) : null) || {};
+  const p = (profile && typeof profile === 'object') ? profile : {};
+  const usage = normalizeAdminUsageRecord(rawUsage, monthKey, dayKey);
+  const stalePresence = presence?.updatedAt && (Date.now() - presence.updatedAt > 4 * 60 * 60 * 1000);
 
+  return {
+    uid,
+    username: p.accountUsername || p.username || null,
+    handle: p.accountHandle || p.usernameLower || null,
+    nickname: p.nickname || p.accountUsername || p.username || 'Sem apelido',
+    email: p.email || null,
+    provider: p.provider || 'password',
+    usernameLocked: !!p.usernameLocked,
+    createdAt: p.createdAt || null,
+    updatedAt: p.updatedAt || presence?.updatedAt || null,
+    isAdmin,
+    isBanned,
+    banInfo: isBanned ? banEntry : null,
+    online: Boolean(presence && presence.online && !stalePresence),
+    inCall: Boolean(presence && presence.online && !stalePresence && presence.inCall),
+    inPrivateRoom: Boolean(presence && presence.online && !stalePresence && presence.inPrivateRoom),
+    roomId: presence?.roomId || null,
+    logsCount: Number(logStats?.total) || 0,
+    errorLogsCount: Number(logStats?.errors) || 0,
+    lastLogAt: Number(logStats?.lastTs) || null,
+    logs: null, // Logs completos são buscados sob demanda na aba Logs
+    usage
+  };
+}
+
+async function fetchAdminUserCardsBatch(uids, ctx, concurrency = 5) {
+  const out = [];
+  for (let i = 0; i < uids.length; i += concurrency) {
+    const chunk = uids.slice(i, i + concurrency);
+    const items = await Promise.all(chunk.map(uid => fetchAdminUserCard(uid, ctx)));
+    for (const item of items) {
+      if (item) out.push(item);
+    }
+  }
+  return out;
+}
+
+function sortAdminUsers(users) {
+  return [...users].sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+    if ((b.errorLogsCount || 0) !== (a.errorLogsCount || 0)) return (b.errorLogsCount || 0) - (a.errorLogsCount || 0);
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+}
+
+async function fetchAdminRoomCard(roomId, idToken, fallbackServerNow = NaN) {
+  if (!roomId) return null;
+  try {
+    const [peersRes, metaRes] = await Promise.all([
+      rtdbFetchJson(`rooms/${encodeURIComponent(roomId)}/peers.json`, {}, idToken).catch(() => null),
+      rtdbFetchJson(`rooms/${encodeURIComponent(roomId)}/meta.json`, {}, idToken).catch(() => null)
+    ]);
+    const meta = (metaRes && metaRes.ok ? await metaRes.json().catch(() => null) : null) || {};
+    const peersObj = (peersRes && peersRes.ok ? await peersRes.json().catch(() => null) : null) || {};
+    const pDateHdr = peersRes && peersRes.headers ? peersRes.headers.get('date') : null;
+    const serverNow = pDateHdr ? Date.parse(pDateHdr) : fallbackServerNow;
+    const now = Date.now();
+
+    const activeRawPeers = Object.entries(peersObj)
+      .filter(([, p]) => {
+        if (!p || typeof p !== 'object') return false;
+        if (typeof p.hb === 'number' && typeof p.serverUpdatedAt === 'number' && Number.isFinite(serverNow)) {
+          if (serverNow - p.serverUpdatedAt > 150000) return false;
+        } else if (typeof p.hb === 'number' && typeof p.updatedAt === 'number') {
+          if (now - p.updatedAt > 900000) return false;
+        } else if (typeof p.updatedAt === 'number') {
+          if (now - p.updatedAt > 3600000) return false;
+        }
+        return true;
+      })
+      .map(([peerId, p]) => ({
+        peerId,
+        id: p.id || peerId,
+        name: p.name || p.username || 'Participante',
+        ...p
+      }));
+
+    const adminMonitorCount = activeRawPeers.filter(p => p.adminMonitor === true).length;
+    const visiblePeers = activeRawPeers.filter(p => p.adminMonitor !== true);
+    const isPrivate = !!(meta.isPrivate || visiblePeers.some(p => p.roomPrivate === true));
+
+    return {
+      roomId,
+      name: meta.name || roomId,
+      isPermanent: !!meta.isPermanent,
+      isPrivate,
+      ownerUid: meta.ownerUid || null,
+      ownerName: meta.ownerUsername ? `@${meta.ownerUsername}` : (meta.ownerName || null),
+      ownerClientId: meta.ownerClientId || null,
+      moderators: (meta.moderators && typeof meta.moderators === 'object') ? meta.moderators : {},
+      peers: visiblePeers,
+      peerCount: visiblePeers.filter(p => !p.observer).length,
+      observerCount: visiblePeers.filter(p => !!p.observer).length,
+      adminMonitorCount,
+      updatedAt: Math.max(meta.updatedAt || 0, ...activeRawPeers.map(p => p.updatedAt || p.joinedAt || 0))
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function scanAdminRoomsBatch({ roomIds = [], cursor = 0, limit = ADMIN_DEFAULT_ROOM_LIMIT, maxScan = ADMIN_MAX_ROOM_SCAN_KEYS, idToken, fallbackServerNow = NaN, predicate = null } = {}) {
+  const found = [];
+  let idx = Math.max(0, Number(cursor) || 0);
+  const scanStop = Math.min(roomIds.length, idx + Math.max(limit, maxScan));
+  const concurrency = 6;
+
+  while (idx < scanStop && found.length < limit) {
+    const chunk = roomIds.slice(idx, Math.min(scanStop, idx + concurrency));
+    idx += chunk.length;
+    const entries = await Promise.all(chunk.map(rid => fetchAdminRoomCard(rid, idToken, fallbackServerNow)));
+    for (const r of entries) {
+      if (!r || (!r.isPermanent && r.peers.length === 0)) continue;
+      if (typeof predicate === 'function' && !predicate(r)) continue;
+      found.push(r);
+      if (found.length >= limit) break;
+    }
+  }
+
+  return {
+    rooms: found,
+    nextCursor: idx,
+    hasMore: idx < roomIds.length
+  };
+}
+
+function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
   let totalMonthDownloadBytes = 0;
   let totalMonthUploadBytes = 0;
   let totalTodayDownloadBytes = 0;
@@ -1816,149 +1994,23 @@ export async function adminFetchDashboardData(user) {
     other: 0
   };
 
-  const users = Object.entries(usersObj).map(([uid, data]) => {
-    const uData = (data && typeof data === 'object') ? data : {};
-    const profile = (uData.profile && typeof uData.profile === 'object') ? uData.profile : {};
-    const presence = (uData.presence && typeof uData.presence === 'object') ? uData.presence : null;
-    const rawUsage = (uData.usage && typeof uData.usage === 'object') ? uData.usage : null;
-    const sameMonth = rawUsage && rawUsage.monthKey === monthKey;
-    const sameDay = sameMonth && rawUsage.dayKey === dayKey;
-    const usage = rawUsage ? {
-      monthKey: rawUsage.monthKey || monthKey,
-      dayKey: rawUsage.dayKey || dayKey,
-      monthDownloadBytes: sameMonth ? (Number(rawUsage.monthDownloadBytes) || 0) : 0,
-      monthUploadBytes: sameMonth ? (Number(rawUsage.monthUploadBytes) || 0) : 0,
-      todayDownloadBytes: sameDay ? (Number(rawUsage.todayDownloadBytes) || 0) : 0,
-      todayUploadBytes: sameDay ? (Number(rawUsage.todayUploadBytes) || 0) : 0,
-      monthReads: sameMonth ? (Number(rawUsage.monthReads) || 0) : 0,
-      monthWrites: sameMonth ? (Number(rawUsage.monthWrites) || 0) : 0,
-      windowDownloadBytes: sameDay ? (Number(rawUsage.windowDownloadBytes) || 0) : 0,
-      windowReads: sameDay ? (Number(rawUsage.windowReads) || 0) : 0,
-      updatedAt: rawUsage.updatedAt || null
-    } : null;
-
-    if (usage) {
-      totalMonthDownloadBytes += usage.monthDownloadBytes;
-      totalMonthUploadBytes += usage.monthUploadBytes;
-      totalTodayDownloadBytes += usage.todayDownloadBytes;
-      totalTodayUploadBytes += usage.todayUploadBytes;
-      totalMonthReads += usage.monthReads;
-      totalMonthWrites += usage.monthWrites;
-      if (sameMonth && rawUsage.byCategory && typeof rawUsage.byCategory === 'object') {
-        for (const k of Object.keys(totalByCategory)) {
-          totalByCategory[k] += Number(rawUsage.byCategory[k]) || 0;
-        }
+  for (const u of users) {
+    const usage = u?.usage;
+    if (!usage) continue;
+    totalMonthDownloadBytes += usage.monthDownloadBytes || 0;
+    totalMonthUploadBytes += usage.monthUploadBytes || 0;
+    totalTodayDownloadBytes += usage.todayDownloadBytes || 0;
+    totalTodayUploadBytes += usage.todayUploadBytes || 0;
+    totalMonthReads += usage.monthReads || 0;
+    totalMonthWrites += usage.monthWrites || 0;
+    if (usage.byCategory && typeof usage.byCategory === 'object') {
+      for (const k of Object.keys(totalByCategory)) {
+        totalByCategory[k] += Number(usage.byCategory[k]) || 0;
       }
     }
+  }
 
-    const rawLogs = Array.isArray(uData.logs)
-      ? uData.logs.filter(Boolean)
-      : (uData.logs && typeof uData.logs === 'object' ? Object.values(uData.logs).filter(Boolean) : []);
-    const sortedLogs = rawLogs.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 20);
-    const adminEntry = adminsObj[uid];
-    const isAdmin = adminEntry === true || (adminEntry && typeof adminEntry === 'object' && adminEntry.active !== false);
-    const banEntry = bansObj[uid];
-    const isBanned = !!(banEntry && typeof banEntry === 'object' && (banEntry.banned || banEntry.deleted));
-    const stalePresence = presence?.updatedAt && (Date.now() - presence.updatedAt > 4 * 60 * 60 * 1000);
-
-    return {
-      uid,
-      username: profile.accountUsername || profile.username || null,
-      handle: profile.accountHandle || profile.usernameLower || null,
-      nickname: profile.nickname || profile.accountUsername || profile.username || 'Sem apelido',
-      email: profile.email || null,
-      provider: profile.provider || 'password',
-      usernameLocked: !!profile.usernameLocked,
-      createdAt: profile.createdAt || null,
-      updatedAt: profile.updatedAt || uData.updatedAt || null,
-      isAdmin,
-      isBanned,
-      banInfo: isBanned ? banEntry : null,
-      online: Boolean(presence && presence.online && !stalePresence),
-      inCall: Boolean(presence && presence.online && !stalePresence && presence.inCall),
-      inPrivateRoom: Boolean(presence && presence.online && !stalePresence && presence.inPrivateRoom),
-      roomId: presence?.roomId || null,
-      savedRoomsCount: Array.isArray(uData.savedRooms) ? uData.savedRooms.length : 0,
-      ownedPermanentRoomsCount: Array.isArray(uData.ownedPermanentRooms) ? uData.ownedPermanentRooms.length : 0,
-      logsCount: sortedLogs.length,
-      errorLogsCount: sortedLogs.filter(l => l.level === 'error' || l.level === 'disconnect').length,
-      lastLogAt: sortedLogs[0]?.ts || null,
-      logs: sortedLogs,
-      usage
-    };
-  });
-
-  users.sort((a, b) => {
-    if (a.online !== b.online) return a.online ? -1 : 1;
-    if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
-    return (b.updatedAt || 0) - (a.updatedAt || 0);
-  });
-
-  const roomIds = (roomKeysObj && typeof roomKeysObj === 'object') ? Object.keys(roomKeysObj) : [];
-  const roomEntries = await Promise.all(roomIds.map(async (roomId) => {
-    try {
-      const [peersRes, metaRes] = await Promise.all([
-        rtdbFetchJson(`rooms/${encodeURIComponent(roomId)}/peers.json`, {}, idToken).catch(() => null),
-        rtdbFetchJson(`rooms/${encodeURIComponent(roomId)}/meta.json`, {}, idToken).catch(() => null)
-      ]);
-      const meta = (metaRes && metaRes.ok ? await metaRes.json().catch(() => null) : null) || {};
-      const peersObj = (peersRes && peersRes.ok ? await peersRes.json().catch(() => null) : null) || {};
-      const pDateHdr = peersRes && peersRes.headers ? peersRes.headers.get('date') : null;
-      const serverNow = pDateHdr ? Date.parse(pDateHdr) : rootServerNow;
-      const now = Date.now();
-
-      const peers = Object.entries(peersObj)
-        .filter(([, p]) => {
-          if (!p || typeof p !== 'object') return false;
-          if (typeof p.hb === 'number' && typeof p.serverUpdatedAt === 'number' && Number.isFinite(serverNow)) {
-            if (serverNow - p.serverUpdatedAt > 150000) return false;
-          } else if (typeof p.hb === 'number' && typeof p.updatedAt === 'number') {
-            if (now - p.updatedAt > 900000) return false;
-          } else if (typeof p.updatedAt === 'number') {
-            if (now - p.updatedAt > 3600000) return false;
-          }
-          return true;
-        })
-        .map(([peerId, p]) => ({
-          peerId,
-          id: p.id || peerId,
-          name: p.name || p.username || 'Participante',
-          ...p
-        }));
-
-      const isPrivate = !!(meta.isPrivate || peers.some(p => p.roomPrivate === true));
-      return {
-        roomId,
-        name: meta.name || roomId,
-        isPermanent: !!meta.isPermanent,
-        isPrivate,
-        ownerUid: meta.ownerUid || null,
-        ownerName: meta.ownerUsername ? `@${meta.ownerUsername}` : (meta.ownerName || null),
-        ownerClientId: meta.ownerClientId || null,
-        moderators: (meta.moderators && typeof meta.moderators === 'object') ? meta.moderators : {},
-        peers,
-        peerCount: peers.length,
-        updatedAt: Math.max(meta.updatedAt || 0, ...peers.map(p => p.updatedAt || p.joinedAt || 0))
-      };
-    } catch (e) {
-      return null;
-    }
-  }));
-
-  const rooms = roomEntries
-    .filter((r) => r && (r.isPermanent || r.peerCount > 0))
-    .sort((a, b) => {
-      if (a.peerCount !== b.peerCount) return b.peerCount - a.peerCount;
-      if (a.isPermanent !== b.isPermanent) return a.isPermanent ? -1 : 1;
-      return (b.updatedAt || 0) - (a.updatedAt || 0);
-    });
-
-  const alerts = Object.entries(usageAlertsObj)
-    .map(([id, item]) => ({ id, ...(item || {}) }))
-    .filter((item) => item && item.uid)
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
-  const usageSummary = {
+  return {
     monthKey,
     dayKey,
     sparkLimitBytes: RTDB_SPARK_MONTHLY_LIMIT_BYTES,
@@ -1969,10 +2021,317 @@ export async function adminFetchDashboardData(user) {
     totalMonthReads,
     totalMonthWrites,
     byCategory: totalByCategory,
-    alerts
+    alerts,
+    sampledUsersCount: users.length
+  };
+}
+
+export async function adminFetchDashboardData(user, { userLimit = ADMIN_DEFAULT_USER_LIMIT, roomLimit = ADMIN_DEFAULT_ROOM_LIMIT } = {}) {
+  if (!user || !user.uid) throw new Error('Usuário não autenticado.');
+  const idToken = await user.getIdToken();
+  const { monthKey, dayKey } = getUsageDateKeys();
+
+  const [usersShallowRes, adminsRes, roomsShallowRes, bansRes, usageAlertsRes] = await Promise.all([
+    rtdbFetchJson('users.json?shallow=true', {}, idToken),
+    rtdbFetchJson('admins.json', {}, idToken).catch(() => null),
+    rtdbFetchJson('rooms.json?shallow=true', {}, idToken).catch(() => null),
+    rtdbFetchJson('moderation/bans.json', {}, idToken).catch(() => null),
+    rtdbFetchJson('moderation/usageAlerts.json', { skipUsageTrack: true }, idToken).catch(() => null)
+  ]);
+
+  if (usersShallowRes.status === 401 || usersShallowRes.status === 403) {
+    throw new Error('Sem permissão de administrador nas regras do Firebase (/users).');
+  }
+  if (!usersShallowRes.ok) {
+    throw new Error(`Falha ao carregar índice de usuários (HTTP ${usersShallowRes.status}).`);
+  }
+
+  const userKeysObj = (await usersShallowRes.json().catch(() => null)) || {};
+  const adminsObj = (adminsRes && adminsRes.ok ? await adminsRes.json().catch(() => null) : null) || {};
+  const roomKeysObj = (roomsShallowRes && roomsShallowRes.ok ? await roomsShallowRes.json().catch(() => null) : null) || {};
+  const rootDateHdr = roomsShallowRes && roomsShallowRes.headers ? roomsShallowRes.headers.get('date') : null;
+  const rootServerNow = rootDateHdr ? Date.parse(rootDateHdr) : NaN;
+  const bansObj = (bansRes && bansRes.ok ? await bansRes.json().catch(() => null) : null) || {};
+  const usageAlertsObj = (usageAlertsRes && usageAlertsRes.ok ? await usageAlertsRes.json().catch(() => null) : null) || {};
+
+  const alerts = Object.entries(usageAlertsObj)
+    .map(([id, item]) => ({ id, ...(item || {}) }))
+    .filter((item) => item && item.uid)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+  // Prioriza usuários relevantes (eu mesmo, alertas de consumo, admins, banidos) nos primeiros N resultados
+  const allRawUserIds = Object.keys(userKeysObj || {});
+  const orderedUserIds = [];
+  const seenUid = new Set();
+  const pushUid = (uid) => {
+    if (!uid || seenUid.has(uid)) return;
+    seenUid.add(uid);
+    orderedUserIds.push(uid);
+  };
+  pushUid(user.uid);
+  alerts.forEach(a => pushUid(a.uid));
+  Object.keys(adminsObj || {}).forEach(pushUid);
+  Object.keys(bansObj || {}).forEach(pushUid);
+  allRawUserIds.forEach(pushUid);
+
+  const initialUids = orderedUserIds.slice(0, Math.max(1, Number(userLimit) || ADMIN_DEFAULT_USER_LIMIT));
+  const usersRaw = await fetchAdminUserCardsBatch(initialUids, {
+    idToken,
+    adminsObj,
+    bansObj,
+    monthKey,
+    dayKey
+  });
+  const users = sortAdminUsers(usersRaw);
+
+  const allRoomIds = (roomKeysObj && typeof roomKeysObj === 'object') ? Object.keys(roomKeysObj) : [];
+  const roomBatch = await scanAdminRoomsBatch({
+    roomIds: allRoomIds,
+    cursor: 0,
+    limit: Math.max(1, Number(roomLimit) || ADMIN_DEFAULT_ROOM_LIMIT),
+    maxScan: ADMIN_MAX_ROOM_SCAN_KEYS,
+    idToken,
+    fallbackServerNow: rootServerNow
+  });
+  const rooms = roomBatch.rooms.sort((a, b) => {
+    if (a.peerCount !== b.peerCount) return b.peerCount - a.peerCount;
+    if (a.isPermanent !== b.isPermanent) return a.isPermanent ? -1 : 1;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+
+  const usageSummary = buildAdminUsageSummary(users, alerts, monthKey, dayKey);
+
+  return {
+    users,
+    rooms,
+    bans: bansObj,
+    admins: adminsObj,
+    usageSummary,
+    pagination: {
+      orderedUserIds,
+      userCursor: initialUids.length,
+      totalUsersCount: orderedUserIds.length,
+      hasMoreUsers: initialUids.length < orderedUserIds.length,
+      allRoomIds,
+      roomCursor: roomBatch.nextCursor,
+      totalRoomKeysCount: allRoomIds.length,
+      hasMoreRooms: roomBatch.hasMore
+    }
+  };
+}
+
+export async function adminLoadMoreUsers(user, { orderedUserIds = [], cursor = 0, limit = ADMIN_DEFAULT_USER_LIMIT, adminsObj = {}, bansObj = {} } = {}) {
+  if (!user || !user.uid) throw new Error('Usuário não autenticado.');
+  const idToken = await user.getIdToken();
+  const { monthKey, dayKey } = getUsageDateKeys();
+  const start = Math.max(0, Number(cursor) || 0);
+  const safeLimit = Math.max(1, Math.min(25, Number(limit) || ADMIN_DEFAULT_USER_LIMIT));
+  const slice = orderedUserIds.slice(start, start + safeLimit);
+  const fetched = await fetchAdminUserCardsBatch(slice, { idToken, adminsObj, bansObj, monthKey, dayKey });
+  const nextCursor = start + slice.length;
+  return {
+    users: sortAdminUsers(fetched),
+    nextCursor,
+    hasMore: nextCursor < orderedUserIds.length
+  };
+}
+
+export async function adminLoadMoreRooms(user, { allRoomIds = [], cursor = 0, limit = ADMIN_DEFAULT_ROOM_LIMIT } = {}) {
+  if (!user || !user.uid) throw new Error('Usuário não autenticado.');
+  const idToken = await user.getIdToken();
+  const batch = await scanAdminRoomsBatch({
+    roomIds: allRoomIds,
+    cursor,
+    limit: Math.max(1, Math.min(25, Number(limit) || ADMIN_DEFAULT_ROOM_LIMIT)),
+    maxScan: ADMIN_MAX_ROOM_SCAN_KEYS,
+    idToken
+  });
+  return {
+    rooms: batch.rooms.sort((a, b) => {
+      if (a.peerCount !== b.peerCount) return b.peerCount - a.peerCount;
+      if (a.isPermanent !== b.isPermanent) return a.isPermanent ? -1 : 1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    }),
+    nextCursor: batch.nextCursor,
+    hasMore: batch.hasMore
+  };
+}
+
+export async function adminSearchUsers(user, { query = '', filter = 'all', orderedUserIds = [], adminsObj = {}, bansObj = {}, cursor = 0, limit = ADMIN_DEFAULT_USER_LIMIT } = {}) {
+  if (!user || !user.uid) throw new Error('Usuário não autenticado.');
+  const idToken = await user.getIdToken();
+  const { monthKey, dayKey } = getUsageDateKeys();
+  const cleanQuery = String(query || '').trim();
+  const qLower = cleanQuery.toLowerCase();
+  const qHandle = normalizeUsernameHandle(cleanQuery);
+  const safeLimit = Math.max(1, Math.min(25, Number(limit) || ADMIN_DEFAULT_USER_LIMIT));
+  const ctx = { idToken, adminsObj, bansObj, monthKey, dayKey };
+
+  const matchesCriteria = (u) => {
+    if (!u) return false;
+    if (filter === 'online' && !u.online) return false;
+    if (filter === 'errors' && !(u.errorLogsCount > 0 || u.logsCount > 0)) return false;
+    if (filter === 'admins' && !u.isAdmin) return false;
+    if (filter === 'banned' && !u.isBanned) return false;
+    if (qLower) {
+      const hay = `${u.username || ''} ${u.handle || ''} ${u.nickname || ''} ${u.email || ''} ${u.uid || ''}`.toLowerCase();
+      if (!hay.includes(qLower)) return false;
+    }
+    return true;
   };
 
-  return { users, rooms, bans: bansObj, usageSummary };
+  // Atalhos diretos de zero varredura para filtros específicos sem texto
+  if (!cleanQuery && filter === 'admins') {
+    const adminIds = Object.keys(adminsObj || {});
+    const start = Math.max(0, Number(cursor) || 0);
+    const slice = adminIds.slice(start, start + safeLimit);
+    const loaded = await fetchAdminUserCardsBatch(slice, ctx);
+    const nextCursor = start + slice.length;
+    return {
+      users: sortAdminUsers(loaded.filter(matchesCriteria)),
+      nextCursor,
+      hasMore: nextCursor < adminIds.length,
+      usedDirectIndex: true
+    };
+  }
+
+  if (!cleanQuery && filter === 'banned') {
+    const bannedIds = Object.keys(bansObj || {});
+    const start = Math.max(0, Number(cursor) || 0);
+    const slice = bannedIds.slice(start, start + safeLimit);
+    const loaded = await fetchAdminUserCardsBatch(slice, ctx);
+    const nextCursor = start + slice.length;
+    return {
+      users: sortAdminUsers(loaded.filter(matchesCriteria)),
+      nextCursor,
+      hasMore: nextCursor < bannedIds.length,
+      usedDirectIndex: true
+    };
+  }
+
+  const results = [];
+  const seen = new Set();
+  const pushResult = (u) => {
+    if (!u || seen.has(u.uid) || !matchesCriteria(u)) return;
+    seen.add(u.uid);
+    results.push(u);
+  };
+
+  // 1) Busca direta por UID exato (1 leitura)
+  if (cursor === 0 && cleanQuery.length >= 16 && !/\s/.test(cleanQuery) && orderedUserIds.includes(cleanQuery)) {
+    const directUser = await fetchAdminUserCard(cleanQuery, ctx);
+    if (directUser) pushResult(directUser);
+    if (results.length > 0 && filter === 'all') {
+      return { users: results, nextCursor: orderedUserIds.length, hasMore: false, usedDirectIndex: true };
+    }
+  }
+
+  // 2) Busca indexada leve por prefixo de @usuário em /usernames ($key nativo)
+  if (cursor === 0 && qHandle.length >= 2 && !/\s/.test(cleanQuery)) {
+    try {
+      const startAt = encodeURIComponent(JSON.stringify(qHandle));
+      const endAt = encodeURIComponent(JSON.stringify(`${qHandle}\uf8ff`));
+      const prefixRes = await rtdbFetchJson(
+        `usernames.json?orderBy=%22$key%22&startAt=${startAt}&endAt=${endAt}&limitToFirst=${safeLimit}`,
+        {},
+        idToken
+      ).catch(() => null);
+      if (prefixRes && prefixRes.ok) {
+        const map = await prefixRes.json().catch(() => null);
+        if (map && typeof map === 'object') {
+          const handleUids = [...new Set(Object.values(map).map(v => v?.uid).filter(Boolean))].slice(0, safeLimit);
+          if (handleUids.length > 0) {
+            const foundByHandle = await fetchAdminUserCardsBatch(handleUids, ctx);
+            foundByHandle.forEach(pushResult);
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 3) Varredura limitada por lotes (máximo ADMIN_MAX_USER_SCAN_KEYS por chamada, parando ao atingir o limite)
+  let idx = Math.max(0, Number(cursor) || 0);
+  const scanStop = Math.min(orderedUserIds.length, idx + ADMIN_MAX_USER_SCAN_KEYS);
+  while (idx < scanStop && results.length < safeLimit) {
+    const chunk = orderedUserIds.slice(idx, Math.min(scanStop, idx + 8))
+      .filter(uid => !seen.has(uid));
+    idx += Math.min(8, scanStop - idx);
+    if (chunk.length === 0) continue;
+    const loaded = await fetchAdminUserCardsBatch(chunk, ctx, 5);
+    for (const u of loaded) {
+      pushResult(u);
+      if (results.length >= safeLimit) break;
+    }
+  }
+
+  return {
+    users: sortAdminUsers(results),
+    nextCursor: idx,
+    hasMore: idx < orderedUserIds.length,
+    usedDirectIndex: false
+  };
+}
+
+export async function adminSearchRooms(user, { query = '', allRoomIds = [], cursor = 0, limit = ADMIN_DEFAULT_ROOM_LIMIT } = {}) {
+  if (!user || !user.uid) throw new Error('Usuário não autenticado.');
+  const idToken = await user.getIdToken();
+  const cleanQuery = String(query || '').trim().toLowerCase();
+  const safeLimit = Math.max(1, Math.min(25, Number(limit) || ADMIN_DEFAULT_ROOM_LIMIT));
+
+  const results = [];
+  const seenRoomIds = new Set();
+
+  // 1) Correspondência instantânea pelos IDs/códigos já obtidos via shallow=true (zero varredura extra!)
+  if (cleanQuery && cursor === 0) {
+    const idMatches = allRoomIds.filter(rid => String(rid).toLowerCase().includes(cleanQuery)).slice(0, safeLimit);
+    if (idMatches.length > 0) {
+      const cards = await Promise.all(idMatches.map(rid => fetchAdminRoomCard(rid, idToken)));
+      for (const r of cards) {
+        if (r && (r.isPermanent || r.peers.length > 0)) {
+          seenRoomIds.add(r.roomId);
+          results.push(r);
+        }
+      }
+    }
+  }
+
+  // 2) Se ainda houver vagas no limite, faz varredura limitada por nome/dono/participante
+  let nextCursor = Math.max(0, Number(cursor) || 0);
+  let hasMore = nextCursor < allRoomIds.length;
+  if (results.length < safeLimit && nextCursor < allRoomIds.length) {
+    const batch = await scanAdminRoomsBatch({
+      roomIds: allRoomIds,
+      cursor: nextCursor,
+      limit: safeLimit - results.length,
+      maxScan: 30,
+      idToken,
+      predicate: (r) => {
+        if (seenRoomIds.has(r.roomId)) return false;
+        if (!cleanQuery) return true;
+        const peersText = (r.peers || []).map(p => `${p.name || ''} ${p.accountUsername || ''}`).join(' ');
+        const hay = `${r.name || ''} ${r.roomId || ''} ${r.ownerName || ''} ${peersText}`.toLowerCase();
+        return hay.includes(cleanQuery);
+      }
+    });
+    batch.rooms.forEach(r => {
+      if (!seenRoomIds.has(r.roomId)) {
+        seenRoomIds.add(r.roomId);
+        results.push(r);
+      }
+    });
+    nextCursor = batch.nextCursor;
+    hasMore = batch.hasMore;
+  }
+
+  return {
+    rooms: results.sort((a, b) => {
+      if (a.peerCount !== b.peerCount) return b.peerCount - a.peerCount;
+      if (a.isPermanent !== b.isPermanent) return a.isPermanent ? -1 : 1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    }),
+    nextCursor,
+    hasMore
+  };
 }
 
 export async function adminFetchUserLogs(user, targetUid) {
@@ -1988,7 +2347,11 @@ export async function adminFetchUserLogs(user, targetUid) {
 export async function adminClearUserLogs(user, targetUid) {
   if (!user || !user.uid || !targetUid) return false;
   const idToken = await user.getIdToken();
-  const res = await rtdbFetchJson(`users/${encodeURIComponent(targetUid)}/logs.json`, { method: 'DELETE' }, idToken);
+  const uidEnc = encodeURIComponent(targetUid);
+  const [res] = await Promise.all([
+    rtdbFetchJson(`users/${uidEnc}/logs.json`, { method: 'DELETE' }, idToken),
+    rtdbFetchJson(`users/${uidEnc}/logStats.json`, { method: 'DELETE' }, idToken).catch(() => {})
+  ]);
   return res.ok;
 }
 
@@ -2073,6 +2436,7 @@ export async function adminResetUserAccount(user, targetUser) {
     rtdbFetchJson(`users/${uidEnc}/friends.json`, { method: 'DELETE' }, idToken).catch(() => {}),
     rtdbFetchJson(`users/${uidEnc}/outgoingFriendRequests.json`, { method: 'DELETE' }, idToken).catch(() => {}),
     rtdbFetchJson(`users/${uidEnc}/logs.json`, { method: 'DELETE' }, idToken).catch(() => {}),
+    rtdbFetchJson(`users/${uidEnc}/logStats.json`, { method: 'DELETE' }, idToken).catch(() => {}),
     rtdbFetchJson(`moderation/bans/${uidEnc}.json`, { method: 'DELETE' }, idToken).catch(() => {}),
     rtdbFetchJson(
       `moderation/commands/${uidEnc}.json`,
@@ -2254,6 +2618,76 @@ export async function checkActiveKickInRoom(roomId, { accountUid, clientOwnerId,
     }
   } catch (e) {}
   return { blocked: false };
+}
+
+export async function checkDuplicateAccountInRoom(roomId, { accountUid, sessionId } = {}) {
+  if (!roomId || !accountUid) return { hasDuplicate: false, peers: [] };
+  try {
+    const res = await rtdbFetchJson(`rooms/${encodeURIComponent(roomId)}/peers.json`, { cache: 'no-store' });
+    if (!res.ok) return { hasDuplicate: false, peers: [] };
+    const val = await res.json().catch(() => null);
+    if (!val || typeof val !== 'object') return { hasDuplicate: false, peers: [] };
+    const now = Date.now();
+    const matches = [];
+    for (const [key, peer] of Object.entries(val)) {
+      if (!peer || typeof peer !== 'object') continue;
+      const peerId = peer.id || key;
+      if (!peerId) continue;
+      if (peer.accountUid !== accountUid) continue;
+      if (sessionId && peer.sessionId && peer.sessionId === sessionId) continue;
+      const lastSeen = Number(peer.updatedAt || peer.joinedAt || 0);
+      if (lastSeen > 0 && now - lastSeen <= 120000) {
+        matches.push({
+          peerId,
+          name: peer.name || 'Você',
+          sessionId: peer.sessionId || null,
+          observer: !!peer.observer,
+          adminMonitor: !!peer.adminMonitor,
+          updatedAt: lastSeen
+        });
+      }
+    }
+    return { hasDuplicate: matches.length > 0, peers: matches };
+  } catch (e) {
+    return { hasDuplicate: false, peers: [] };
+  }
+}
+
+export async function sendRoomSessionTakeover(roomId, user, targetPeers = [], newSessionId) {
+  if (!roomId || !user || !user.uid || !newSessionId) return false;
+  const idToken = await user.getIdToken();
+  const uidEnc = encodeURIComponent(user.uid);
+  const roomEnc = encodeURIComponent(roomId);
+  const targetPeerIds = (Array.isArray(targetPeers) ? targetPeers : [])
+    .map(p => p?.peerId)
+    .filter(Boolean);
+
+  await rtdbFetchJson(
+    `users/${uidEnc}/callTakeover.json`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        roomId,
+        accountUid: user.uid,
+        newSessionId,
+        targetPeerIds,
+        createdAt: Date.now()
+      })
+    },
+    idToken
+  );
+
+  await Promise.all(
+    targetPeerIds.flatMap((pid) => {
+      const pidEnc = encodeURIComponent(pid);
+      return [
+        rtdbFetchJson(`rooms/${roomEnc}/peers/${pidEnc}.json`, { method: 'DELETE' }).catch(() => {}),
+        rtdbFetchJson(`rooms/${roomEnc}/signals/${pidEnc}.json`, { method: 'DELETE' }).catch(() => {})
+      ];
+    })
+  );
+
+  return true;
 }
 
 export function formatFirebaseAuthError(err) {

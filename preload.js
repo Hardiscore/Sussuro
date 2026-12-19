@@ -104,6 +104,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getDesktopSettings: () => ipcRenderer.invoke('get-desktop-settings'),
   setMinimizeToTray: (enabled) => ipcRenderer.send('set-minimize-to-tray', enabled),
   setOpenAtLogin: (enabled) => ipcRenderer.invoke('set-open-at-login', enabled),
-  getCustomAssets: () => ipcRenderer.invoke('get-custom-assets')
+  getCustomAssets: () => ipcRenderer.invoke('get-custom-assets'),
+  syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload)
 });
 

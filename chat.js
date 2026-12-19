@@ -170,7 +170,7 @@ export class RoomChat {
     const inCall = () => {
       const cs = document.getElementById('call-screen');
       const rtc = this.getWebrtc();
-      return !!rtc && !rtc.isObserver && cs && !cs.classList.contains('hidden');
+      return !!rtc && !rtc.isObserver && !rtc.isAdminMonitor && cs && !cs.classList.contains('hidden');
     };
     let dragDepth = 0;
     document.addEventListener('dragenter', (e) => {
@@ -394,7 +394,7 @@ export class RoomChat {
   sendText(raw) {
     const text = (raw || '').trim().slice(0, 1000);
     const rtc = this.getWebrtc();
-    if (!text || !rtc || rtc.isObserver) return; // observador só lê o chat da mesa
+    if (!text || !rtc || rtc.isObserver || rtc.isAdminMonitor) return; // observador e modo admin apenas leem o chat da mesa
     if (this.pushEntry({ kind: 'text', from: rtc.myPeerId, name: rtc.userInfo.name, text, ts: Date.now() })) return;
     // Fallback sem Firebase: DataChannel (sem histórico)
     rtc.broadcastRpgAction({ type: 'chat-msg', text });
@@ -419,7 +419,7 @@ export class RoomChat {
 
   async offerFile(file) {
     const rtc = this.getWebrtc();
-    if (!rtc || rtc.isObserver) return;
+    if (!rtc || rtc.isObserver || rtc.isAdminMonitor) return;
     if (file.size > MAX_FILE_BYTES) {
       this.addEntry({ system: true, text: `Arquivo "${file.name}" é maior que ${fmtSize(MAX_FILE_BYTES)} e não foi enviado.` });
       return;

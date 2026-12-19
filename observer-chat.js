@@ -249,7 +249,7 @@ export class ObserverChat {
   send(raw) {
     const text = (raw || '').trim().slice(0, 1000);
     const rtc = this.getWebrtc();
-    if (!text || !rtc || !this.db || !this.roomId) return;
+    if (!text || !rtc || !rtc.isObserver || rtc.isAdminMonitor || !this.db || !this.roomId) return;
     const key = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     set(ref(this.db, `rooms/${this.roomId}/observerChat/${key}`), {
       from: rtc.myPeerId, name: rtc.userInfo.name, text, ts: Date.now()

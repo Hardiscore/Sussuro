@@ -11,6 +11,7 @@ const path = require('path');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
+const https = require('https');
 const { execFile, spawn } = require('child_process');
 
 // Garante instância única do Sussurro RPG (evita múltiplas janelas abertas pelo .exe ou MS Store)
@@ -100,6 +101,77 @@ let presenceOverlayWindow = null;
 let presenceOverlayReadyPromise = null;
 let presenceOverlayHideTimer = null;
 let activeDesktopAuthServer = null;
+let isAdminDevToolsAllowed = false;
+let adminAccessSyncSeq = 0;
+
+const ALLOWED_FIREBASE_RTDB_HOSTS = new Set([
+  'sussurro-4ef44-default-rtdb.firebaseio.com'
+]);
+
+function resolveSafeFirebaseDbUrl(rawUrl) {
+  const fallback = 'https://sussurro-4ef44-default-rtdb.firebaseio.com';
+  if (!rawUrl || typeof rawUrl !== 'string') return fallback;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return fallback;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      ALLOWED_FIREBASE_RTDB_HOSTS.has(host) ||
+      host.endsWith('.firebaseio.com') ||
+      host.endsWith('.firebasedatabase.app')
+    ) {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+  } catch (e) {}
+  return fallback;
+}
+
+function verifyFirebaseAdminToken(idToken, dbUrl) {
+  return new Promise((resolve) => {
+    if (!idToken || typeof idToken !== 'string' || idToken.length > 8192) {
+      return resolve(false);
+    }
+    const safeBase = resolveSafeFirebaseDbUrl(dbUrl);
+    const targetUrl = `${safeBase}/admins.json?shallow=true&auth=${encodeURIComponent(idToken)}`;
+    const req = https.get(targetUrl, { timeout: 6000 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      try { req.destroy(); } catch (e) {}
+      resolve(false);
+    });
+  });
+}
+
+function enforceDevToolsPolicyOnWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    if (!isAdminDevToolsAllowed && win.webContents && win.webContents.isDevToolsOpened()) {
+      win.webContents.closeDevTools();
+    }
+  } catch (e) {}
+}
+
+function isBlockedBrowserOrDevToolsShortcut(input) {
+  if (!input || input.type === 'keyUp') return false;
+  const key = String(input.key || '').toLowerCase();
+  const code = String(input.code || '').toLowerCase();
+  const ctrlOrMeta = !!(input.control || input.meta);
+  const shift = !!input.shift;
+  const alt = !!input.alt;
+
+  if (key === 'f12' || code === 'f12') return true;
+  // Mantém Ctrl+Shift+M livre para o papel Mestre (GM)
+  if (ctrlOrMeta && shift && (key === 'm' || code === 'keym')) return false;
+
+  if (ctrlOrMeta && shift && ['i', 'j', 'c', 'k', 'e', 's', 'p', 'del'].includes(key)) return true;
+  if (ctrlOrMeta && alt && ['i', 'j', 'c', 'k', 'u'].includes(key)) return true;
+  if (ctrlOrMeta && !shift && !alt && ['u', 's', 'p', 'h', 'j', 'd', 'o'].includes(key)) return true;
+
+  return false;
+}
 
 
 // Suporte a Atualização Automática via GitHub Releases (electron-updater)
@@ -294,6 +366,7 @@ function createWindow() {
     backgroundColor: '#0b0d12',
     frame: false, // Permite barra de título customizada
     titleBarStyle: 'hidden',
+    autoHideMenuBar: true,
     fullscreenable: true,
     webPreferences: {
       preload: preloadPath,
@@ -304,6 +377,8 @@ function createWindow() {
       backgroundThrottling: false // CRÍTICO: Não congela timers, áudio ou WebRTC ao minimizar/Alt+Tab
     }
   });
+  try { mainWindow.setMenuBarVisibility(false); } catch (e) {}
+  try { mainWindow.removeMenu(); } catch (e) {}
 
   // Configura permissões de microfone, câmera e tela cheia automaticamente no Electron
   session.defaultSession.setPermissionCheckHandler((webContents, permission) => {
@@ -412,10 +487,26 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  // Atalho F12 ou Ctrl+Shift+I para abrir o console de inspeção
+  // Atalho F12 ou Ctrl+Shift+I liberado apenas para administradores verificados; demais atalhos de DevTools/navegador são bloqueados
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
+    if (!isAdminDevToolsAllowed) {
+      if (isBlockedBrowserOrDevToolsShortcut(input)) {
+        event.preventDefault();
+      }
+      return;
+    }
+    if (input.type === 'keyDown' && (input.key === 'F12' || ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i'))) {
       mainWindow.webContents.toggleDevTools();
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.on('devtools-opened', () => {
+    enforceDevToolsPolicyOnWindow(mainWindow);
+  });
+
+  mainWindow.webContents.on('context-menu', (event) => {
+    if (!isAdminDevToolsAllowed) {
       event.preventDefault();
     }
   });
@@ -593,11 +684,15 @@ function ensureTrayMenuWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      devTools: false,
       backgroundThrottling: false
     }
   });
 
   trayMenuWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  trayMenuWindow.webContents.on('before-input-event', (event, input) => {
+    if (isBlockedBrowserOrDevToolsShortcut(input)) event.preventDefault();
+  });
 
   trayMenuWindow.on('blur', () => {
     if (Date.now() - trayMenuShownAt > 120) {
@@ -797,11 +892,15 @@ function ensurePresenceOverlayWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      devTools: false,
       backgroundThrottling: false
     }
   });
 
   presenceOverlayWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  presenceOverlayWindow.webContents.on('before-input-event', (event, input) => {
+    if (isBlockedBrowserOrDevToolsShortcut(input)) event.preventDefault();
+  });
   try { presenceOverlayWindow.setIgnoreMouseEvents(true); } catch (e) {}
   try { presenceOverlayWindow.setAlwaysOnTop(true, 'screen-saver'); } catch (e) {}
   try { presenceOverlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch (e) {}
@@ -1022,6 +1121,7 @@ if (gotSingleInstanceLock) {
       ? path.join(__dirname, 'icon.ico')
       : undefined;
 
+    try { Menu.setApplicationMenu(null); } catch (e) {}
     createWindow();
     createTray(iconPath);
     ensurePresenceOverlayWindow().catch(() => {});
@@ -1742,6 +1842,24 @@ ipcMain.on('window-maximize', () => {
 
 ipcMain.on('window-close', () => {
   if (mainWindow) mainWindow.close();
+});
+
+ipcMain.handle('sync-admin-devtools-access', async (_event, payload = {}) => {
+  const reqSeq = ++adminAccessSyncSeq;
+  const idToken = payload && typeof payload.idToken === 'string' ? payload.idToken : '';
+  const uid = payload && typeof payload.uid === 'string' ? payload.uid.trim() : '';
+  if (!idToken || !uid) {
+    isAdminDevToolsAllowed = false;
+    enforceDevToolsPolicyOnWindow(mainWindow);
+    return { allowed: false };
+  }
+  const verified = await verifyFirebaseAdminToken(idToken, payload.dbUrl);
+  if (reqSeq !== adminAccessSyncSeq) {
+    return { allowed: isAdminDevToolsAllowed };
+  }
+  isAdminDevToolsAllowed = !!verified;
+  enforceDevToolsPolicyOnWindow(mainWindow);
+  return { allowed: isAdminDevToolsAllowed };
 });
 
 ipcMain.on('open-external', (event, url) => {
