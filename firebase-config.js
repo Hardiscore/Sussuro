@@ -2731,6 +2731,67 @@ export async function subscribeRoomModeration(roomId, handlers = {}) {
   };
 }
 
+export async function setRoomStageState(roomId, stagePayload = null) {
+  if (!roomId) return false;
+  const { db, isConfigured } = await initFirebase();
+  if (!isConfigured || !db) return false;
+  const stageRef = ref(db, `rooms/${roomId}/meta/stage`);
+  if (!stagePayload || !stagePayload.peerId) {
+    await remove(stageRef);
+    return true;
+  }
+  const cleanTitle = stagePayload.title ? String(stagePayload.title).trim().slice(0, 80) : null;
+  const cleanPayload = {
+    peerId: String(stagePayload.peerId),
+    accountUid: stagePayload.accountUid || null,
+    name: stagePayload.name ? String(stagePayload.name).slice(0, 80) : 'Participante',
+    mode: stagePayload.mode === 'spotlight' ? 'spotlight' : 'stage',
+    title: cleanTitle || null,
+    setByPeerId: stagePayload.setByPeerId || null,
+    setByUid: stagePayload.setByUid || null,
+    setByName: stagePayload.setByName ? String(stagePayload.setByName).slice(0, 80) : null,
+    updatedAt: Date.now()
+  };
+  await set(stageRef, cleanPayload);
+  return true;
+}
+
+export async function updateRoomStageTitle(roomId, title = null) {
+  if (!roomId) return false;
+  const { db, isConfigured } = await initFirebase();
+  if (!isConfigured || !db) return false;
+  const stageRef = ref(db, `rooms/${roomId}/meta/stage`);
+  const snap = await get(stageRef);
+  if (!snap || !snap.exists()) return false;
+  const cur = snap.val();
+  if (!cur || !cur.peerId) return false;
+  const cleanTitle = title ? String(title).trim().slice(0, 80) : null;
+  await set(stageRef, {
+    ...cur,
+    title: cleanTitle || null,
+    updatedAt: Date.now()
+  });
+  return true;
+}
+
+export async function setRoomAudienceMuteState(roomId, mutePayload = null) {
+  if (!roomId) return false;
+  const { db, isConfigured } = await initFirebase();
+  if (!isConfigured || !db) return false;
+  const muteRef = ref(db, `rooms/${roomId}/meta/audienceMuted`);
+  if (!mutePayload || !mutePayload.active) {
+    await remove(muteRef);
+    return true;
+  }
+  await set(muteRef, {
+    active: true,
+    setByUid: mutePayload.setByUid || null,
+    setByName: mutePayload.setByName ? String(mutePayload.setByName).slice(0, 80) : 'Dono da Sala',
+    updatedAt: Date.now()
+  });
+  return true;
+}
+
 export async function checkActiveKickInRoom(roomId, { accountUid, clientOwnerId, isOwner, isAdmin } = {}) {
   if (!roomId || isOwner || isAdmin) return { blocked: false };
   try {

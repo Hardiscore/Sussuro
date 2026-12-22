@@ -72,9 +72,9 @@
           <p class="welcome-subtitle">Chamadas de voz e vídeo em baixa latência com ferramentas integradas para suas sessões.</p>
         </div>
         <div class="welcome-actions">
-          <a href="/api/download/windows" class="btn-update-primary welcome-btn welcome-desktop-only" id="btn-welcome-download" download>
+          <a href="https://github.com/Hardiscore/Sussuro/releases/latest" class="btn-update-primary welcome-btn welcome-windows-only" id="btn-welcome-download" target="_blank" rel="noopener">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Baixar para Windows</span>
+            <span id="btn-welcome-download-label">Baixar para Windows</span>
           </a>
           <button type="button" class="btn-update-primary welcome-btn welcome-mobile-only" id="btn-welcome-install">
             <span>📲 Instalar como app</span>
@@ -101,10 +101,18 @@
         }
         if (html.classList.contains('is-electron') || isStandalone || hasInviteParam) return;
         html.classList.add('show-welcome');
-        // Celular/tablet = navegador móvel ou tela de toque como principal (janela estreita no PC continua "desktop")
-        var isMobile = /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '') ||
-          (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-        if (isMobile) html.classList.add('welcome-mobile');
+        var ua = navigator.userAgent || '';
+        var isWindows = /windows|win32|win64/i.test(ua);
+        var isMobile = !isWindows && (
+          /android|iphone|ipad|ipod|mobile/i.test(ua) ||
+          (/macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1) ||
+          (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+        );
+        if (isMobile) {
+          html.classList.add('welcome-mobile');
+        } else if (isWindows) {
+          html.classList.add('welcome-windows');
+        }
       } catch (e) {}
     })();
   </script>
@@ -181,35 +189,6 @@
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               </button>
             </div>
-          </div>
-
-          <!-- Banner In-App para Instalação do PWA no Android / iOS / Desktop -->
-          <div id="pwa-lobby-install-card" class="pwa-install-banner hidden">
-            <div class="pwa-install-banner-info">
-              <div class="pwa-install-icon">📲</div>
-              <div>
-                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.1.0)</div>
-                <div class="pwa-install-sub">Roda em tela cheia, atualiza sozinho e mantém sua voz ativa em 2º plano. Se o Android exibir aviso do Play Protect, toque em <strong>"Instalar assim mesmo"</strong>.</div>
-              </div>
-            </div>
-            <button type="button" class="btn btn-primary pwa-install-action-btn" id="btn-lobby-pwa-install">
-              <span>Instalar</span>
-            </button>
-          </div>
-
-          <!-- Card de Download Direto para Windows (.exe Latest do GitHub) -->
-          <div id="windows-download-lobby-card" class="windows-download-banner hidden">
-            <div class="pwa-install-banner-info">
-              <div class="pwa-install-icon">💻</div>
-              <div>
-                <div class="pwa-install-title" id="windows-download-title">App Desktop para Windows (.exe)</div>
-                <div class="pwa-install-sub">Baixe o instalador oficial com atalhos globais de teclado/mouse em 2º plano e atualização automática.</div>
-              </div>
-            </div>
-            <a href="/api/download/windows" id="btn-download-windows-exe" class="btn btn-secondary windows-download-btn" download>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              <span id="btn-download-windows-label">Baixar .EXE</span>
-            </a>
           </div>
 
           <!-- Seção de Conta (Login / Criar Conta com Usuário, E-mail e Senha + Google) -->
@@ -780,6 +759,15 @@
           <button id="btn-retry-audio-permission" class="btn-retry-audio" type="button">🔓 Liberar Mic</button>
           <button id="btn-close-audio-warning" class="btn-close-warning" type="button" title="Fechar aviso">✕</button>
         </div>
+      </div>
+
+      <!-- Banner do Modo Plateia Silenciada (Evento) -->
+      <div id="audience-mute-banner" class="audience-mute-banner hidden" role="status" aria-live="polite">
+        <div class="audience-mute-banner-content">
+          <span class="audience-mute-banner-icon" id="audience-mute-banner-icon">🔇</span>
+          <span id="audience-mute-banner-text">Plateia silenciada pelo apresentador. Seu microfone está travado no momento.</span>
+        </div>
+        <button id="btn-banner-release-audience" class="btn-release-audience hidden" type="button">🔊 Liberar Microfones</button>
       </div>
 
       <!-- Toast de Entrada/Saída de Participantes (Presença) -->

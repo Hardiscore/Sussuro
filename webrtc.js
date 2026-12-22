@@ -780,7 +780,10 @@ export class TavernWebRTC {
     this.sfuPc = null;
     this.sfuSessionId = null;
     this._sfuOpQueue = Promise.resolve();
+    this._sfuInitialOfferSent = false;
     this._sfuConnectedOnce = false;
+    this._sfuConnectedWaiters = new Set();
+    this._sfuDummyAudioCtx = null;
     this._sfuReconnecting = false;
     this._sfuSyncTimer = null;
     this._sfuDisconnectTimer = null;
@@ -2868,14 +2871,23 @@ export class TavernWebRTC {
             };
             this.isPrivate = !!preservedMeta.isPrivate;
             await set(metaRef, removeUndefined(preservedMeta)).catch(() => {});
-          } else if (this.isPrivate) {
-            await set(metaRef, { isPrivate: true, updatedAt: Date.now() });
+            try { this.onRoomMetaLoaded(preservedMeta); } catch (e) {}
           } else {
-            await remove(metaRef).catch(() => {});
+            const nowTs = Date.now();
+            const tempMeta = {
+              isPrivate: !!this.isPrivate,
+              ownerUid: this.userInfo.accountUid || null,
+              ownerClientId: this.userInfo.clientOwnerId || null,
+              createdAt: nowTs,
+              updatedAt: nowTs
+            };
+            await set(metaRef, removeUndefined(tempMeta)).catch(() => {});
+            try { this.onRoomMetaLoaded(tempMeta); } catch (e) {}
           }
         }
       } else {
         const peersObj = existingPeers.val() || {};
+        const hasNonAdminPeers = Object.values(peersObj).some(p => p && !p.adminMonitor);
         const anyPrivatePeer = Object.values(peersObj).some(p => p && p.roomPrivate === true && !p.adminMonitor);
         if (metaVal?.isPrivate === true || anyPrivatePeer) {
           this.isPrivate = true;
@@ -2889,6 +2901,19 @@ export class TavernWebRTC {
           }
         } else {
           this.isPrivate = false;
+        }
+        if (!this.isAdminMonitor && !isPerm && !hasNonAdminPeers && (!metaVal || (!metaVal.ownerUid && !metaVal.ownerClientId))) {
+          const nowTs = Date.now();
+          const claimedTempMeta = {
+            ...(metaVal && typeof metaVal === 'object' ? metaVal : {}),
+            isPrivate: !!this.isPrivate,
+            ownerUid: this.userInfo.accountUid || null,
+            ownerClientId: this.userInfo.clientOwnerId || null,
+            createdAt: metaVal?.createdAt || nowTs,
+            updatedAt: nowTs
+          };
+          await set(metaRef, removeUndefined(claimedTempMeta)).catch(() => {});
+          try { this.onRoomMetaLoaded(claimedTempMeta); } catch (e) {}
         }
       }
     } catch (e) {}
@@ -3082,7 +3107,13 @@ export class TavernWebRTC {
       Promise.resolve(remove(myPeerRef))
         .then(() => remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/avatars/${myPeerIdSnapshot}`)))
         .then(() => remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals/${myPeerIdSnapshot}`)))
-        .then(() => {
+        .then(async () => {
+          try {
+            const stageSnap = await get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta/stage`)).catch(() => null);
+            if (stageSnap && stageSnap.exists() && stageSnap.val()?.peerId === myPeerIdSnapshot) {
+              await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta/stage`)).catch(() => {});
+            }
+          } catch (e) {}
           if (this._takenOver) return null;
           return get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/peers`));
         })
@@ -3096,6 +3127,8 @@ export class TavernWebRTC {
           if (remainingNonAdmin.length === 0) {
             const metaSnap = await get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta`)).catch(() => null);
             if (metaSnap && metaSnap.exists() && metaSnap.val()?.isPermanent === true) {
+              await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta/stage`)).catch(() => {});
+              await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta/audienceMuted`)).catch(() => {});
               await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/avatars`)).catch(() => {});
               return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals`)).catch(() => {});
             }
@@ -5748,11 +5781,20 @@ export class TavernWebRTC {
             method: 'DELETE',
             keepalive: true
           }).catch(() => {});
+          if (this.isLocalOnStage) {
+            fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}/meta/stage.json`, {
+              method: 'DELETE',
+              keepalive: true
+            }).catch(() => {});
+          }
         }
       } catch (e) {}
       if (this.firebaseDb) {
         try { remove(ref(this.firebaseDb, `rooms/${roomId}/peers/${peerId}`)).catch(() => {}); } catch (e) {}
         try { remove(ref(this.firebaseDb, `rooms/${roomId}/avatars/${peerId}`)).catch(() => {}); } catch (e) {}
+        if (this.isLocalOnStage) {
+          try { remove(ref(this.firebaseDb, `rooms/${roomId}/meta/stage`)).catch(() => {}); } catch (e) {}
+        }
       }
     }
   }
@@ -6550,12 +6592,85 @@ export class TavernWebRTC {
     const data = await res.json().catch(() => null);
     if (!res.ok) {
       const msg = data?.errorDescription || data?.message || data?.error || `HTTP ${res.status}`;
-      throw new Error(`SFU HTTP ${res.status}: ${msg}`);
+      const err = new Error(`SFU HTTP ${res.status}: ${msg}`);
+      err.status = res.status;
+      throw err;
     }
     if (data && data.errorCode) {
-      throw new Error(`SFU ${data.errorCode}: ${data.errorDescription || 'Erro na sessão Cloudflare Calls'}`);
+      const err = new Error(`SFU ${data.errorCode}: ${data.errorDescription || 'Erro na sessão Cloudflare Calls'}`);
+      err.errorCode = data.errorCode;
+      throw err;
     }
     return data || {};
+  }
+
+  isSfuPeerConnected(pc = this.sfuPc) {
+    if (!pc || pc.connectionState === 'closed') return false;
+    if (this._sfuConnectedOnce) return true;
+    if (typeof pc.connectionState === 'string') {
+      return pc.connectionState === 'connected';
+    }
+    return pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+  }
+
+  notifySfuConnectedWaiters() {
+    if (!this._sfuConnectedWaiters || this._sfuConnectedWaiters.size === 0) return;
+    for (const resolve of Array.from(this._sfuConnectedWaiters)) {
+      try { resolve(true); } catch (e) {}
+    }
+    this._sfuConnectedWaiters.clear();
+  }
+
+  waitForSfuConnected(pc = this.sfuPc, timeoutMs = 12000) {
+    if (!pc || pc.connectionState === 'closed' || this._leftRoom || this.sfuPc !== pc) {
+      return Promise.resolve(false);
+    }
+    if (this.isSfuPeerConnected(pc)) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._sfuConnectedWaiters?.delete(onConnected);
+        try { pc.removeEventListener('connectionstatechange', onState); } catch (e) {}
+        try { pc.removeEventListener('iceconnectionstatechange', onState); } catch (e) {}
+        resolve(!!ok);
+      };
+      const onConnected = () => finish(true);
+      const onState = () => {
+        if (this._leftRoom || this.sfuPc !== pc || pc.connectionState === 'closed' || pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
+          finish(false);
+          return;
+        }
+        if (this.isSfuPeerConnected(pc)) {
+          finish(true);
+        }
+      };
+      const timer = setTimeout(() => finish(this.isSfuPeerConnected(pc)), timeoutMs);
+      this._sfuConnectedWaiters?.add(onConnected);
+      pc.addEventListener('connectionstatechange', onState);
+      pc.addEventListener('iceconnectionstatechange', onState);
+    });
+  }
+
+  async sfuApiFetchWith425Retry(path, method = 'GET', bodyObj = undefined, maxRetries = 3) {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await this.sfuApiFetch(path, method, bodyObj);
+      } catch (err) {
+        const is425 = err?.status === 425 || String(err?.message || '').includes('HTTP 425');
+        if (!is425 || attempt >= maxRetries || this._leftRoom) {
+          throw err;
+        }
+        attempt += 1;
+        const delayMs = 280 * Math.pow(2, attempt - 1);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
   }
 
   waitForIceGatheringComplete(pc, timeoutMs = 950) {
@@ -6620,10 +6735,16 @@ export class TavernWebRTC {
 
   async initSfuConnection() {
     const baseIce = getSavedIceServers();
-    const hasCfStun = baseIce.some(s => String(s?.urls || '').includes('stun.cloudflare.com'));
-    const iceServers = hasCfStun
-      ? baseIce
-      : [...baseIce, { urls: 'stun:stun.cloudflare.com:3478' }];
+    const customTurnServers = baseIce.filter((s) => {
+      const u = Array.isArray(s?.urls) ? s.urls.join(',') : String(s?.urls || '');
+      return u.includes('turn:') || u.includes('turns:');
+    });
+    const iceServers = [
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.l.google.com:19302' },
+      ...customTurnServers
+    ];
+    this._sfuSubRetryCount = 0;
 
     const sessionResp = await this.sfuApiFetch('/sessions/new', 'POST');
     if (!sessionResp || !sessionResp.sessionId) {
@@ -6631,7 +6752,9 @@ export class TavernWebRTC {
     }
 
     this.sfuSessionId = sessionResp.sessionId;
+    this._sfuInitialOfferSent = false;
     this._sfuConnectedOnce = false;
+    this.notifySfuConnectedWaiters();
     this._sfuStatsPrev = null;
     this.sfuPublishedTracks = {};
     this.sfuSubscriptions.clear();
@@ -6646,7 +6769,11 @@ export class TavernWebRTC {
       const state = pc.iceConnectionState;
       console.log(`[WebRTC][SFU] ICE: ${state}`);
       if (state === 'connected' || state === 'completed') {
-        this._sfuConnectedOnce = true;
+        if (typeof pc.connectionState !== 'string') {
+          this._sfuConnectedOnce = true;
+          this.notifySfuConnectedWaiters();
+          this.scheduleSfuSubscriptionSync(40);
+        }
         if (this._sfuDisconnectTimer) {
           clearTimeout(this._sfuDisconnectTimer);
           this._sfuDisconnectTimer = null;
@@ -6666,6 +6793,7 @@ export class TavernWebRTC {
           clearTimeout(this._sfuDisconnectTimer);
           this._sfuDisconnectTimer = null;
         }
+        this.notifySfuConnectedWaiters();
         this._emitTelemetry('error', 'sfu', 'Conexão ICE com Cloudflare SFU falhou', `session=${this.sfuSessionId}`);
         this.reconnectSfuSession('ice-failed').catch(() => {});
       }
@@ -6676,8 +6804,13 @@ export class TavernWebRTC {
       console.log(`[WebRTC][SFU] Estado: ${state}`);
       if (state === 'connected') {
         this._sfuConnectedOnce = true;
+        this.notifySfuConnectedWaiters();
         this.applyQualityProfileToConnection(pc, this.adaptiveProfile || 'balanced');
+        if (this.peers && this.peers.size > 0) {
+          this.scheduleSfuSubscriptionSync(40);
+        }
       } else if (state === 'failed') {
+        this.notifySfuConnectedWaiters();
         this._emitTelemetry('error', 'sfu', 'Conexão WebRTC com Cloudflare SFU falhou', `session=${this.sfuSessionId}`);
         this.reconnectSfuSession('conn-failed').catch(() => {});
       }
@@ -6686,8 +6819,8 @@ export class TavernWebRTC {
     this.syncSfuTracksUserInfo();
 
     // Publica faixas locais iniciais (voz para não-adminMonitor; câmera se já ligada)
+    const initialPublish = [];
     if (!this.isAdminMonitor) {
-      const initialPublish = [];
       const voiceTrack = this.getActiveOutgoingAudioTrack();
       if (voiceTrack && voiceTrack.readyState === 'live') {
         initialPublish.push({
@@ -6708,9 +6841,35 @@ export class TavernWebRTC {
           });
         }
       }
-      if (initialPublish.length > 0) {
-        await this.sfuPublishTracks(initialPublish);
-      }
+    }
+
+    // Garante que o PeerConnection estabeleça a sessão inicial com o SFU mesmo sem microfone/câmera ou no modo Monitor
+    if (initialPublish.length === 0) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          if (this._sfuDummyAudioCtx) {
+            try { this._sfuDummyAudioCtx.close(); } catch (e) {}
+          }
+          const dummyCtx = new AudioCtx();
+          this._sfuDummyAudioCtx = dummyCtx;
+          const dest = dummyCtx.createMediaStreamDestination();
+          const silentTrack = dest.stream.getAudioTracks()[0];
+          if (silentTrack) {
+            initialPublish.push({
+              key: 'monitor-idle',
+              trackName: 'monitor-idle',
+              track: silentTrack,
+              stream: dest.stream,
+              ephemeralSilent: true
+            });
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (initialPublish.length > 0) {
+      await this.sfuPublishTracks(initialPublish);
     }
   }
 
@@ -6757,6 +6916,13 @@ export class TavernWebRTC {
       console.log(`[WebRTC][SFU] Sessão SFU restaurada (${this.sfuSessionId}).`);
     } catch (err) {
       console.warn('[WebRTC][SFU] Falha ao reconectar sessão SFU:', err?.message || err);
+      if (!this._leftRoom && this.isSfuMode) {
+        setTimeout(() => {
+          if (!this._leftRoom && this.isSfuMode && (!this.sfuPc || this.sfuPc.connectionState === 'failed' || this.sfuPc.connectionState === 'closed')) {
+            this.reconnectSfuSession('retry-after-fail').catch(() => {});
+          }
+        }, 3500);
+      }
     } finally {
       this._sfuReconnecting = false;
     }
@@ -6774,6 +6940,13 @@ export class TavernWebRTC {
     const oldPc = this.sfuPc;
     this.sfuPc = null;
     this.sfuSessionId = null;
+    this._sfuInitialOfferSent = false;
+    this._sfuConnectedOnce = false;
+    this.notifySfuConnectedWaiters();
+    if (this._sfuDummyAudioCtx) {
+      try { this._sfuDummyAudioCtx.close(); } catch (e) {}
+      this._sfuDummyAudioCtx = null;
+    }
     this.sfuPublishedTracks = {};
     this.sfuSubscriptions.clear();
     this.sfuMidMap.clear();
@@ -6800,6 +6973,11 @@ export class TavernWebRTC {
       const sessionId = this.sfuSessionId;
       if (!pc || !sessionId || pc.connectionState === 'closed' || this._leftRoom) return;
 
+      if (this._sfuInitialOfferSent && !this.isSfuPeerConnected(pc)) {
+        const ready = await this.waitForSfuConnected(pc, 12000);
+        if (!ready || this.sfuPc !== pc || this._leftRoom) return;
+      }
+
       const added = [];
       for (const item of items) {
         if (!item || !item.track || item.track.readyState === 'ended') continue;
@@ -6811,9 +6989,12 @@ export class TavernWebRTC {
       }
       if (added.length === 0) return;
 
+      if (pc.signalingState !== 'stable') {
+        await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+      }
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await this.waitForIceGatheringComplete(pc, 950);
+      await this.waitForIceGatheringComplete(pc, 700);
 
       const tracksPayload = added
         .filter(it => it.transceiver && it.transceiver.mid)
@@ -6825,23 +7006,27 @@ export class TavernWebRTC {
 
       if (tracksPayload.length === 0) return;
 
-      const resp = await this.sfuApiFetch(
-        `/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
-        'POST',
-        {
-          sessionDescription: {
-            type: pc.localDescription.type,
-            sdp: pc.localDescription.sdp
-          },
-          tracks: tracksPayload
-        }
-      );
+      const reqBody = {
+        sessionDescription: {
+          type: pc.localDescription.type,
+          sdp: pc.localDescription.sdp
+        },
+        tracks: tracksPayload
+      };
 
-      if (resp.requiresImmediateRenegotiation && resp.sessionDescription) {
+      const resp = this._sfuInitialOfferSent
+        ? await this.sfuApiFetchWith425Retry(`/sessions/${encodeURIComponent(sessionId)}/tracks/new`, 'POST', reqBody)
+        : await this.sfuApiFetch(`/sessions/${encodeURIComponent(sessionId)}/tracks/new`, 'POST', reqBody);
+
+      // Cloudflare Calls retorna sessionDescription (type: 'answer') com requiresImmediateRenegotiation=false;
+      // é obrigatório aplicar setRemoteDescription sempre que sessionDescription vier na resposta!
+      if (resp.sessionDescription && resp.sessionDescription.sdp) {
         await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription));
+        this._sfuInitialOfferSent = true;
       }
 
       for (const it of added) {
+        if (it.ephemeralSilent) continue;
         if (it.transceiver && it.transceiver.mid) {
           this.sfuPublishedTracks[it.key] = {
             key: it.key,
@@ -6863,6 +7048,11 @@ export class TavernWebRTC {
       const sessionId = this.sfuSessionId;
       if (!pc || !sessionId || pc.connectionState === 'closed' || this._leftRoom) return;
 
+      if (!this.isSfuPeerConnected(pc)) {
+        const ready = await this.waitForSfuConnected(pc, 12000);
+        if (!ready || this.sfuPc !== pc || this._leftRoom) return;
+      }
+
       const toClose = [];
       for (const k of keys) {
         const entry = this.sfuPublishedTracks[k];
@@ -6877,11 +7067,14 @@ export class TavernWebRTC {
         try { entry.transceiver.direction = 'inactive'; } catch (e) {}
       }
 
+      if (pc.signalingState !== 'stable') {
+        await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+      }
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await this.waitForIceGatheringComplete(pc, 700);
+      await this.waitForIceGatheringComplete(pc, 500);
 
-      const resp = await this.sfuApiFetch(
+      const resp = await this.sfuApiFetchWith425Retry(
         `/sessions/${encodeURIComponent(sessionId)}/tracks/close`,
         'PUT',
         {
@@ -6894,7 +7087,7 @@ export class TavernWebRTC {
         }
       ).catch(() => null);
 
-      if (resp && resp.requiresImmediateRenegotiation && resp.sessionDescription) {
+      if (resp && resp.sessionDescription && resp.sessionDescription.sdp) {
         await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription)).catch(() => {});
       }
 
@@ -6918,13 +7111,20 @@ export class TavernWebRTC {
         return;
       } catch (e) {}
     }
+    if (existing && existing.mid) {
+      await this.sfuUnpublishTracks([key]).catch(() => {});
+    }
     await this.sfuPublishTracks([{ key, trackName: trackName || key, track, stream }]);
   }
 
   async syncSfuLocalAudioTrack(track) {
     if (!this.isSfuMode || this.isAdminMonitor || !track) return;
+    const hadVoice = !!(this.sfuPublishedTracks?.voice);
     const voiceStream = this.getVoiceSendStream(track);
     await this.publishOrReplaceSfuTrack('voice', track, 'voice', voiceStream);
+    if (!hadVoice && this.sfuPublishedTracks?.voice) {
+      this.broadcastMetadata();
+    }
     if (this.isObserver && this.sfuPublishedTracks?.whisper?.transceiver?.sender) {
       await this.sfuPublishedTracks.whisper.transceiver.sender.replaceTrack(track).catch(() => {});
     }
@@ -6976,7 +7176,7 @@ export class TavernWebRTC {
     }
   }
 
-  scheduleSfuSubscriptionSync() {
+  scheduleSfuSubscriptionSync(delayMs = 90) {
     if (!this.isSfuMode || this._leftRoom) return;
     if (this._sfuSyncTimer) clearTimeout(this._sfuSyncTimer);
     this._sfuSyncTimer = setTimeout(() => {
@@ -6984,11 +7184,16 @@ export class TavernWebRTC {
       this.syncRemoteSfuSubscriptions().catch((err) => {
         console.warn('[WebRTC][SFU] Erro ao sincronizar inscrições:', err?.message || err);
       });
-    }, 90);
+    }, Math.max(0, Number(delayMs) || 0));
   }
 
   async syncRemoteSfuSubscriptions() {
-    if (!this.isSfuMode || !this.sfuPc || !this.sfuSessionId || this._leftRoom) return;
+    const pc = this.sfuPc;
+    if (!this.isSfuMode || !pc || !this.sfuSessionId || this._leftRoom) return;
+    if (!this.isSfuPeerConnected(pc)) {
+      const ready = await this.waitForSfuConnected(pc, 12000);
+      if (!ready || this.sfuPc !== pc || this._leftRoom) return;
+    }
 
     const desired = new Map();
     const pauseRemoteVideo = !!(this.audioOnlyDataSaver || this._autoAudioOnlyPaused);
@@ -7056,7 +7261,12 @@ export class TavernWebRTC {
       const sessionId = this.sfuSessionId;
       if (!pc || !sessionId || pc.connectionState === 'closed' || this._leftRoom) return;
 
-      const resp = await this.sfuApiFetch(
+      if (!this.isSfuPeerConnected(pc)) {
+        const ready = await this.waitForSfuConnected(pc, 12000);
+        if (!ready || this.sfuPc !== pc || this._leftRoom) return;
+      }
+
+      const resp = await this.sfuApiFetchWith425Retry(
         `/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
         'POST',
         {
@@ -7069,10 +7279,14 @@ export class TavernWebRTC {
       );
 
       const retTracks = Array.isArray(resp.tracks) ? resp.tracks : [];
+      let hasTrackError = false;
       for (let i = 0; i < retTracks.length; i++) {
         const rt = retTracks[i];
         const want = wantedList[i];
-        if (!rt || !want || rt.errorCode || !rt.mid) continue;
+        if (!rt || !want || rt.errorCode || !rt.mid) {
+          if (rt && rt.errorCode) hasTrackError = true;
+          continue;
+        }
         const midStr = String(rt.mid);
         this.sfuMidMap.set(midStr, {
           subKey: want.subKey,
@@ -7091,12 +7305,21 @@ export class TavernWebRTC {
         });
       }
 
+      if (hasTrackError && !this._leftRoom) {
+        this._sfuSubRetryCount = (this._sfuSubRetryCount || 0) + 1;
+        if (this._sfuSubRetryCount <= 6) {
+          this.scheduleSfuSubscriptionSync(850);
+        }
+      } else {
+        this._sfuSubRetryCount = 0;
+      }
+
       if (resp.requiresImmediateRenegotiation && resp.sessionDescription) {
         await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        await this.waitForIceGatheringComplete(pc, 950);
-        await this.sfuApiFetch(
+        await this.waitForIceGatheringComplete(pc, 400);
+        await this.sfuApiFetchWith425Retry(
           `/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
           'PUT',
           {
@@ -7128,7 +7351,12 @@ export class TavernWebRTC {
       }
       if (subs.length === 0 || !pc || !sessionId || pc.connectionState === 'closed' || this._leftRoom) return;
 
-      const resp = await this.sfuApiFetch(
+      if (!this.isSfuPeerConnected(pc)) {
+        const ready = await this.waitForSfuConnected(pc, 12000);
+        if (!ready || this.sfuPc !== pc || this._leftRoom) return;
+      }
+
+      const resp = await this.sfuApiFetchWith425Retry(
         `/sessions/${encodeURIComponent(sessionId)}/tracks/close`,
         'PUT',
         {
@@ -7141,7 +7369,7 @@ export class TavernWebRTC {
         await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        await this.sfuApiFetch(
+        await this.sfuApiFetchWith425Retry(
           `/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
           'PUT',
           {
