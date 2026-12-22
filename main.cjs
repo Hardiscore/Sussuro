@@ -515,6 +515,15 @@ function createWindow() {
     rendererInviteReady = false;
   });
 
+  mainWindow.on('resize', () => {
+    if (isProgrammaticWindowResize || !mainWindow || mainWindow.isDestroyed()) return;
+    if (desktopWindowMode === 'compact' && !mainWindow.isMaximized()) {
+      const b = mainWindow.getBounds();
+      userManualCompactWidth = b.width;
+      userManualCompactHeight = b.height;
+    }
+  });
+
   mainWindow.on('close', (event) => {
     if (!isQuitting && minimizeToTray) {
       event.preventDefault();
@@ -1727,12 +1736,17 @@ ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
 let desktopWindowMode = 'compact'; // 'compact' | 'large-modal' | 'call'
 let savedCallWindowBounds = null;
 let savedCallWindowMaximized = false;
+let compactScreenKey = '';
+let userManualCompactWidth = null;
+let userManualCompactHeight = null;
+let isProgrammaticWindowResize = false;
 
 ipcMain.on('set-window-layout', (_event, payload = {}) => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const nextMode = ['call', 'large-modal', 'compact'].includes(payload?.mode) ? payload.mode : 'compact';
   const prevMode = desktopWindowMode;
 
+  isProgrammaticWindowResize = true;
   try {
     if (prevMode === 'call' && nextMode !== 'call') {
       savedCallWindowMaximized = mainWindow.isMaximized();
@@ -1791,11 +1805,27 @@ ipcMain.on('set-window-layout', (_event, payload = {}) => {
     }
 
     // Modo compacto (Login, Página do Usuário e Modais menores)
-    mainWindow.setMaximizable(false);
-    mainWindow.setMinimumSize(400, 320);
+    const nextScreenKey = `${String(payload?.screen || 'compact')}:${payload?.friendsExpanded ? '1' : '0'}`;
+    if (prevMode !== 'compact' || nextScreenKey !== compactScreenKey) {
+      compactScreenKey = nextScreenKey;
+      userManualCompactWidth = null;
+      userManualCompactHeight = null;
+    }
 
-    const targetW = Math.max(400, Math.min(Math.round(Number(payload?.width) || 448), wa.width - 24));
-    const targetH = Math.max(320, Math.min(Math.round(Number(payload?.height) || 420), wa.height - 24));
+    const minCompactH = Math.max(320, Math.min(Math.round(Number(payload?.minHeight) || 320), wa.height - 24));
+    mainWindow.setMaximizable(false);
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(400, minCompactH);
+
+    let targetW = Math.max(400, Math.min(Math.round(Number(payload?.width) || 448), wa.width - 24));
+    let targetH = Math.max(minCompactH, Math.min(Math.round(Number(payload?.height) || 420), wa.height - 24));
+
+    if (userManualCompactWidth && Number.isFinite(userManualCompactWidth)) {
+      targetW = Math.max(targetW, Math.min(Math.round(userManualCompactWidth), wa.width - 16));
+    }
+    if (userManualCompactHeight && Number.isFinite(userManualCompactHeight)) {
+      targetH = Math.max(targetH, Math.min(Math.round(userManualCompactHeight), wa.height - 16));
+    }
 
     let nextX;
     let nextY;
@@ -1823,6 +1853,10 @@ ipcMain.on('set-window-layout', (_event, payload = {}) => {
     desktopWindowMode = 'compact';
   } catch (err) {
     console.warn('[WindowLayout] Aviso ao ajustar tamanho da janela:', err?.message || err);
+  } finally {
+    setTimeout(() => {
+      isProgrammaticWindowResize = false;
+    }, 60);
   }
 });
 

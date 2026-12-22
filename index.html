@@ -377,72 +377,10 @@
             <button type="button" class="btn btn-primary btn-save-nickname" id="btn-save-user-name">Salvar</button>
           </div>
 
-          <!-- Corpo rolável com Salas com Amigos, Salas Salvas e Salas Públicas (iniciam recolhidas) -->
+          <!-- Corpo rolável com lista unificada de salas -->
           <div class="user-home-body">
-            <!-- Seção 1 (Topo): Salas em que seus amigos estão (nunca exibe salas privadas) -->
-            <div class="user-rooms-section is-collapsed" id="friend-rooms-section">
-              <button type="button" class="lobby-rooms-header rooms-section-header" data-collapse-section="friend-rooms-section" aria-expanded="false">
-                <span class="lobby-rooms-title">
-                  <svg class="section-collapse-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><polyline points="17 11 19 13 23 9"/></svg>
-                  Salas com Amigos
-                  <span class="rooms-section-count" id="friend-rooms-count-badge">0</span>
-                </span>
-              </button>
-              <div class="rooms-section-body">
-                <div class="user-saved-rooms-list" id="friend-rooms-list">
-                  <!-- Renderizado dinamicamente -->
-                </div>
-              </div>
-            </div>
-
-            <!-- Seção 2: Salas Salvas / Adicionadas pelo Usuário -->
-            <div class="user-rooms-section is-collapsed" id="user-saved-rooms-section">
-              <div class="lobby-rooms-header rooms-section-header" role="button" tabindex="0" data-collapse-section="user-saved-rooms-section" aria-expanded="false">
-                <span class="lobby-rooms-title">
-                  <svg class="section-collapse-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
-                  Salas Salvas
-                  <span class="rooms-section-count" id="saved-rooms-count-badge">0</span>
-                </span>
-                <span class="perm-rooms-quota" id="perm-rooms-quota" title="Salas permanentes criadas por você">Permanentes: 0/2</span>
-              </div>
-              <div class="rooms-section-body">
-                <div class="user-saved-rooms-list" id="user-saved-rooms-list">
-                  <!-- Renderizado dinamicamente -->
-                </div>
-              </div>
-            </div>
-
-            <!-- Seção 3: Salas Públicas Online / Permanentes Públicas -->
-            <div class="user-rooms-section is-collapsed" id="public-rooms-section">
-              <div class="lobby-rooms-header rooms-section-header" role="button" tabindex="0" data-collapse-section="public-rooms-section" aria-expanded="false">
-                <span class="lobby-rooms-title" id="lobby-rooms-title">
-                  <svg class="section-collapse-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
-                    <circle cx="9" cy="7" r="4"></circle>
-                    <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
-                    <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
-                  </svg>
-                  Salas Públicas
-                  <span class="rooms-section-count" id="public-rooms-count-badge">0</span>
-                </span>
-                <div class="lobby-rooms-pagination" id="lobby-rooms-pagination">
-                  <button type="button" class="btn-room-page" id="btn-room-prev" title="Página anterior" disabled>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
-                  </button>
-                  <span id="room-page-info">1 / 1</span>
-                  <button type="button" class="btn-room-page" id="btn-room-next" title="Próxima página" disabled>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
-                  </button>
-                </div>
-              </div>
-              <div class="rooms-section-body">
-                <div class="lobby-rooms-list" id="lobby-rooms-list">
-                  <!-- Renderizado dinamicamente pesquisando no Firebase -->
-                </div>
-              </div>
+            <div class="user-saved-rooms-list" id="unified-rooms-list">
+              <!-- Renderizado dinamicamente -->
             </div>
           </div>
 
@@ -569,7 +507,7 @@
                 <svg id="icon-mic-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
                 <svg id="icon-mic-off" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
               </button>
-              <button class="control-btn-arrow" id="btn-mic-arrow" data-tooltip="Selecionar Microfone" type="button">▾</button>
+              <button class="control-btn-arrow" id="btn-mic-arrow" data-tooltip="Volume e Supressor de Ruído" type="button">▾</button>
               <div id="quick-mic-menu" class="quick-device-menu hidden" role="menu"></div>
             </div>
 
@@ -1079,6 +1017,21 @@
 
           <div class="settings-group" style="margin-top: 18px;">
             <label class="settings-group-title" style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); font-weight: 700; margin-bottom: 12px; display: block;">Desempenho & Otimização de Hardware</label>
+
+            <!-- Prioridade Máxima para Áudio (Internet Lenta / PC Fraco) -->
+            <div class="settings-item-row" style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; margin-bottom: 12px;">
+              <div class="settings-item-info" style="display: flex; flex-direction: column; gap: 4px;">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                  <span class="settings-item-label" style="font-weight: 700; font-size: 13.5px; color: #34d399;">Priorizar Áudio em Rede Lenta / PC Fraco</span>
+                  <span class="tag-free" style="background: rgba(52, 211, 153, 0.15); color: #34d399; font-size: 10.5px; padding: 2px 7px;">Recomendado</span>
+                </div>
+                <span class="settings-item-sub" style="font-size: 11.5px; color: var(--text-muted); line-height: 1.45;">Mantém a voz sempre como prioridade máxima e separada da sincronia do vídeo. Se detectar internet lenta ou travamento de CPU, reduz automaticamente a qualidade do vídeo enviado e pausa o vídeo recebido apenas se a rede ameaçar cortar a voz (restaurando quando estabilizar).</span>
+              </div>
+              <label class="toggle-switch" style="flex-shrink: 0;">
+                <input type="checkbox" id="toggle-audio-priority-mode" checked>
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
 
             <!-- Modo Econômico: Pc da Hayfa -->
             <div class="settings-item-row" style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; margin-bottom: 12px;">
@@ -2454,19 +2407,45 @@
         </div>
       </div>
 
-      <div class="admin-usage-monitor" id="admin-usage-monitor">
-        <div class="admin-usage-top">
-          <div class="admin-usage-title-wrap">
-            <span class="admin-usage-title">📡 Uso de Dados do Servidor Firebase (RTDB)</span>
-            <span class="admin-usage-sub" id="admin-usage-sub">Monitoramento em tempo real vs cota gratuita (10 GB/mês)</span>
+      <div class="admin-monitors-grid">
+        <div class="admin-usage-monitor" id="admin-usage-monitor">
+          <div class="admin-usage-top">
+            <div class="admin-usage-title-wrap">
+              <span class="admin-usage-title">📡 Uso Firebase RTDB</span>
+              <span class="admin-usage-sub" id="admin-usage-sub">Monitoramento em tempo real vs cota gratuita (10 GB/mês)</span>
+            </div>
+            <div class="admin-usage-metrics" id="admin-usage-metrics">0 MB / 10 GB (0%)</div>
           </div>
-          <div class="admin-usage-metrics" id="admin-usage-metrics">0 MB / 10 GB (0%)</div>
+          <div class="admin-usage-progress-track">
+            <div class="admin-usage-progress-fill" id="admin-usage-progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="admin-usage-breakdown" id="admin-usage-breakdown"></div>
+          <div class="admin-usage-alerts hidden" id="admin-usage-alerts-list"></div>
         </div>
-        <div class="admin-usage-progress-track">
-          <div class="admin-usage-progress-fill" id="admin-usage-progress-fill" style="width: 0%;"></div>
+
+        <div class="admin-usage-monitor admin-sfu-monitor" id="admin-sfu-monitor">
+          <div class="admin-usage-top">
+            <div class="admin-usage-title-wrap">
+              <span class="admin-usage-title">☁️ Cloudflare Realtime SFU (Mídia)</span>
+              <span class="admin-usage-sub" id="admin-sfu-sub">1 conexão por pessoa • Cota grátis: 1.000 GB/mês</span>
+            </div>
+            <div class="admin-usage-metrics" id="admin-sfu-metrics">0 MB / 1.000 GB (0%)</div>
+          </div>
+          <div class="admin-usage-progress-track">
+            <div class="admin-usage-progress-fill" id="admin-sfu-progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="admin-usage-breakdown" id="admin-sfu-breakdown"></div>
+          <div class="admin-sfu-config-row">
+            <label class="admin-sfu-toggle-label" title="Quando ativado e com Worker configurado, todas as salas usam Cloudflare SFU com fallback automático para Mesh">
+              <input type="checkbox" id="chk-admin-sfu-enabled" />
+              <span>Ativar SFU</span>
+            </label>
+            <input type="url" class="form-input admin-sfu-url-input" id="input-admin-sfu-worker-url" placeholder="https://sussurro-sfu.seu-subdominio.workers.dev" autocomplete="off" />
+            <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-sfu-save" title="Salvar URL pública do Worker no Firebase">💾 Salvar</button>
+            <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-sfu-test" title="Testar se o Worker e as chaves Cloudflare estão respondendo">🩺 Testar</button>
+            <button type="button" class="btn btn-secondary btn-admin-small" id="btn-admin-sfu-guide" title="Abrir passo a passo completo para configurar na Cloudflare">📖 Passo a passo</button>
+          </div>
         </div>
-        <div class="admin-usage-breakdown" id="admin-usage-breakdown"></div>
-        <div class="admin-usage-alerts hidden" id="admin-usage-alerts-list"></div>
       </div>
 
       <div class="admin-tabs-bar">
@@ -2590,6 +2569,50 @@
         <button id="btn-cancel-admin-action" class="btn-update-secondary" type="button">
           Cancelar
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Passo a Passo: Configuração Gratuita do Cloudflare Realtime SFU -->
+  <div id="admin-sfu-guide-modal" class="modal-backdrop hidden" style="z-index: 100027;" role="dialog" aria-modal="true" aria-labelledby="admin-sfu-guide-title">
+    <div class="update-ready-card admin-sfu-guide-card">
+      <div class="admin-header" style="padding: 0 0 12px 0; background: transparent;">
+        <div class="admin-header-title-wrap">
+          <div>
+            <h2 class="admin-title" id="admin-sfu-guide-title">☁️ Configurar Cloudflare Realtime SFU (Grátis)</h2>
+            <p class="admin-subtitle">1.000 GB/mês de vídeo/áudio grátis • Suporta Web, Firebase Hosting e Aplicativo Instalado</p>
+          </div>
+        </div>
+        <button type="button" class="btn-icon-close" id="btn-close-sfu-guide" aria-label="Fechar guia">✕</button>
+      </div>
+      <div class="admin-sfu-guide-steps">
+        <div class="admin-sfu-step">
+          <strong>1. Criar App Realtime na Cloudflare</strong>
+          <p>Acesse <code>dash.cloudflare.com</code> (conta gratuita) → no menu esquerdo clique em <strong>Realtime</strong> (ou <em>Calls</em>) → <strong>Applications</strong> → <strong>Create Application</strong> (tipo SFU). Copie o <strong>App ID</strong> e o <strong>App Secret (API Token)</strong>.</p>
+        </div>
+        <div class="admin-sfu-step">
+          <strong>2. Criar o Worker gratuito (Proxy seguro)</strong>
+          <p>No menu da Cloudflare, vá em <strong>Workers &amp; Pages</strong> → <strong>Create</strong> → <strong>Create Worker</strong> → dê o nome <code>sussurro-sfu</code> e clique em <strong>Deploy</strong>. Depois clique em <strong>Edit code</strong>, apague tudo, cole o código do botão abaixo e clique em <strong>Deploy</strong>.</p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
+            <button type="button" class="btn btn-primary btn-admin-small" id="btn-copy-sfu-worker-code">📋 Copiar Código do Worker</button>
+          </div>
+        </div>
+        <div class="admin-sfu-step">
+          <strong>3. Adicionar as chaves secretas no Worker</strong>
+          <p>No Worker criado, vá em <strong>Settings</strong> → <strong>Variables and Secrets</strong> → clique em <strong>Add</strong> (tipo <em>Secret</em>) e adicione:</p>
+          <ul>
+            <li><code>CF_APP_ID</code> = seu App ID copiado no passo 1</li>
+            <li><code>CF_APP_SECRET</code> = seu App Secret / Token copiado no passo 1</li>
+            <li><em>(Opcional — para ver consumo oficial da Cloudflare no painel):</em> <code>CF_ACCOUNT_ID</code> (seu Account ID no painel Cloudflare) e <code>CF_ANALYTICS_TOKEN</code> (Token da API com permissão <em>Account Analytics: Read</em>).</li>
+          </ul>
+        </div>
+        <div class="admin-sfu-step">
+          <strong>4. Ativar no Sussurro</strong>
+          <p>Copie a URL do Worker (ex: <code>https://sussurro-sfu.seu-subdominio.workers.dev</code>), feche este guia, cole no campo do painel Admin, marque <strong>Ativar SFU</strong>, clique em <strong>💾 Salvar</strong> e depois em <strong>🩺 Testar</strong>.</p>
+        </div>
+      </div>
+      <div class="update-ready-actions" style="margin-top: 12px;">
+        <button id="btn-close-sfu-guide-bottom" class="btn-update-secondary" type="button">Fechar</button>
       </div>
     </div>
   </div>

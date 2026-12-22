@@ -68,7 +68,12 @@ import {
   syncUserUsageToRtdb,
   adminFetchUsageAlerts,
   adminDismissUsageAlert,
-  RTDB_SPARK_MONTHLY_LIMIT_BYTES
+  RTDB_SPARK_MONTHLY_LIMIT_BYTES,
+  CF_SFU_MONTHLY_LIMIT_BYTES,
+  fetchSfuGlobalConfig,
+  saveSfuGlobalConfig,
+  probeSfuEndpoint,
+  adminFetchCloudflareGraphqlUsage
 } from './firebase-config.js';
 
 const APP_SESSION_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -124,6 +129,7 @@ const STORAGE_KEYS = {
   COLOR_FILTER: 'tavern_color_filter',
   RPG_GESTURE_MODE: 'tavern_rpg_gesture_mode',
   HAYFA_PC_MODE: 'tavern_hayfa_pc_mode',
+  AUDIO_PRIORITY_MODE: 'tavern_audio_priority_mode',
   SAVED_PEER_VOLUMES: 'tavern_saved_peer_volumes',
   MOBILE_WAKELOCK: 'tavern_mobile_wakelock',
   MOBILE_AUDIO_ONLY: 'tavern_mobile_audio_only',
@@ -395,6 +401,7 @@ const StorageService = {
       colorFilter: this.get(STORAGE_KEYS.COLOR_FILTER, 'none'),
       rpgGestureMode: this.get(STORAGE_KEYS.RPG_GESTURE_MODE, 'true') !== 'false',
       hayfaPcMode: this.get(STORAGE_KEYS.HAYFA_PC_MODE, 'false') === 'true',
+      audioPriorityMode: this.get(STORAGE_KEYS.AUDIO_PRIORITY_MODE, 'true') !== 'false',
       mobileWakeLockEnabled: this.get(STORAGE_KEYS.MOBILE_WAKELOCK, 'true') !== 'false',
       mobileAudioOnlyMode: this.get(STORAGE_KEYS.MOBILE_AUDIO_ONLY, 'false') === 'true',
       mobileVibratePresence: this.get(STORAGE_KEYS.MOBILE_VIBRATE_PRESENCE, 'true') !== 'false',
@@ -826,6 +833,7 @@ const state = {
   rpgGestureMode: savedPrefs.rpgGestureMode,
   // Modo econômico "Pc da Hayfa" (salvo apenas localmente)
   hayfaPcMode: savedPrefs.hayfaPcMode,
+  audioPriorityMode: savedPrefs.audioPriorityMode,
   // Preferências exclusivas do celular (Android / iOS PWA)
   mobileWakeLockEnabled: savedPrefs.mobileWakeLockEnabled,
   mobileAudioOnlyMode: savedPrefs.mobileAudioOnlyMode,
@@ -1254,12 +1262,26 @@ function setupHayfaPcMode() {
     }
   };
   apply(state.hayfaPcMode);
-  if (!toggle) return;
-  toggle.checked = !!state.hayfaPcMode;
-  toggle.addEventListener('change', () => {
-    StorageService.set(STORAGE_KEYS.HAYFA_PC_MODE, toggle.checked ? 'true' : 'false');
-    apply(toggle.checked);
-  });
+  if (toggle) {
+    toggle.checked = !!state.hayfaPcMode;
+    toggle.addEventListener('change', () => {
+      StorageService.set(STORAGE_KEYS.HAYFA_PC_MODE, toggle.checked ? 'true' : 'false');
+      apply(toggle.checked);
+    });
+  }
+
+  const audioPrioToggle = document.getElementById('toggle-audio-priority-mode');
+  if (audioPrioToggle) {
+    audioPrioToggle.checked = !!state.audioPriorityMode;
+    audioPrioToggle.addEventListener('change', () => {
+      const enabled = !!audioPrioToggle.checked;
+      state.audioPriorityMode = enabled;
+      StorageService.set(STORAGE_KEYS.AUDIO_PRIORITY_MODE, enabled ? 'true' : 'false');
+      if (state.webrtc && typeof state.webrtc.setAudioPriorityMode === 'function') {
+        state.webrtc.setAudioPriorityMode(enabled);
+      }
+    });
+  }
 }
 
 function triggerMobileHaptic(kind, options = {}) {
@@ -1472,6 +1494,7 @@ function setupElectronTitlebar() {
     if (typeof window.electronAPI.setWindowLayout === 'function') {
       let layoutRafId = null;
       let lastLayoutSignature = '';
+      let lastMeasuredLobbyHeight = 560;
 
       const measureElementOuterHeight = (el) => {
         if (!el) return 0;
@@ -1484,7 +1507,7 @@ function setupElectronTitlebar() {
 
       const computeIntrinsicLobbyHeight = () => {
         const card = document.querySelector('#lobby-screen .lobby-card');
-        if (!card) return 540;
+        if (!card) return 560;
         const cardStyle = getComputedStyle(card);
         let h = (parseFloat(cardStyle.paddingTop) || 0) + (parseFloat(cardStyle.paddingBottom) || 0);
         for (const child of card.children) {
@@ -1496,7 +1519,7 @@ function setupElectronTitlebar() {
 
       const computeIntrinsicUserHomeHeight = () => {
         const card = document.querySelector('#user-home-screen .user-home-card');
-        if (!card) return 380;
+        if (!card) return Math.max(560, lastMeasuredLobbyHeight || 560);
         const header = card.querySelector('.user-home-header');
         const nameEditor = card.querySelector('.user-home-name-editor');
         const body = card.querySelector('.user-home-body');
@@ -1522,7 +1545,7 @@ function setupElectronTitlebar() {
           h += bodyPaddingY + sectionsHeight + (visibleSections > 1 ? gap * (visibleSections - 1) : 0);
         }
         h += bottomBar ? bottomBar.offsetHeight : 0;
-        return h;
+        return Math.max(h, lastMeasuredLobbyHeight || 560);
       };
 
       const syncDesktopWindowLayout = () => {
@@ -1557,8 +1580,15 @@ function setupElectronTitlebar() {
 
         root.classList.add('desktop-compact-mode');
 
+        const lobbyScreen = document.getElementById('lobby-screen');
         const userHomeScreen = document.getElementById('user-home-screen');
         const isUserHomeVisible = !!(userHomeScreen && !userHomeScreen.classList.contains('hidden'));
+        if (!isUserHomeVisible && lobbyScreen && !lobbyScreen.classList.contains('hidden')) {
+          const measuredLobby = computeIntrinsicLobbyHeight();
+          if (measuredLobby >= 460) {
+            lastMeasuredLobbyHeight = Math.round(measuredLobby);
+          }
+        }
         const friendsExpanded = !!(isUserHomeVisible && state.friendsPanelOpen && StorageService.hasActiveAccount());
         root.classList.toggle('desktop-friends-expanded', friendsExpanded);
 
@@ -1566,14 +1596,20 @@ function setupElectronTitlebar() {
         const chromeFrameY = titlebarHeight + 2;
 
         let targetWidth = friendsExpanded ? 838 : 448;
+        const minUserHomeCardHeight = Math.max(540, lastMeasuredLobbyHeight || 560);
         const cardIntrinsicHeight = isUserHomeVisible
           ? computeIntrinsicUserHomeHeight()
           : computeIntrinsicLobbyHeight();
+
+        const minWindowHeight = isUserHomeVisible
+          ? Math.max(420, Math.min(720, Math.ceil(minUserHomeCardHeight + chromeFrameY + (friendsExpanded ? 16 : 0))))
+          : 340;
 
         let targetHeight = cardIntrinsicHeight + chromeFrameY + (friendsExpanded ? 16 : 0);
         if (friendsExpanded) {
           targetHeight = Math.max(targetHeight, 580);
         }
+        targetHeight = Math.max(targetHeight, minWindowHeight);
 
         const visibleModals = [...document.querySelectorAll('.modal-backdrop:not(.hidden), .modal:not(.hidden)')]
           .filter((m) => m.id !== 'settings-modal' && m.id !== 'admin-panel-modal');
@@ -1590,11 +1626,19 @@ function setupElectronTitlebar() {
         }
 
         const clampedWidth = Math.max(412, Math.min(920, Math.ceil(targetWidth)));
-        const clampedHeight = Math.max(320, Math.min(780, Math.ceil(targetHeight)));
-        const sig = `compact:${clampedWidth}x${clampedHeight}:${friendsExpanded ? 1 : 0}`;
+        const clampedHeight = Math.max(minWindowHeight, Math.min(780, Math.ceil(targetHeight)));
+        const compactScreenName = isUserHomeVisible ? 'user-home' : 'lobby';
+        const sig = `compact:${compactScreenName}:${clampedWidth}x${clampedHeight}:min${minWindowHeight}:${friendsExpanded ? 1 : 0}`;
         if (sig !== lastLayoutSignature) {
           lastLayoutSignature = sig;
-          window.electronAPI.setWindowLayout({ mode: 'compact', width: clampedWidth, height: clampedHeight });
+          window.electronAPI.setWindowLayout({
+            mode: 'compact',
+            screen: compactScreenName,
+            friendsExpanded,
+            width: clampedWidth,
+            height: clampedHeight,
+            minHeight: minWindowHeight
+          });
         }
       };
 
@@ -2115,8 +2159,6 @@ function syncUserHomeProfileHeader() {
   const btnAdmin = document.getElementById('btn-user-home-admin');
   const btnBackToLogin = document.getElementById('btn-back-to-login');
   const nameInput = document.getElementById('input-user-name');
-  const savedSection = document.getElementById('user-saved-rooms-section');
-  const friendRoomsSection = document.getElementById('friend-rooms-section');
   const btnOpenCreate = document.getElementById('btn-open-create-room-modal');
   const btnOpenCreateLabel = document.getElementById('btn-open-create-room-label');
   const hasAccount = StorageService.hasActiveAccount();
@@ -2168,12 +2210,6 @@ function syncUserHomeProfileHeader() {
   if (btnAdmin) {
     btnAdmin.classList.toggle('hidden', !(hasAccount && state.isAdmin));
     btnAdmin.classList.toggle('has-alert', !!(hasAccount && state.isAdmin && adminUiState.hasUsageAlert));
-  }
-  if (friendRoomsSection) {
-    friendRoomsSection.classList.toggle('hidden', !hasAccount);
-  }
-  if (savedSection) {
-    savedSection.classList.toggle('hidden', !hasAccount);
   }
   if (btnOpenCreateLabel) {
     btnOpenCreateLabel.textContent = hasAccount ? 'Criar ou Entrar em Sala' : 'Entrar em Sala por Código';
@@ -2406,7 +2442,9 @@ async function deletePermanentRoomInFirebase(roomId) {
   StorageService.removeOwnedPermanentRoom(roomId, { skipRemoteSync: true });
   StorageService.deleteRoom(roomId);
   firebaseRoomsById.delete(roomId);
-  renderUserSavedRooms();
+  roomMetaCache.delete(roomId);
+  emptyTempRoomCache.delete(roomId);
+  renderUnifiedRoomsList();
   fetchActiveRoomsFromFirebase({ force: true });
   return true;
 }
@@ -2911,7 +2949,9 @@ function setupLobbyInputs() {
 
     try {
       const meta = await createPermanentRoomInFirebase(permRoomId, rawVal, !!state.isPrivateRoom);
-      renderUserSavedRooms();
+      roomMetaCache.delete(permRoomId);
+      emptyTempRoomCache.delete(permRoomId);
+      renderUnifiedRoomsList();
       fetchActiveRoomsFromFirebase({ force: true });
       closeCreateRoomModal();
 
@@ -2984,8 +3024,7 @@ function setupLobbyInputs() {
   setupRoomSectionCollapses();
   setupFriendsSystemUI();
   setupLobbyRoomsList();
-  renderUserSavedRooms();
-  renderFriendRooms();
+  renderUnifiedRoomsList();
 }
 
 // ============================================================================
@@ -2996,20 +3035,52 @@ let isLoadingRooms = false;
 let activeRoomsPollTimer = null;
 let lastRoomsFetchError = null;
 let lastRoomsFetchAt = 0;
+let lastUserRoomsActivityAt = 0;
+
+const ROOMS_IDLE_PAUSE_MS = 3 * 60 * 1000;
+const ROOM_META_CACHE_TTL_MS = 15 * 60 * 1000;
+const EMPTY_TEMP_ROOM_SKIP_TTL_MS = 10 * 60 * 1000;
+const roomMetaCache = new Map();
+const emptyTempRoomCache = new Map();
+
+function markUserRoomsActivity() {
+  lastUserRoomsActivityAt = Date.now();
+}
 
 function isUserHomeVisibleAndActive() {
   const userHome = document.getElementById('user-home-screen');
   const visibleOnScreen = !!(userHome && !userHome.classList.contains('hidden'));
   const notMinimized = typeof document !== 'undefined' ? document.visibilityState === 'visible' : true;
-  return !state.isInCall && visibleOnScreen && notMinimized;
+  const hasFocus = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+    ? document.hasFocus()
+    : true;
+  const recentlyActive = lastUserRoomsActivityAt > 0
+    && (Date.now() - lastUserRoomsActivityAt) < ROOMS_IDLE_PAUSE_MS;
+  return !state.isInCall && visibleOnScreen && notMinimized && hasFocus && recentlyActive;
+}
+
+function getActiveFriendRoomIdsSet() {
+  const ids = new Set();
+  if (!StorageService.hasActiveAccount()) return ids;
+  for (const friend of (state.friends || [])) {
+    const pres = state.friendsPresence?.[friend.uid];
+    if (pres && pres.online && pres.inCall && !pres.inPrivateRoom && pres.roomId) {
+      ids.add(pres.roomId);
+    }
+  }
+  return ids;
 }
 
 async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
   if (isLoadingRooms) return;
-  if (!force && lastRoomsFetchAt > 0 && (Date.now() - lastRoomsFetchAt < 5000)) return;
+  const now = Date.now();
+  if (!force && lastRoomsFetchAt > 0 && (now - lastRoomsFetchAt < 15000)) return;
   isLoadingRooms = true;
-  lastRoomsFetchAt = Date.now();
+  lastRoomsFetchAt = now;
   lastRoomsFetchError = null;
+  if (force) {
+    emptyTempRoomCache.clear();
+  }
   renderLobbyRoomsLoading();
 
   const refreshIcon = document.getElementById('icon-room-refresh');
@@ -3042,9 +3113,37 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
       try { roomKeysObj = rootRawText ? JSON.parse(rootRawText) : null; } catch (e) {}
       if (roomKeysObj && typeof roomKeysObj === 'object') {
         const roomIds = Object.keys(roomKeysObj);
+        const roomIdSet = new Set(roomIds);
+        for (const cachedId of roomMetaCache.keys()) {
+          if (!roomIdSet.has(cachedId)) roomMetaCache.delete(cachedId);
+        }
+        for (const cachedId of emptyTempRoomCache.keys()) {
+          if (!roomIdSet.has(cachedId)) emptyTempRoomCache.delete(cachedId);
+        }
+
+        const friendRoomIds = getActiveFriendRoomIdsSet();
+        const savedRoomIds = StorageService.hasActiveAccount()
+          ? new Set(StorageService.getSavedRooms().map(r => r.id))
+          : new Set();
 
         const peerPromises = roomIds.map(async (roomId) => {
           try {
+            const cachedEmpty = emptyTempRoomCache.get(roomId);
+            const hasFriendHere = friendRoomIds.has(roomId);
+            const isSavedHere = savedRoomIds.has(roomId);
+            if (
+              !force &&
+              cachedEmpty &&
+              !hasFriendHere &&
+              !isSavedHere &&
+              (now - cachedEmpty.emptyAt) < EMPTY_TEMP_ROOM_SKIP_TTL_MS
+            ) {
+              return null;
+            }
+
+            const cachedMetaEntry = roomMetaCache.get(roomId);
+            const hasFreshMeta = !force && cachedMetaEntry && (now - cachedMetaEntry.fetchedAt) < ROOM_META_CACHE_TTL_MS;
+
             const peerCtrl = new AbortController();
             const pTimeout = setTimeout(() => peerCtrl.abort(), 6000);
             const [pRes, mRes] = await Promise.all([
@@ -3052,18 +3151,21 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
                 signal: peerCtrl.signal,
                 cache: 'no-store'
               }),
-              fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}/meta.json`, {
-                signal: peerCtrl.signal,
-                cache: 'no-store'
-              }).catch(() => null)
+              hasFreshMeta
+                ? Promise.resolve(null)
+                : fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}/meta.json`, {
+                    signal: peerCtrl.signal,
+                    cache: 'no-store'
+                  }).catch(() => null)
             ]);
             clearTimeout(pTimeout);
 
-            let metaData = null;
-            if (mRes && mRes.ok) {
+            let metaData = hasFreshMeta ? cachedMetaEntry.metaData : null;
+            if (!hasFreshMeta && mRes && mRes.ok) {
               const mRaw = await mRes.text().catch(() => '');
               trackRtdbTraffic({ path: `rooms/${roomId}/meta`, downloadBytes: mRaw.length, reads: 1, category: 'rooms' });
               try { metaData = mRaw ? JSON.parse(mRaw) : null; } catch (e) {}
+              roomMetaCache.set(roomId, { metaData, fetchedAt: Date.now() });
             }
             const metaPermanent = !!(metaData && metaData.isPermanent === true);
             const metaPrivate = !!(metaData && metaData.isPrivate === true);
@@ -3082,14 +3184,14 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
               let peersData = null;
               try { peersData = pRaw ? JSON.parse(pRaw) : null; } catch (e) {}
               if (peersData && typeof peersData === 'object') {
-                const now = Date.now();
+                const checkNow = Date.now();
                 const peerIds = Object.keys(peersData).filter(pid => {
                   const p = peersData[pid];
                   if (!p) return false;
                   if (typeof p.hb === 'number' && typeof p.serverUpdatedAt === 'number' && Number.isFinite(serverNow)) {
                     if (serverNow - p.serverUpdatedAt > 120000) return false;
                   } else if (typeof p.hb === 'number' && p.updatedAt) {
-                    if (now - p.updatedAt > 900000) return false;
+                    if (checkNow - p.updatedAt > 900000) return false;
                   }
                   return true;
                 });
@@ -3106,10 +3208,16 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
                     accountUid: p?.accountUid || null,
                     accountHandle: p?.accountHandle || null,
                     appVersion: p?.appVersion || null,
-                    joinedAt: p?.joinedAt || Date.now()
+                    joinedAt: p?.joinedAt || checkNow
                   };
                 });
               }
+            }
+
+            if (!metaPermanent && peerList.length === 0 && observerCount === 0) {
+              emptyTempRoomCache.set(roomId, { emptyAt: Date.now() });
+            } else {
+              emptyTempRoomCache.delete(roomId);
             }
 
             const isPrivateRoom = metaPrivate || anyPrivatePeer;
@@ -3201,24 +3309,36 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
               removedAnyPerm = true;
             }
           } else if (fullRootScanOk) {
-            // rooms.json?shallow=true já retornou todas as salas existentes: se a chave nem existe, já sabemos que foi removida
             const existsInRoot = !!(roomKeysObj && Object.prototype.hasOwnProperty.call(roomKeysObj, pid));
             if (!existsInRoot) {
               StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
               StorageService.deleteRoom(pid, { skipRemoteSync: true });
               removedAnyPerm = true;
             } else {
-              try {
-                const verifyRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(pid)}/meta.json`, { cache: 'no-store' });
-                if (verifyRes.ok) {
-                  const verifyMeta = await verifyRes.json().catch(() => null);
-                  if (!verifyMeta || verifyMeta.isPermanent !== true) {
-                    StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
-                    StorageService.deleteRoom(pid, { skipRemoteSync: true });
-                    removedAnyPerm = true;
-                  }
+              const cachedMeta = roomMetaCache.get(pid)?.metaData;
+              if (cachedMeta !== undefined) {
+                if (!cachedMeta || cachedMeta.isPermanent !== true) {
+                  StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+                  StorageService.deleteRoom(pid, { skipRemoteSync: true });
+                  removedAnyPerm = true;
                 }
-              } catch (e) {}
+              } else {
+                try {
+                  const verifyRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(pid)}/meta.json`, { cache: 'no-store' });
+                  if (verifyRes.ok) {
+                    const verifyRaw = await verifyRes.text().catch(() => '');
+                    trackRtdbTraffic({ path: `rooms/${pid}/meta`, downloadBytes: verifyRaw.length, reads: 1, category: 'rooms' });
+                    let verifyMeta = null;
+                    try { verifyMeta = verifyRaw ? JSON.parse(verifyRaw) : null; } catch (e) {}
+                    roomMetaCache.set(pid, { metaData: verifyMeta, fetchedAt: Date.now() });
+                    if (!verifyMeta || verifyMeta.isPermanent !== true) {
+                      StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+                      StorageService.deleteRoom(pid, { skipRemoteSync: true });
+                      removedAnyPerm = true;
+                    }
+                  }
+                } catch (e) {}
+              }
             }
           }
         }
@@ -3234,14 +3354,14 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
     isLoadingRooms = false;
     activeFirebaseRooms = foundRooms;
     if (inspectedRooms.size > 0 || fullRootScanOk) {
-      firebaseRoomsById = inspectedRooms;
+      for (const [k, v] of inspectedRooms.entries()) {
+        firebaseRoomsById.set(k, v);
+      }
+      if (fullRootScanOk && activeFirebaseRooms.length === 0 && inspectedRooms.size === 0) {
+        firebaseRoomsById.clear();
+      }
     }
     if (refreshIcon) refreshIcon.classList.remove('spin-animation');
-
-    const maxPages = Math.max(1, Math.ceil(activeFirebaseRooms.length / ROOMS_PER_PAGE));
-    if (currentRoomPage >= maxPages) {
-      currentRoomPage = 0;
-    }
 
     // Calcula salas públicas/abertas em que amigos estão (nunca inclui salas privadas)
     const friendRoomsList = [];
@@ -3255,7 +3375,6 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
             matchedFriendNames.push(peer.name || fObj?.nickname || fObj?.username || 'Amigo');
           }
         }
-        // Também confere presença pública não-privada dos amigos
         for (const friend of state.friends) {
           const pres = state.friendsPresence[friend.uid];
           if (pres && pres.online && pres.inCall && !pres.inPrivateRoom && pres.roomId === room.id) {
@@ -3270,82 +3389,179 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
     }
     state.activeFriendRooms = friendRoomsList;
 
-    renderFriendRooms();
-    renderUserSavedRooms();
-    renderLobbyRooms();
+    renderUnifiedRoomsList();
   }
 }
 
-function renderUserSavedRooms() {
-  const savedSection = document.getElementById('user-saved-rooms-section');
-  const container = document.getElementById('user-saved-rooms-list');
-  const quotaEl = document.getElementById('perm-rooms-quota');
-  const countBadge = document.getElementById('saved-rooms-count-badge');
+function renderUnifiedRoomsList() {
+  const container = document.getElementById('unified-rooms-list');
+  if (!container) return;
+
   const hasAccount = StorageService.hasActiveAccount();
-
-  if (savedSection) {
-    savedSection.classList.toggle('hidden', !hasAccount);
-  }
-  if (!hasAccount) {
-    if (container) container.innerHTML = '';
-    if (quotaEl) quotaEl.textContent = `Permanentes: 0/${MAX_PERMANENT_ROOMS}`;
-    if (countBadge) countBadge.textContent = '0';
-    return;
-  }
-
   const myOwnerId = StorageService.getClientOwnerId();
   const myUid = state.authUser?.uid || null;
-  const ownedPerm = StorageService.getOwnedPermanentRooms();
-  const savedRooms = StorageService.getSavedRooms();
+  const savedRooms = hasAccount ? StorageService.getSavedRooms() : [];
+  const friendRooms = hasAccount ? getComputedFriendRooms() : [];
 
-  if (quotaEl) {
-    quotaEl.textContent = `Permanentes: ${ownedPerm.length}/${MAX_PERMANENT_ROOMS}`;
-  }
-  if (countBadge) {
-    countBadge.textContent = String(savedRooms.length);
+  const unifiedMap = new Map();
+
+  // 1. Salas públicas ativas e permanentes públicas
+  for (const room of (activeFirebaseRooms || [])) {
+    if (!room || !room.id || room.isPrivate) continue;
+    unifiedMap.set(room.id, {
+      id: room.id,
+      name: room.name || room.id,
+      isPermanent: !!room.isPermanent,
+      isPrivate: false,
+      isSaved: false,
+      peerCount: room.peerCount || 0,
+      observerCount: room.observerCount || 0,
+      peers: room.peers || [],
+      versions: room.versions || [],
+      friendNames: [],
+      ownerClientId: room.ownerClientId || null,
+      ownerUid: room.ownerUid || null,
+      latestActivity: room.latestActivity || 0
+    });
   }
 
-  if (!container) return;
-  if (savedRooms.length === 0) {
+  // 2. Salas salvas do usuário (inclui privadas do próprio usuário e históricas)
+  for (const saved of savedRooms) {
+    if (!saved || !saved.id) continue;
+    const live = firebaseRoomsById.get(saved.id);
+    const existing = unifiedMap.get(saved.id);
+    const isPerm = live ? !!live.isPermanent : !!saved.isPermanent;
+    const isPriv = live ? !!live.isPrivate : !!saved.isPrivate;
+    const ownerClientId = (live && live.ownerClientId) || saved.ownerClientId || existing?.ownerClientId || null;
+    const ownerUid = (live && live.ownerUid) || saved.ownerUid || existing?.ownerUid || null;
+    const displayName = (live && live.name) || saved.name || existing?.name || saved.id;
+    const peerCount = live ? (live.peerCount || 0) : (existing?.peerCount || 0);
+    const observerCount = live ? (live.observerCount || 0) : (existing?.observerCount || 0);
+    const peers = live ? (live.peers || []) : (existing?.peers || []);
+    const versions = live ? (live.versions || []) : (existing?.versions || []);
+    const latestActivity = Math.max(
+      existing?.latestActivity || 0,
+      live?.latestActivity || 0,
+      saved.lastJoinedAt || 0,
+      saved.createdAt || 0
+    );
+
+    unifiedMap.set(saved.id, {
+      id: saved.id,
+      name: displayName,
+      isPermanent: isPerm,
+      isPrivate: isPriv,
+      isSaved: true,
+      peerCount,
+      observerCount,
+      peers,
+      versions,
+      friendNames: existing?.friendNames || [],
+      ownerClientId,
+      ownerUid,
+      latestActivity
+    });
+  }
+
+  // 3. Marca/mescla salas públicas em que amigos estão online (nunca privadas)
+  for (const fRoom of friendRooms) {
+    if (!fRoom || !fRoom.id || fRoom.isPrivate) continue;
+    const existing = unifiedMap.get(fRoom.id);
+    const friendNames = Array.isArray(fRoom.friendNames) ? fRoom.friendNames : [];
+    if (existing) {
+      if (!existing.isPrivate) {
+        const mergedFriends = [...new Set([...(existing.friendNames || []), ...friendNames])];
+        existing.friendNames = mergedFriends;
+        if ((fRoom.peerCount || 0) > existing.peerCount) {
+          existing.peerCount = fRoom.peerCount;
+        }
+      }
+    } else {
+      unifiedMap.set(fRoom.id, {
+        id: fRoom.id,
+        name: fRoom.name || fRoom.id,
+        isPermanent: !!fRoom.isPermanent,
+        isPrivate: false,
+        isSaved: false,
+        peerCount: fRoom.peerCount || 1,
+        observerCount: fRoom.observerCount || 0,
+        peers: fRoom.peers || [],
+        versions: fRoom.versions || [],
+        friendNames,
+        ownerClientId: null,
+        ownerUid: null,
+        latestActivity: Date.now()
+      });
+    }
+  }
+
+  const rooms = [...unifiedMap.values()];
+  rooms.sort((a, b) => {
+    const aHasFriends = a.friendNames.length > 0 ? 1 : 0;
+    const bHasFriends = b.friendNames.length > 0 ? 1 : 0;
+    if (aHasFriends !== bHasFriends) return bHasFriends - aHasFriends;
+    if ((a.peerCount || 0) !== (b.peerCount || 0)) return (b.peerCount || 0) - (a.peerCount || 0);
+    if (Number(b.isPermanent) !== Number(a.isPermanent)) return Number(b.isPermanent) - Number(a.isPermanent);
+    if (Number(b.isSaved) !== Number(a.isSaved)) return Number(b.isSaved) - Number(a.isSaved);
+    return (b.latestActivity || 0) - (a.latestActivity || 0);
+  });
+
+  if (rooms.length === 0) {
+    if (lastRoomsFetchError) {
+      container.innerHTML = `
+        <div class="lobby-rooms-empty">
+          <span style="font-size: 16px; margin-bottom: 2px;">⚠️</span>
+          <span style="font-weight: 500; color: #faa61a;">Não foi possível carregar as salas.</span>
+          <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Verifique sua conexão e toque em atualizar acima.</span>
+        </div>
+      `;
+      return;
+    }
     container.innerHTML = `
       <div class="lobby-rooms-empty">
-        <span style="font-weight: 600;">Nenhuma sala salva ainda.</span>
-        <span style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Quando você entrar ou criar uma sala no botão +, ela aparecerá aqui.</span>
+        <span style="font-size: 16px; margin-bottom: 2px;">🛡️</span>
+        <span style="font-weight: 600;">Nenhuma sala disponível no momento.</span>
+        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Toque no botão + abaixo para criar ou entrar em uma sala!</span>
       </div>
     `;
     return;
   }
 
-  // Permanentes primeiro, depois mais recentes
-  const sorted = [...savedRooms].sort((a, b) => (Number(b.isPermanent) - Number(a.isPermanent)) || ((b.lastJoinedAt || b.createdAt || 0) - (a.lastJoinedAt || a.createdAt || 0)));
-
-  container.innerHTML = sorted.map(room => {
-    const live = firebaseRoomsById.get(room.id);
-    const isPerm = live ? !!live.isPermanent : !!room.isPermanent;
-    const isPriv = live ? !!live.isPrivate : !!room.isPrivate;
-    const ownerClientId = (live && live.ownerClientId) || room.ownerClientId || null;
-    const ownerUid = (live && live.ownerUid) || room.ownerUid || null;
-    const isOwner = isPerm && ((ownerUid && myUid && ownerUid === myUid) || (ownerClientId && ownerClientId === myOwnerId));
-    const displayName = (live && live.name) || room.name || room.id;
-    const onlineCount = live ? (live.peerCount || 0) : 0;
+  container.innerHTML = rooms.map((room) => {
+    const isPerm = !!room.isPermanent;
+    const isPriv = !!room.isPrivate;
+    const isOwner = hasAccount && isPerm && ((room.ownerUid && myUid && room.ownerUid === myUid) || (room.ownerClientId && room.ownerClientId === myOwnerId));
+    const onlineCount = room.peerCount || 0;
     const statusText = onlineCount > 0
-      ? (onlineCount === 1 ? '1 online' : `${onlineCount} online`)
+      ? ((onlineCount === 1 ? '1 online' : `${onlineCount} online`) + (room.observerCount ? ` · 👁 ${room.observerCount}` : ''))
       : (isPerm ? 'Vazia' : 'Offline');
+    const friendsLabel = room.friendNames.length > 0 ? room.friendNames.join(', ') : '';
+    const memberNames = !friendsLabel && (room.peers || []).length > 0
+      ? room.peers.map(p => p.name).slice(0, 3).join(', ')
+      : '';
+    const roomVersions = Array.isArray(room.versions) ? room.versions : [];
+    const versionMismatch = roomVersions.length > 0 && !roomVersions.includes(APP_VERSION);
 
     return `
-      <div class="user-room-card" data-room-id="${escapeHtml(room.id)}" data-room-private="${isPriv ? '1' : '0'}" data-room-permanent="${isPerm ? '1' : '0'}" data-room-name="${escapeHtml(displayName)}">
+      <div class="user-room-card" data-room-id="${escapeHtml(room.id)}" data-room-private="${isPriv ? '1' : '0'}" data-room-permanent="${isPerm ? '1' : '0'}" data-room-name="${escapeHtml(room.name)}">
         <div class="user-room-info">
           <div class="user-room-title-row">
             <span aria-hidden="true">${isPriv ? '🔒' : (isPerm ? '🏰' : '🎲')}</span>
-            <span class="user-room-title-text" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-            <button type="button" class="btn-leave-saved-room" title="Sair da sala (remover da minha lista)" aria-label="Sair da sala ${escapeHtml(displayName)}">
-              <span>Sair</span>
-            </button>
+            <span class="user-room-title-text" title="${escapeHtml(room.name)}">${escapeHtml(room.name)}</span>
+            ${versionMismatch ? `<span class="user-room-version-tag" title="Versão v${escapeHtml(roomVersions[0])}">v${escapeHtml(roomVersions[0])}</span>` : ''}
+            ${room.isSaved ? `
+              <button type="button" class="btn-leave-saved-room" title="Sair da sala (remover da minha lista)" aria-label="Sair da sala ${escapeHtml(room.name)}">
+                <span>Sair</span>
+              </button>
+            ` : ''}
           </div>
           <div class="user-room-meta">
             <span class="user-room-type-tag ${isPerm ? '' : 'is-temp'}">${isPerm ? 'Permanente' : 'Temporária'}</span>
+            ${isPriv ? '<span>•</span><span class="user-room-private-tag">Privada</span>' : ''}
             <span>•</span>
             <span class="${onlineCount > 0 ? 'user-room-status-live' : 'user-room-status-idle'}">${statusText}</span>
+            ${friendsLabel ? `<span>•</span><span class="user-room-friends-tag" title="${escapeHtml(friendsLabel)}">Amigos: ${escapeHtml(friendsLabel)}</span>` : ''}
+            ${memberNames ? `<span>•</span><span class="user-room-peers-preview" title="${escapeHtml(memberNames)}">${escapeHtml(memberNames)}</span>` : ''}
             <span>•</span>
             <code>${escapeHtml(room.id)}</code>
           </div>
@@ -3383,7 +3599,7 @@ function renderUserSavedRooms() {
       btnLeaveSaved.onclick = (e) => {
         e.stopPropagation();
         StorageService.deleteRoom(roomId);
-        renderUserSavedRooms();
+        renderUnifiedRoomsList();
         showLayoutNotification(`Sala "${roomName}" removida da sua lista.`);
       };
     }
@@ -3411,45 +3627,30 @@ function renderUserSavedRooms() {
   });
 }
 
+function renderUserSavedRooms() {
+  renderUnifiedRoomsList();
+}
+
 function renderLobbyRoomsLoading() {
-  const container = document.getElementById('lobby-rooms-list');
+  const container = document.getElementById('unified-rooms-list');
   if (!container) return;
+  if (container.querySelector('.user-room-card')) return;
   container.innerHTML = `
     <div class="lobby-rooms-empty">
       <svg class="spin-animation" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent-blurple)" stroke-width="2.5">
         <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
       </svg>
-      <span style="margin-top: 6px; font-weight: 500;">Pesquisando salas públicas...</span>
+      <span style="margin-top: 6px; font-weight: 500;">Carregando salas...</span>
     </div>
   `;
 }
 
 function setupLobbyRoomsList() {
-  const btnPrev = document.getElementById('btn-room-prev');
-  const btnNext = document.getElementById('btn-room-next');
   const btnRefresh = document.getElementById('btn-room-refresh');
-
-  if (btnPrev) {
-    btnPrev.onclick = () => {
-      if (currentRoomPage > 0) {
-        currentRoomPage--;
-        renderLobbyRooms();
-      }
-    };
-  }
-
-  if (btnNext) {
-    btnNext.onclick = () => {
-      const maxPages = Math.ceil(activeFirebaseRooms.length / ROOMS_PER_PAGE);
-      if (currentRoomPage < maxPages - 1) {
-        currentRoomPage++;
-        renderLobbyRooms();
-      }
-    };
-  }
 
   if (btnRefresh) {
     btnRefresh.onclick = () => {
+      markUserRoomsActivity();
       if (StorageService.hasActiveAccount()) {
         refreshAccountRoomsFromRtdb({ force: true });
       }
@@ -3457,7 +3658,20 @@ function setupLobbyRoomsList() {
     };
   }
 
-  // Só consulta ao vivo quando a tela do usuário já estiver visível (evita gasto na tela de login)
+  if (typeof window !== 'undefined' && !window.__sussurroRoomsActivityBound) {
+    window.__sussurroRoomsActivityBound = true;
+    ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((evt) => {
+      window.addEventListener(evt, markUserRoomsActivity, { passive: true, capture: true });
+    });
+    window.addEventListener('focus', () => {
+      markUserRoomsActivity();
+      if (isUserHomeVisibleAndActive() && (Date.now() - lastRoomsFetchAt > 60000)) {
+        fetchActiveRoomsFromFirebase();
+      }
+    });
+  }
+
+  // Só consulta ao vivo quando a tela do usuário já estiver visível, em foco e com atividade recente
   if (isUserHomeVisibleAndActive()) {
     fetchActiveRoomsFromFirebase();
   }
@@ -3466,159 +3680,34 @@ function setupLobbyRoomsList() {
   if (typeof document !== 'undefined' && !window.__sussurroRoomsVisBound) {
     window.__sussurroRoomsVisBound = true;
     document.addEventListener('visibilitychange', () => {
-      if (isUserHomeVisibleAndActive() && (Date.now() - lastRoomsFetchAt > 60000)) {
-        fetchActiveRoomsFromFirebase();
+      if (document.visibilityState === 'visible') {
+        markUserRoomsActivity();
+        if (isUserHomeVisibleAndActive() && (Date.now() - lastRoomsFetchAt > 60000)) {
+          fetchActiveRoomsFromFirebase();
+        }
       }
     });
   }
 
-  // Polling econômico a cada 120 segundos (pausa auto-poll se tráfego diário local ultrapassar 50 MB)
+  // Polling econômico a cada 180s somente com janela focada e usuário ativo (0 leituras com app ocioso)
   if (activeRoomsPollTimer) clearInterval(activeRoomsPollTimer);
   activeRoomsPollTimer = setInterval(() => {
     if (!isUserHomeVisibleAndActive()) return;
     const localUsage = getLocalRtdbUsageSummary();
     if ((localUsage?.todayDownloadBytes || 0) >= 50 * 1024 * 1024) return;
     fetchActiveRoomsFromFirebase();
-  }, 120000);
+  }, 180000);
 }
 
 function renderLobbyRooms() {
-  const container = document.getElementById('lobby-rooms-list');
-  const pageInfo = document.getElementById('room-page-info');
-  const btnPrev = document.getElementById('btn-room-prev');
-  const btnNext = document.getElementById('btn-room-next');
-  const publicBadge = document.getElementById('public-rooms-count-badge');
-
-  if (!container) return;
-
-  const totalRooms = activeFirebaseRooms.length;
-  if (publicBadge) publicBadge.textContent = String(totalRooms);
-  const maxPages = Math.max(1, Math.ceil(totalRooms / ROOMS_PER_PAGE));
-
-  if (currentRoomPage >= maxPages) {
-    currentRoomPage = maxPages - 1;
-  }
-  if (currentRoomPage < 0) currentRoomPage = 0;
-
-  if (pageInfo) {
-    pageInfo.textContent = `${currentRoomPage + 1} / ${maxPages}`;
-  }
-  if (btnPrev) btnPrev.disabled = (currentRoomPage === 0);
-  if (btnNext) btnNext.disabled = (currentRoomPage >= maxPages - 1);
-
-  if (totalRooms === 0) {
-    if (lastRoomsFetchError) {
-      container.innerHTML = `
-        <div class="lobby-rooms-empty">
-          <span style="font-size: 16px; margin-bottom: 2px;">⚠️</span>
-          <span style="font-weight: 500; color: #faa61a;">Não foi possível carregar as salas públicas.</span>
-          <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Verifique sua conexão e toque em atualizar acima.</span>
-        </div>
-      `;
-      return;
-    }
-    container.innerHTML = `
-      <div class="lobby-rooms-empty">
-        <span style="font-size: 16px; margin-bottom: 2px;">🛡️</span>
-        <span style="font-weight: 500;">Nenhuma sala pública no momento.</span>
-        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Toque no botão + abaixo para criar ou entrar em uma sala!</span>
-      </div>
-    `;
-    return;
-  }
-
-  const pageRooms = activeFirebaseRooms.slice(currentRoomPage * ROOMS_PER_PAGE, (currentRoomPage + 1) * ROOMS_PER_PAGE);
-
-  container.innerHTML = pageRooms.map(room => {
-    const roomId = room.id;
-    const roomName = room.name || roomId;
-    const count = room.peerCount || 0;
-    const countText = count > 0
-      ? ((count === 1 ? '1 online' : `${count} online`) + (room.observerCount ? ` · 👁 ${room.observerCount}` : ''))
-      : 'Permanente · Vazia';
-    const memberNames = (room.peers || []).map(p => p.name).slice(0, 3).join(', ');
-    const roomVersions = Array.isArray(room.versions) ? room.versions : [];
-    const versionMismatch = roomVersions.length > 0 && !roomVersions.includes(APP_VERSION);
-
-    return `
-      <div class="lobby-room-card" data-room-id="${escapeHtml(roomId)}" data-room-permanent="${room.isPermanent ? '1' : '0'}" data-room-name="${escapeHtml(roomName)}">
-        <div class="lobby-room-info">
-          <div class="lobby-room-name" title="${escapeHtml(roomName)}">
-            <span>${room.isPermanent ? '🏰' : '🎲'}</span>
-            <span style="max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(roomName)}</span>
-            <span class="badge-active-peers" title="${countText}">
-              ${count > 0 ? '<span class="badge-active-peers-dot"></span>' : ''}
-              ${countText}
-            </span>
-            ${versionMismatch ? `<span class="badge-active-peers" style="background: rgba(250, 166, 26, 0.16); color: #faa61a; border-color: rgba(250, 166, 26, 0.4);" title="Versão v${escapeHtml(roomVersions[0])}">v${escapeHtml(roomVersions[0])}</span>` : ''}
-          </div>
-          <div class="lobby-room-meta">
-            <span>ID: <code>${escapeHtml(roomId)}</code></span>
-            ${memberNames ? `<span>•</span><span title="${escapeHtml(memberNames)}" style="max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(memberNames)}</span>` : ''}
-          </div>
-        </div>
-        <div class="lobby-room-actions">
-          <button type="button" class="btn-join-saved-room btn-observe-saved-room" title="Entrar como observador (só assistir e ouvir)">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-          </button>
-          <button type="button" class="btn-join-saved-room" title="Entrar nesta sala imediatamente">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-            <span>Entrar</span>
-          </button>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  container.querySelectorAll('.lobby-room-card').forEach(card => {
-    const roomId = card.getAttribute('data-room-id');
-    const roomName = card.getAttribute('data-room-name') || roomId;
-    const isPermanent = card.getAttribute('data-room-permanent') === '1';
-    const joinBtn = card.querySelector('.btn-join-saved-room:not(.btn-observe-saved-room)');
-    const observeBtn = card.querySelector('.btn-observe-saved-room');
-
-    if (observeBtn) {
-      observeBtn.onclick = (e) => {
-        e.stopPropagation();
-        startCall(roomId, { observer: true, isPrivate: false, isPermanent, roomName });
-      };
-    }
-
-    if (joinBtn) {
-      joinBtn.onclick = (e) => {
-        e.stopPropagation();
-        startCall(roomId, { isPrivate: false, isPermanent, roomName });
-      };
-    }
-  });
+  renderUnifiedRoomsList();
 }
 
 // ============================================================================
-// LISTAS RECOLHÍVEIS, SALAS COM AMIGOS, PAINEL DE AMIGOS, DM E CONVITES PRIVADOS
+// SALAS COM AMIGOS, PAINEL DE AMIGOS, DM E CONVITES PRIVADOS
 // ============================================================================
 function setupRoomSectionCollapses() {
-  document.querySelectorAll('.rooms-section-header[data-collapse-section]').forEach((header) => {
-    const toggleSection = (e) => {
-      if (e && e.target && e.target.closest && e.target.closest('#lobby-rooms-pagination')) return;
-      const sectionId = header.getAttribute('data-collapse-section');
-      const section = sectionId ? document.getElementById(sectionId) : null;
-      if (!section) return;
-      const collapsed = section.classList.toggle('is-collapsed');
-      header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-      window.__syncDesktopWindowLayout?.();
-    };
-    header.addEventListener('click', toggleSection);
-    header.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        toggleSection(e);
-      }
-    });
-  });
-
-  document.getElementById('lobby-rooms-pagination')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-  });
+  // Lista unificada não possui seções recolhíveis separadas
 }
 
 function getComputedFriendRooms() {
@@ -3655,72 +3744,7 @@ function getComputedFriendRooms() {
 }
 
 function renderFriendRooms() {
-  const section = document.getElementById('friend-rooms-section');
-  const container = document.getElementById('friend-rooms-list');
-  const badge = document.getElementById('friend-rooms-count-badge');
-  const hasAccount = StorageService.hasActiveAccount();
-
-  if (section) section.classList.toggle('hidden', !hasAccount);
-  if (!hasAccount || !container) {
-    if (badge) badge.textContent = '0';
-    return;
-  }
-
-  const rooms = getComputedFriendRooms();
-  if (badge) badge.textContent = String(rooms.length);
-
-  if (rooms.length === 0) {
-    container.innerHTML = `
-      <div class="lobby-rooms-empty">
-        <span style="font-weight: 600;">Nenhum amigo em sala aberta agora.</span>
-        <span style="font-size: 10.5px; color: var(--text-muted); margin-top: 2px;">Salas privadas nunca aparecem aqui.</span>
-      </div>
-    `;
-    return;
-  }
-
-  container.innerHTML = rooms.map((room) => {
-    const friendsLabel = (room.friendNames || []).join(', ');
-    const onlineCount = room.peerCount || 1;
-    return `
-      <div class="user-room-card" data-room-id="${escapeHtml(room.id)}" data-room-name="${escapeHtml(room.name || room.id)}" data-room-permanent="${room.isPermanent ? '1' : '0'}">
-        <div class="user-room-info">
-          <div class="user-room-title-row">
-            <span aria-hidden="true">${room.isPermanent ? '🏰' : '🎲'}</span>
-            <span class="user-room-title-text" title="${escapeHtml(room.name || room.id)}">${escapeHtml(room.name || room.id)}</span>
-          </div>
-          <div class="user-room-meta">
-            <span class="user-room-status-live">${onlineCount} online</span>
-            <span>•</span>
-            <span title="${escapeHtml(friendsLabel)}">Amigos: ${escapeHtml(friendsLabel)}</span>
-          </div>
-        </div>
-        <div class="user-room-actions">
-          <button type="button" class="btn-join-saved-room btn-observe-friend-room" title="Entrar como observador">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-          </button>
-          <button type="button" class="btn-join-saved-room btn-enter-friend-room" title="Entrar com seus amigos">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-            <span>Entrar</span>
-          </button>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  container.querySelectorAll('.user-room-card').forEach((card) => {
-    const roomId = card.getAttribute('data-room-id');
-    const roomName = card.getAttribute('data-room-name') || roomId;
-    const isPermanent = card.getAttribute('data-room-permanent') === '1';
-    card.querySelector('.btn-observe-friend-room')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      startCall(roomId, { observer: true, isPrivate: false, isPermanent, roomName });
-    });
-    card.querySelector('.btn-enter-friend-room')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      startCall(roomId, { isPrivate: false, isPermanent, roomName });
-    });
-  });
+  renderUnifiedRoomsList();
 }
 
 function setFriendsPanelOpen(open) {
@@ -4895,6 +4919,158 @@ async function enumerateDevices() {
   }
 }
 
+function renderQuickMicMenuContent(menu) {
+  if (!menu) return;
+  menu.innerHTML = '';
+
+  const header = document.createElement('div');
+  header.className = 'quick-device-header';
+  header.textContent = 'Ajuste Rápido de Áudio';
+  menu.appendChild(header);
+
+  const slidersWrap = document.createElement('div');
+  slidersWrap.className = 'quick-mic-sliders';
+
+  // 1. Barra de Volume do Microfone (Ganho 50% a 300%)
+  const volGroup = document.createElement('div');
+  volGroup.className = 'quick-mic-slider-group';
+
+  const volHeader = document.createElement('div');
+  volHeader.className = 'quick-mic-slider-header';
+  const volLabel = document.createElement('span');
+  volLabel.textContent = '🎙️ Volume do Mic';
+  const volVal = document.createElement('span');
+  volVal.id = 'quick-mic-gain-val';
+  volVal.className = 'quick-mic-slider-val';
+  volVal.textContent = `${state.micGain}%`;
+  volHeader.appendChild(volLabel);
+  volHeader.appendChild(volVal);
+
+  const volSlider = document.createElement('input');
+  volSlider.type = 'range';
+  volSlider.id = 'quick-slider-mic-gain';
+  volSlider.className = 'tile-volume-slider';
+  volSlider.min = '50';
+  volSlider.max = '300';
+  volSlider.step = '10';
+  volSlider.value = String(state.micGain);
+  volSlider.oninput = (e) => {
+    e.stopPropagation();
+    setMicGain(e.target.value);
+  };
+
+  const volHints = document.createElement('div');
+  volHints.className = 'quick-mic-slider-hints';
+  volHints.innerHTML = '<span>50%</span><span>160% (Padrão)</span><span>300%</span>';
+
+  volGroup.appendChild(volHeader);
+  volGroup.appendChild(volSlider);
+  volGroup.appendChild(volHints);
+  slidersWrap.appendChild(volGroup);
+
+  // 2. Barra do Supressor de Ruído
+  const supGroup = document.createElement('div');
+  supGroup.className = 'quick-mic-slider-group';
+
+  const supHeader = document.createElement('div');
+  supHeader.className = 'quick-mic-slider-header';
+  const supLabel = document.createElement('span');
+
+  const mode = state.noiseSuppressionMode || 'rnnoise';
+  if (mode === 'noisegate') {
+    supLabel.textContent = '🛡️ Supressor (Gate)';
+    const supVal = document.createElement('span');
+    supVal.id = 'quick-noise-gate-val';
+    supVal.className = 'quick-mic-slider-val';
+    supVal.textContent = String(state.noiseGateThreshold);
+    supHeader.appendChild(supLabel);
+    supHeader.appendChild(supVal);
+
+    const supSlider = document.createElement('input');
+    supSlider.type = 'range';
+    supSlider.id = 'quick-slider-noise-gate';
+    supSlider.className = 'tile-volume-slider';
+    supSlider.min = '2';
+    supSlider.max = '40';
+    supSlider.step = '1';
+    supSlider.value = String(state.noiseGateThreshold);
+    supSlider.oninput = (e) => {
+      e.stopPropagation();
+      setNoiseGateThreshold(e.target.value);
+    };
+
+    const supHints = document.createElement('div');
+    supHints.className = 'quick-mic-slider-hints';
+    supHints.innerHTML = '<span>2 (Sensível)</span><span>14 (Padrão)</span><span>40 (Forte)</span>';
+
+    supGroup.appendChild(supHeader);
+    supGroup.appendChild(supSlider);
+    supGroup.appendChild(supHints);
+  } else {
+    const isDisabled = (mode === 'none');
+    supLabel.textContent = '🛡️ Supressor';
+
+    const supRight = document.createElement('div');
+    supRight.style.display = 'flex';
+    supRight.style.alignItems = 'center';
+    supRight.style.gap = '6px';
+
+    const supVal = document.createElement('span');
+    supVal.id = 'quick-noise-aggressiveness-val';
+    supVal.className = `quick-mic-slider-val${isDisabled ? ' is-muted' : ''}`;
+    supVal.textContent = isDisabled
+      ? 'Desativado'
+      : formatNoiseAggressivenessLabel(state.noiseSuppressionAggressiveness);
+    supRight.appendChild(supVal);
+
+    if (isDisabled) {
+      const enableBtn = document.createElement('button');
+      enableBtn.type = 'button';
+      enableBtn.className = 'quick-mic-enable-btn';
+      enableBtn.textContent = 'Ativar';
+      enableBtn.onclick = (e) => {
+        e.stopPropagation();
+        setNoiseSuppressionMode('rnnoise');
+      };
+      supRight.appendChild(enableBtn);
+    }
+
+    supHeader.appendChild(supLabel);
+    supHeader.appendChild(supRight);
+
+    const supSlider = document.createElement('input');
+    supSlider.type = 'range';
+    supSlider.id = 'quick-slider-noise-aggressiveness';
+    supSlider.className = 'tile-volume-slider';
+    supSlider.min = '10';
+    supSlider.max = '100';
+    supSlider.step = '5';
+    supSlider.value = String(state.noiseSuppressionAggressiveness);
+    if (isDisabled) supSlider.style.opacity = '0.55';
+    supSlider.oninput = (e) => {
+      e.stopPropagation();
+      const val = e.target.value;
+      if (state.noiseSuppressionMode === 'none') {
+        setNoiseSuppressionAggressiveness(val);
+        setNoiseSuppressionMode('rnnoise');
+      } else {
+        setNoiseSuppressionAggressiveness(val);
+      }
+    };
+
+    const supHints = document.createElement('div');
+    supHints.className = 'quick-mic-slider-hints';
+    supHints.innerHTML = '<span>10% (Suave)</span><span>40% (Padrão)</span><span>100% (Máx)</span>';
+
+    supGroup.appendChild(supHeader);
+    supGroup.appendChild(supSlider);
+    supGroup.appendChild(supHints);
+  }
+
+  slidersWrap.appendChild(supGroup);
+  menu.appendChild(slidersWrap);
+}
+
 async function toggleQuickDeviceMenu(kind) {
   const isMic = (kind === 'mic');
   const menu = document.getElementById(isMic ? 'quick-mic-menu' : 'quick-cam-menu');
@@ -4911,82 +5087,77 @@ async function toggleQuickDeviceMenu(kind) {
     return;
   }
 
-  let list = isMic ? cachedAudioInputs : cachedVideoInputs;
-  if (!list.length) {
-    await enumerateDevices();
-    list = isMic ? cachedAudioInputs : cachedVideoInputs;
-  }
-
-  const activeId = isMic
-    ? (state.selectedAudioDeviceId || document.getElementById('settings-select-mic')?.value || '')
-    : (state.selectedVideoDeviceId || document.getElementById('settings-select-cam')?.value || '');
-
-  menu.innerHTML = '';
-
-  const header = document.createElement('div');
-  header.className = 'quick-device-header';
-  header.textContent = isMic ? 'Microfone de Entrada' : 'Câmera / OBS';
-  menu.appendChild(header);
-
-  const listWrap = document.createElement('div');
-  listWrap.className = 'quick-device-list';
-
-  if (list.length === 0) {
-    const emptyEl = document.createElement('div');
-    emptyEl.className = 'quick-device-empty';
-    emptyEl.textContent = isMic ? 'Nenhum microfone encontrado' : 'Nenhuma câmera encontrada';
-    listWrap.appendChild(emptyEl);
+  if (isMic) {
+    renderQuickMicMenuContent(menu);
   } else {
-    list.forEach((dev, idx) => {
-      const isActive = activeId ? (dev.deviceId === activeId) : (idx === 0);
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = `quick-device-item${isActive ? ' active' : ''}`;
-      item.title = dev.label;
+    let list = cachedVideoInputs;
+    if (!list.length) {
+      await enumerateDevices();
+      list = cachedVideoInputs;
+    }
 
-      const check = document.createElement('span');
-      check.className = 'quick-device-check';
-      check.textContent = isActive ? '✓' : '';
+    const activeId = state.selectedVideoDeviceId || document.getElementById('settings-select-cam')?.value || '';
 
-      const labelSpan = document.createElement('span');
-      labelSpan.className = 'quick-device-label';
-      labelSpan.textContent = dev.label;
+    menu.innerHTML = '';
 
-      item.appendChild(check);
-      item.appendChild(labelSpan);
-      item.onclick = async (e) => {
-        e.stopPropagation();
-        menu.classList.add('hidden');
-        if (isMic) {
-          await switchSelectedAudioDevice(dev.deviceId);
-          showLayoutNotification(`🎙️ Microfone: ${dev.label}`);
-        } else {
+    const header = document.createElement('div');
+    header.className = 'quick-device-header';
+    header.textContent = 'Câmera / OBS';
+    menu.appendChild(header);
+
+    const listWrap = document.createElement('div');
+    listWrap.className = 'quick-device-list';
+
+    if (list.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'quick-device-empty';
+      emptyEl.textContent = 'Nenhuma câmera encontrada';
+      listWrap.appendChild(emptyEl);
+    } else {
+      list.forEach((dev, idx) => {
+        const isActive = activeId ? (dev.deviceId === activeId) : (idx === 0);
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = `quick-device-item${isActive ? ' active' : ''}`;
+        item.title = dev.label;
+
+        const check = document.createElement('span');
+        check.className = 'quick-device-check';
+        check.textContent = isActive ? '✓' : '';
+
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'quick-device-label';
+        labelSpan.textContent = dev.label;
+
+        item.appendChild(check);
+        item.appendChild(labelSpan);
+        item.onclick = async (e) => {
+          e.stopPropagation();
+          menu.classList.add('hidden');
           await switchSelectedVideoDevice(dev.deviceId);
           showLayoutNotification(`📷 Câmera: ${dev.label}`);
-        }
-      };
-      listWrap.appendChild(item);
-    });
-  }
+        };
+        listWrap.appendChild(item);
+      });
+    }
 
-  menu.appendChild(listWrap);
+    menu.appendChild(listWrap);
 
-  const divider = document.createElement('div');
-  divider.className = 'quick-device-divider';
-  menu.appendChild(divider);
+    const divider = document.createElement('div');
+    divider.className = 'quick-device-divider';
+    menu.appendChild(divider);
 
-  const settingsBtn = document.createElement('button');
-  settingsBtn.type = 'button';
-  settingsBtn.className = 'quick-device-footer-btn';
-  settingsBtn.textContent = isMic ? '⚙️ Configurações de Voz...' : '⚙️ Configurações de Vídeo...';
-  settingsBtn.onclick = (e) => {
-    e.stopPropagation();
-    menu.classList.add('hidden');
-    openSettingsModal('tab-devices');
-  };
-  menu.appendChild(settingsBtn);
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'quick-device-footer-btn';
+    settingsBtn.textContent = '⚙️ Configurações de Vídeo...';
+    settingsBtn.onclick = (e) => {
+      e.stopPropagation();
+      menu.classList.add('hidden');
+      openSettingsModal('tab-devices');
+    };
+    menu.appendChild(settingsBtn);
 
-  if (!isMic) {
     const filtersBtn = document.createElement('button');
     filtersBtn.type = 'button';
     filtersBtn.className = 'quick-device-footer-btn';
@@ -5205,10 +5376,30 @@ async function startCall(roomId, options = {}) {
     micGain: state.micGain,
     hayfaPcMode: !!state.hayfaPcMode,
     audioOnlyDataSaver: !!state.mobileAudioOnlyMode,
+    audioPriorityMode: state.audioPriorityMode !== false,
     observer: state.isObserver,
     adminMonitor: !!state.isAdminMonitor,
     isPrivate: !!state.currentRoomIsPrivate,
     isPermanent: resolvedIsPermanent,
+
+    onNetworkAudioPriorityChange: ({ active, reason }) => {
+      if (state.webrtc?.peers) {
+        for (const [pid, pObj] of state.webrtc.peers.entries()) {
+          if (!pObj || pObj.peerInfo?.observer || pObj.peerInfo?.adminMonitor) continue;
+          if (pObj.remoteStream) {
+            addOrUpdatePeerTile(pid, pObj.peerInfo || peerTileCache.get(pid) || {}, pObj.remoteStream);
+          }
+        }
+      }
+      if (active) {
+        const why = reason === 'pc-lento'
+          ? 'PC sobrecarregado detectado'
+          : 'Internet lenta detectada';
+        showLayoutNotification(`🎙️ ${why}: priorizando o áudio para evitar cortes (vídeos pausados temporariamente).`);
+      } else if (reason === 'recovered') {
+        showLayoutNotification('🎥 Conexão estabilizada: vídeos dos participantes restaurados.');
+      }
+    },
 
     onTelemetryLog: (entry) => {
       recordUserTelemetryLog({
@@ -5450,11 +5641,12 @@ async function startCall(roomId, options = {}) {
     onStatusChange: (status) => {
       const iceDot = document.getElementById('call-ice-dot');
       const iceText = document.getElementById('call-ice-status');
+      const sfuBadge = status.sfu ? ' • Cloudflare SFU' : '';
       if (status.mode === 'server') {
-        iceText.textContent = 'Servidor Conectado';
+        iceText.textContent = `Servidor Conectado${sfuBadge}`;
         iceDot.className = 'indicator-dot';
       } else if (status.mode === 'firebase') {
-        iceText.textContent = 'Firebase Conectado';
+        iceText.textContent = `Firebase Conectado${sfuBadge}`;
         iceDot.className = 'indicator-dot';
       } else {
         iceText.textContent = 'Modo Local Mesh';
@@ -5578,6 +5770,7 @@ function leaveCall(options = {}) {
     }
     state.webrtc = null;
   }
+  syncCurrentUserUsage({ force: true }).catch(() => {});
   cleanupAllRemoteAudioGains();
   locallyClosedScreens.clear();
   updatePeerScreenReopenUI('local');
@@ -5946,18 +6139,20 @@ function applyRemoteAudioGain(key, stream, mediaElements, volumePercent, isMuted
 function reattachPeerAudio(peerId, stream) {
   const tile = document.getElementById(`tile-${peerId}`);
   const audio = tile && tile.querySelector('audio');
-  if (!audio || !stream) return;
+  const peerConnData = state.webrtc?.peers?.get(peerId);
+  const audioStream = peerConnData?.remoteAudioStream || stream;
+  if (!audio || !audioStream) return;
   cleanupRemoteAudioGain(`peer-${peerId}`);
-  const audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+  const audioTracks = audioStream.getAudioTracks ? audioStream.getAudioTracks() : [];
   const primaryAudioTrack = audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null;
   const trackId = primaryAudioTrack ? primaryAudioTrack.id : null;
-  if (audio.srcObject !== stream || audio._boundAudioTrackId !== trackId) {
-    audio.srcObject = stream;
+  if (audio.srcObject !== audioStream || audio._boundAudioTrackId !== trackId) {
+    audio.srcObject = audioStream;
     audio._boundAudioTrackId = trackId;
   }
   const vol = state.peerVolumes[peerId] !== undefined ? state.peerVolumes[peerId] : 100;
   const isMuted = (vol === 0);
-  applyRemoteAudioGain(`peer-${peerId}`, stream, [audio], vol, isMuted);
+  applyRemoteAudioGain(`peer-${peerId}`, audioStream, [audio], vol, isMuted);
   if (audio.paused || trackId) {
     const p = audio.play();
     if (p !== undefined) {
@@ -6264,7 +6459,8 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
   );
   const peerConnData = state.webrtc?.peers?.get(peerId);
   const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
-  const isVideoVisible = !state.mobileAudioOnlyMode && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideoTrack || hasActiveCamGrace)));
+  const pauseRemoteVideo = !!(state.mobileAudioOnlyMode || peerConnData && state.webrtc?._autoAudioOnlyPaused);
+  const isVideoVisible = !pauseRemoteVideo && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideoTrack || hasActiveCamGrace)));
 
   if (avatarEl && video) {
     if (!isVideoVisible) {
@@ -6278,15 +6474,16 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
 
   if (video) {
     video.muted = true; // Vídeo sempre mutado para não duplicar som
-    bindVideoStreamSafely(video, state.mobileAudioOnlyMode ? null : stream);
+    bindVideoStreamSafely(video, pauseRemoteVideo ? null : stream);
   }
   if (audio) {
-    const audioTracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
+    const audioStream = peerConnData?.remoteAudioStream || stream;
+    const audioTracks = audioStream && audioStream.getAudioTracks ? audioStream.getAudioTracks() : [];
     const primaryAudioTrack = audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null;
     const primaryAudioTrackId = primaryAudioTrack ? primaryAudioTrack.id : null;
-    const streamChanged = (audio.srcObject !== stream || audio._boundAudioTrackId !== primaryAudioTrackId);
+    const streamChanged = (audio.srcObject !== audioStream || audio._boundAudioTrackId !== primaryAudioTrackId);
     if (streamChanged) {
-      audio.srcObject = stream;
+      audio.srcObject = audioStream;
       audio._boundAudioTrackId = primaryAudioTrackId;
     }
     if (primaryAudioTrack) {
@@ -6294,9 +6491,9 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       if (!audio._boundUnmuteAudioTracks.has(primaryAudioTrack)) {
         audio._boundUnmuteAudioTracks.add(primaryAudioTrack);
         primaryAudioTrack.addEventListener('unmute', () => {
-          if (!audio.isConnected || audio.srcObject !== stream) return;
+          if (!audio.isConnected || audio.srcObject !== audioStream) return;
           const vNow = state.peerVolumes[peerId] !== undefined ? state.peerVolumes[peerId] : 100;
-          applyRemoteAudioGain(`peer-${peerId}`, stream, [audio], vNow, vNow === 0);
+          applyRemoteAudioGain(`peer-${peerId}`, audioStream, [audio], vNow, vNow === 0);
           if (audio.paused && !state.isDeafened) {
             audio.play().catch(() => {});
           }
@@ -6304,7 +6501,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       }
     }
     const isMuted = (currentVol === 0);
-    applyRemoteAudioGain(`peer-${peerId}`, stream, [audio], currentVol, isMuted);
+    applyRemoteAudioGain(`peer-${peerId}`, audioStream, [audio], currentVol, isMuted);
     if (streamChanged || audio.paused) {
       const p = audio.play();
       if (p !== undefined) {
@@ -6524,17 +6721,21 @@ function updateScreenViewerBadge() {
 
 // Avisa quem transmite se eu estou (ou deixei de estar) assistindo a tela dele
 function notifyScreenViewing(sharerId, watching, attempt = 0) {
-  if (state.isAdminMonitor) return;
+  if (state.isAdminMonitor || !sharerId || !state.webrtc) return;
   try {
-    const peer = state.webrtc && state.webrtc.peers.get(sharerId);
-    const dc = peer && peer.dataChannel;
+    const payload = { type: 'screen-view-state', watching: !!watching, name: state.userName };
+    const peer = state.webrtc.peers?.get(sharerId);
+    const dc = !state.webrtc.isSfuMode ? (peer && peer.dataChannel) : null;
     if (dc && dc.readyState === 'open') {
-      dc.send(JSON.stringify({ type: 'screen-view-state', watching: !!watching, name: state.userName }));
-    } else if (watching && attempt < 8) {
-      // Canal de dados ainda abrindo: tenta de novo em 1s
-      setTimeout(() => {
-        if (document.getElementById(`tile-${sharerId}-screen`)) notifyScreenViewing(sharerId, true, attempt + 1);
-      }, 1000);
+      dc.send(JSON.stringify(payload));
+      return;
+    }
+    if (typeof state.webrtc.sendDirectSignalAction === 'function') {
+      state.webrtc.sendDirectSignalAction(sharerId, payload).then((ok) => {
+        if (!ok && watching && attempt < 4 && document.getElementById(`tile-${sharerId}-screen`)) {
+          setTimeout(() => notifyScreenViewing(sharerId, true, attempt + 1), 1000);
+        }
+      }).catch(() => {});
     }
   } catch (e) {}
 }
@@ -7769,8 +7970,22 @@ function setNoiseSuppressionAggressiveness(val) {
   const aggressiveness = Math.max(10, Math.min(100, parseInt(val, 10) || 40));
   state.noiseSuppressionAggressiveness = aggressiveness;
   StorageService.saveNoiseSuppressionAggressiveness(aggressiveness);
+  const formatted = formatNoiseAggressivenessLabel(aggressiveness);
   const label = document.getElementById('noise-aggressiveness-val');
-  if (label) label.textContent = formatNoiseAggressivenessLabel(aggressiveness);
+  if (label) label.textContent = formatted;
+  const settingsSlider = document.getElementById('slider-noise-aggressiveness');
+  if (settingsSlider && settingsSlider.value !== String(aggressiveness)) {
+    settingsSlider.value = String(aggressiveness);
+  }
+  const quickLabel = document.getElementById('quick-noise-aggressiveness-val');
+  if (quickLabel && state.noiseSuppressionMode !== 'none') {
+    quickLabel.textContent = formatted;
+    quickLabel.classList.remove('is-muted');
+  }
+  const quickSlider = document.getElementById('quick-slider-noise-aggressiveness');
+  if (quickSlider && quickSlider.value !== String(aggressiveness)) {
+    quickSlider.value = String(aggressiveness);
+  }
   if (lobbyHighpassFilter && lobbyAudioCtx) {
     try {
       lobbyHighpassFilter.frequency.setTargetAtTime(getLobbyEffectiveHighpassFreq(), lobbyAudioCtx.currentTime, 0.02);
@@ -7787,6 +8002,16 @@ function setNoiseGateThreshold(val) {
   StorageService.saveNoiseGateThreshold(threshold);
   const label = document.getElementById('noise-gate-threshold-val');
   if (label) label.textContent = threshold.toString();
+  const settingsSlider = document.getElementById('slider-noise-gate');
+  if (settingsSlider && settingsSlider.value !== String(threshold)) {
+    settingsSlider.value = String(threshold);
+  }
+  const quickLabel = document.getElementById('quick-noise-gate-val');
+  if (quickLabel) quickLabel.textContent = threshold.toString();
+  const quickSlider = document.getElementById('quick-slider-noise-gate');
+  if (quickSlider && quickSlider.value !== String(threshold)) {
+    quickSlider.value = String(threshold);
+  }
   if (state.webrtc) {
     state.webrtc.setNoiseGateThreshold(threshold);
   }
@@ -7798,6 +8023,16 @@ function setMicGain(val) {
   StorageService.saveMicGain(gain);
   const label = document.getElementById('mic-gain-val');
   if (label) label.textContent = `${gain}%`;
+  const settingsSlider = document.getElementById('slider-mic-gain');
+  if (settingsSlider && settingsSlider.value !== String(gain)) {
+    settingsSlider.value = String(gain);
+  }
+  const quickLabel = document.getElementById('quick-mic-gain-val');
+  if (quickLabel) quickLabel.textContent = `${gain}%`;
+  const quickSlider = document.getElementById('quick-slider-mic-gain');
+  if (quickSlider && quickSlider.value !== String(gain)) {
+    quickSlider.value = String(gain);
+  }
   if (lobbyAudioGain && lobbyAudioCtx) {
     try {
       lobbyAudioGain.gain.setTargetAtTime(gain / 100, lobbyAudioCtx.currentTime, 0.02);
@@ -9427,6 +9662,12 @@ function setNoiseSuppressionMode(mode) {
     state.webrtc.setNoiseSuppressionMode(mode);
   }
   updateNoiseGateIndicator(true, 0, state.noiseGateThreshold);
+  const quickMicMenu = document.getElementById('quick-mic-menu');
+  if (quickMicMenu && !quickMicMenu.classList.contains('hidden')) {
+    renderQuickMicMenuContent(quickMicMenu);
+  }
+  const modeRadio = document.querySelector(`input[name="noise-suppression-mode"][value="${mode}"]`);
+  if (modeRadio) modeRadio.checked = true;
   showLayoutNotification(`Supressor de ruído alterado para: ${mode === 'rnnoise' ? 'Supressor Neural (RNNoise IA)' : mode === 'noisegate' ? 'Portão de ruído (Noise Gate)' : 'Microfone aberto'}`);
 }
 
@@ -13749,14 +13990,17 @@ async function checkAdminUsageAlertsOnLogin(user) {
   if (!user || !state.isAdmin) return;
   const alerts = await adminFetchUsageAlerts(user).catch(() => []);
   const localSummary = getLocalRtdbUsageSummary();
-  const hasHighLocal = (localSummary?.monthDownloadBytes || 0) >= RTDB_SPARK_MONTHLY_LIMIT_BYTES * 0.7;
+  const hasHighLocal = (
+    (localSummary?.monthDownloadBytes || 0) >= RTDB_SPARK_MONTHLY_LIMIT_BYTES * 0.7 ||
+    (localSummary?.sfuMonthEgressBytes || 0) >= CF_SFU_MONTHLY_LIMIT_BYTES * 0.7
+  );
   adminUiState.hasUsageAlert = (alerts.length > 0 || hasHighLocal);
   const btnAdmin = document.getElementById('btn-user-home-admin');
   if (btnAdmin) btnAdmin.classList.toggle('has-alert', adminUiState.hasUsageAlert);
 
   if (alerts.length > 0) {
     showLayoutNotification(
-      `⚠️ Alerta do Servidor Firebase: ${alerts.length} aviso(s) de alto consumo de dados detectado(s). Confira no Painel Admin.`,
+      `⚠️ Alerta do Servidor: ${alerts.length} aviso(s) de alto consumo de dados detectado(s). Confira no Painel Admin.`,
       8000
     );
   }
@@ -13799,6 +14043,9 @@ const adminUiState = {
   bans: {},
   admins: {},
   usageSummary: null,
+  sfuConfig: { enabled: false, rawEnabled: true, workerUrl: '' },
+  sfuProbeStatus: null,
+  sfuCloudflareUsage: null,
   hasUsageAlert: false,
   selectedLogUid: '',
   renderedLogs: [],
@@ -14010,6 +14257,83 @@ function renderAdminUsageMonitor() {
         `;
       }).join('');
     }
+  }
+}
+
+function renderAdminSfuMonitor() {
+  const monitorEl = document.getElementById('admin-sfu-monitor');
+  const subEl = document.getElementById('admin-sfu-sub');
+  const metricsEl = document.getElementById('admin-sfu-metrics');
+  const fillEl = document.getElementById('admin-sfu-progress-fill');
+  const breakdownEl = document.getElementById('admin-sfu-breakdown');
+  const chkEnabled = document.getElementById('chk-admin-sfu-enabled');
+  const urlInput = document.getElementById('input-admin-sfu-worker-url');
+  if (!monitorEl) return;
+
+  const summary = adminUiState.usageSummary || {};
+  const local = getLocalRtdbUsageSummary();
+  const cfGql = adminUiState.sfuCloudflareUsage || null;
+  const hasOfficial = !!(cfGql && cfGql.available);
+
+  const appMonthEgress = Math.max(Number(summary.totalSfuMonthEgressBytes) || 0, Number(local?.sfuMonthEgressBytes) || 0);
+  const appTodayEgress = Math.max(Number(summary.totalSfuTodayEgressBytes) || 0, Number(local?.sfuTodayEgressBytes) || 0);
+  const appMonthIngress = Math.max(Number(summary.totalSfuMonthIngressBytes) || 0, Number(local?.sfuMonthIngressBytes) || 0);
+
+  const displayEgress = hasOfficial ? (Number(cfGql.totalEgressBytes) || 0) : appMonthEgress;
+  const displayIngress = hasOfficial ? ((Number(cfGql.sfuIngressBytes) || 0) + (Number(cfGql.turnIngressBytes) || 0)) : appMonthIngress;
+  const limitBytes = Number(summary.sfuLimitBytes) || CF_SFU_MONTHLY_LIMIT_BYTES;
+  const pct = limitBytes > 0 ? Math.min(100, (displayEgress / limitBytes) * 100) : 0;
+
+  const hasCritical = pct >= 85;
+  const hasWarn = pct >= 65;
+  monitorEl.classList.toggle('is-critical', hasCritical);
+  monitorEl.classList.toggle('is-warning', !hasCritical && hasWarn);
+
+  if (metricsEl) {
+    metricsEl.textContent = `${formatBytesCompact(displayEgress)} / 1.000 GB (${pct.toFixed(2)}%)`;
+  }
+  if (subEl) {
+    const sourceText = hasOfficial
+      ? 'Dados oficiais da API Cloudflare (mês UTC atual)'
+      : 'Medido via WebRTC SFU nos clientes (amostra + uso local)';
+    subEl.textContent = `Hoje: ${formatBytesCompact(appTodayEgress)} • Envio (grátis): ${formatBytesCompact(displayIngress)} • ${sourceText}`;
+  }
+  if (fillEl) {
+    fillEl.style.width = `${Math.max(displayEgress > 0 ? 2 : 0, Math.min(100, pct)).toFixed(2)}%`;
+  }
+
+  const cfg = adminUiState.sfuConfig || { enabled: false, rawEnabled: true, workerUrl: '' };
+  if (chkEnabled && document.activeElement !== chkEnabled) {
+    chkEnabled.checked = cfg.rawEnabled !== false && !!cfg.workerUrl;
+  }
+  if (urlInput && document.activeElement !== urlInput && !urlInput.dataset.dirty) {
+    urlInput.value = cfg.workerUrl || '';
+  }
+
+  if (breakdownEl) {
+    const probe = adminUiState.sfuProbeStatus;
+    let statusChip = '<span class="admin-badge is-warn">Mesh ativo (Worker SFU não configurado)</span>';
+    if (probe && probe.ok && probe.configured) {
+      statusChip = '<span class="admin-badge is-online">SFU Ativo • Worker OK</span>';
+    } else if (probe && probe.ok && !probe.configured) {
+      statusChip = '<span class="admin-badge is-warn">Worker online sem CF_APP_ID / CF_APP_SECRET</span>';
+    } else if (cfg.workerUrl && cfg.rawEnabled === false) {
+      statusChip = '<span class="admin-badge">Desativado manualmente (usando Mesh)</span>';
+    } else if (cfg.workerUrl) {
+      statusChip = '<span class="admin-badge is-cyan">Worker configurado</span>';
+    }
+
+    const originChip = hasOfficial
+      ? '<span class="admin-badge is-cyan">Telemetria Oficial Cloudflare</span>'
+      : '<span class="admin-badge">Estimativa WebRTC Local</span>';
+
+    breakdownEl.innerHTML = `${statusChip}${originChip}`;
+  }
+
+  if (pct >= 70) {
+    adminUiState.hasUsageAlert = true;
+    const btnAdmin = document.getElementById('btn-user-home-admin');
+    if (btnAdmin) btnAdmin.classList.add('has-alert');
   }
 }
 
@@ -14586,6 +14910,7 @@ async function refreshAdminDashboard({ force = true } = {}) {
   if (!force && adminUiState.lastFetchedAt && (Date.now() - adminUiState.lastFetchedAt < 20000) && (adminUiState.users || []).length > 0) {
     updateAdminStatsBar();
     renderAdminUsageMonitor();
+    renderAdminSfuMonitor();
     populateAdminLogUserSelect();
     renderAdminUsersList();
     renderAdminRoomsList();
@@ -14597,7 +14922,10 @@ async function refreshAdminDashboard({ force = true } = {}) {
 
   try {
     await syncCurrentUserUsage({ force: false }).catch(() => {});
-    const data = await adminFetchDashboardData(state.authUser, { userLimit: 15, roomLimit: 15 });
+    const [data, sfuCfg] = await Promise.all([
+      adminFetchDashboardData(state.authUser, { userLimit: 15, roomLimit: 15 }),
+      fetchSfuGlobalConfig({ force: true }).catch(() => ({ enabled: false, rawEnabled: true, workerUrl: '' }))
+    ]);
     const pag = data.pagination || {};
 
     adminUiState.users = data.users || [];
@@ -14623,10 +14951,27 @@ async function refreshAdminDashboard({ force = true } = {}) {
     adminUiState.bans = data.bans || {};
     adminUiState.admins = data.admins || {};
     adminUiState.usageSummary = data.usageSummary || null;
+    adminUiState.sfuConfig = sfuCfg || { enabled: false, rawEnabled: true, workerUrl: '' };
     adminUiState.lastFetchedAt = Date.now();
+
+    const sfuUrlEl = document.getElementById('input-admin-sfu-worker-url');
+    if (sfuUrlEl) delete sfuUrlEl.dataset.dirty;
+
+    // Consulta opcional ao Worker/Servidor SFU (status + GraphQL Analytics se configurado)
+    Promise.all([
+      sfuCfg?.workerUrl
+        ? probeSfuEndpoint(sfuCfg.workerUrl, 2500)
+        : (window.location?.protocol !== 'file:' ? probeSfuEndpoint('/api/cloudflare/sfu', 1800) : Promise.resolve(null)),
+      adminFetchCloudflareGraphqlUsage(state.authUser, sfuCfg?.workerUrl || '').catch(() => null)
+    ]).then(([probeRes, cfUsageRes]) => {
+      if (probeRes) adminUiState.sfuProbeStatus = probeRes;
+      if (cfUsageRes) adminUiState.sfuCloudflareUsage = cfUsageRes;
+      renderAdminSfuMonitor();
+    }).catch(() => {});
 
     updateAdminStatsBar();
     renderAdminUsageMonitor();
+    renderAdminSfuMonitor();
     populateAdminLogUserSelect();
 
     const curUserQuery = (document.getElementById('input-admin-user-search')?.value || '').trim();
@@ -14711,6 +15056,111 @@ function setupAdminPanelUI() {
         renderAdminUsageMonitor();
       } else {
         btn.disabled = false;
+      }
+    });
+  }
+
+  // Controles do Cloudflare Realtime SFU no Painel Admin
+  const chkSfuEnabled = document.getElementById('chk-admin-sfu-enabled');
+  const inputSfuUrl = document.getElementById('input-admin-sfu-worker-url');
+  const btnSfuSave = document.getElementById('btn-admin-sfu-save');
+  const btnSfuTest = document.getElementById('btn-admin-sfu-test');
+  const btnSfuGuide = document.getElementById('btn-admin-sfu-guide');
+  const sfuGuideModal = document.getElementById('admin-sfu-guide-modal');
+  const btnCloseSfuGuide = document.getElementById('btn-close-sfu-guide');
+  const btnCloseSfuGuideBottom = document.getElementById('btn-close-sfu-guide-bottom');
+  const btnCopySfuWorker = document.getElementById('btn-copy-sfu-worker-code');
+
+  if (inputSfuUrl) {
+    inputSfuUrl.addEventListener('input', () => {
+      inputSfuUrl.dataset.dirty = '1';
+    });
+  }
+
+  if (btnSfuSave) {
+    btnSfuSave.addEventListener('click', async () => {
+      if (!state.authUser || !state.isAdmin) return;
+      const rawUrl = (inputSfuUrl?.value || '').trim();
+      const wantEnabled = !!(chkSfuEnabled ? chkSfuEnabled.checked : true);
+      btnSfuSave.disabled = true;
+      try {
+        const saved = await saveSfuGlobalConfig(state.authUser, { enabled: wantEnabled, workerUrl: rawUrl });
+        adminUiState.sfuConfig = saved;
+        if (inputSfuUrl) {
+          delete inputSfuUrl.dataset.dirty;
+          inputSfuUrl.value = saved.workerUrl || '';
+        }
+        if (chkSfuEnabled) {
+          chkSfuEnabled.checked = saved.rawEnabled !== false && !!saved.workerUrl;
+        }
+        if (saved.workerUrl) {
+          adminUiState.sfuProbeStatus = await probeSfuEndpoint(saved.workerUrl, 3000);
+          adminUiState.sfuCloudflareUsage = await adminFetchCloudflareGraphqlUsage(state.authUser, saved.workerUrl).catch(() => null);
+        } else {
+          adminUiState.sfuProbeStatus = null;
+          adminUiState.sfuCloudflareUsage = null;
+        }
+        renderAdminSfuMonitor();
+        setAdminFeedback(
+          saved.enabled
+            ? 'Configuração Cloudflare SFU salva e ativada para novas chamadas!'
+            : 'Configuração SFU salva (modo Mesh ativo).',
+          false
+        );
+      } catch (err) {
+        setAdminFeedback(err?.message || 'Erro ao salvar configuração do Cloudflare SFU.', true);
+      } finally {
+        btnSfuSave.disabled = false;
+      }
+    });
+  }
+
+  if (btnSfuTest) {
+    btnSfuTest.addEventListener('click', async () => {
+      const targetUrl = (inputSfuUrl?.value || '').trim() || (window.location?.protocol !== 'file:' ? '/api/cloudflare/sfu' : '');
+      if (!targetUrl) {
+        setAdminFeedback('Cole a URL do Cloudflare Worker primeiro (ex: https://sussurro-sfu.xxx.workers.dev).', true);
+        return;
+      }
+      btnSfuTest.disabled = true;
+      setAdminFeedback('Testando conexão com Cloudflare SFU...', false);
+      try {
+        const probe = await probeSfuEndpoint(targetUrl, 3500);
+        adminUiState.sfuProbeStatus = probe;
+        if (probe.ok && probe.configured) {
+          const cfUsage = await adminFetchCloudflareGraphqlUsage(state.authUser, targetUrl).catch(() => null);
+          if (cfUsage) adminUiState.sfuCloudflareUsage = cfUsage;
+          setAdminFeedback('Cloudflare Worker respondendo com CF_APP_ID e CF_APP_SECRET configurados!', false);
+        } else if (probe.ok && !probe.configured) {
+          setAdminFeedback('Worker encontrado, mas faltam os segredos CF_APP_ID e CF_APP_SECRET nas configurações do Worker.', true);
+        } else {
+          setAdminFeedback(`Não foi possível conectar no Worker (${probe.error || `HTTP ${probe.status || 'erro'}`}).`, true);
+        }
+        renderAdminSfuMonitor();
+      } finally {
+        btnSfuTest.disabled = false;
+      }
+    });
+  }
+
+  if (btnSfuGuide && sfuGuideModal) {
+    btnSfuGuide.addEventListener('click', () => sfuGuideModal.classList.remove('hidden'));
+  }
+  const closeSfuGuide = () => sfuGuideModal?.classList.add('hidden');
+  if (btnCloseSfuGuide) btnCloseSfuGuide.addEventListener('click', closeSfuGuide);
+  if (btnCloseSfuGuideBottom) btnCloseSfuGuideBottom.addEventListener('click', closeSfuGuide);
+  if (sfuGuideModal) bindBackdropClose(sfuGuideModal, closeSfuGuide);
+
+  if (btnCopySfuWorker) {
+    btnCopySfuWorker.addEventListener('click', async () => {
+      try {
+        const res = await fetch('./cloudflare-worker-sfu.js');
+        if (!res.ok) throw new Error('Arquivo não encontrado');
+        const code = await res.text();
+        await navigator.clipboard.writeText(code);
+        showLayoutNotification('✅ Código do Worker copiado para a área de transferência!', 4000);
+      } catch (err) {
+        showLayoutNotification('⚠️ Não foi possível copiar automaticamente. Abra o arquivo cloudflare-worker-sfu.js.', 5000);
       }
     });
   }

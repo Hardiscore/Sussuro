@@ -8,6 +8,10 @@
         ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
       }
     },
+    "config": {
+      ".read": true,
+      ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists())"
+    },
     "usernames": {
       ".read": true,
       "$handle": {

@@ -12,7 +12,7 @@
 import { ref, set, remove, onChildAdded, queryLast } from './firebase-config.js';
 
 const MAX_FILE_BYTES = 200 * 1024 * 1024; // 200 MB por arquivo (limite prático: memória de quem baixa)
-const MAX_RELAY_BYTES = 2 * 1024 * 1024;  // 2 MB via relay no Firebase para proteger a cota gratuita (P2P direto segue até 200 MB)
+const MAX_RELAY_BYTES = 4 * 1024 * 1024;  // 4 MB via relay de sinalização (P2P direto segue até 200 MB)
 const CHUNK_BYTES = 12 * 1024;           // tamanho de cada pedaço no DataChannel (antes do base64)
 const RELAY_CHUNK_BYTES = 48 * 1024;     // pedaço maior no fallback de sinalização (~64 KB em base64)
 const RELAY_CONCURRENCY = 3;
@@ -615,7 +615,7 @@ export class RoomChat {
         }
 
         const rtc = this.getWebrtc();
-        const dcPromise = (rtc && typeof rtc.ensurePeerDataChannel === 'function')
+        const dcPromise = (rtc && !rtc.isSfuMode && typeof rtc.ensurePeerDataChannel === 'function')
           ? rtc.ensurePeerDataChannel(targetPeerId, 4000).catch(() => null)
           : Promise.resolve(null);
 
@@ -658,12 +658,12 @@ export class RoomChat {
     }
 
     const rtc = this.getWebrtc();
-    let dc = this.sendTo ? (() => {
+    let dc = (!rtc?.isSfuMode && this.sendTo) ? (() => {
       const peer = rtc && rtc.peers && rtc.peers.get(peerId);
       return peer && peer.dataChannel && peer.dataChannel.readyState === 'open' ? peer.dataChannel : null;
     })() : null;
 
-    if (!dc && rtc && typeof rtc.ensurePeerDataChannel === 'function') {
+    if (!dc && rtc && !rtc.isSfuMode && typeof rtc.ensurePeerDataChannel === 'function') {
       dc = await rtc.ensurePeerDataChannel(peerId, 3500);
     }
     if (this.activeUploads.get(uploadKey) !== token) return;

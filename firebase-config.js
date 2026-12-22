@@ -156,18 +156,23 @@ export async function initFirebase() {
 }
 
 // ============================================================================
-// MONITORAMENTO DE TRÁFEGO & ALERTAS DE COTA DO FIREBASE RTDB
+// MONITORAMENTO DE TRÁFEGO & ALERTAS DE COTA (FIREBASE RTDB + CLOUDFLARE SFU)
 // ============================================================================
 export const RTDB_SPARK_MONTHLY_LIMIT_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB / mês
+export const CF_SFU_MONTHLY_LIMIT_BYTES = 1000 * 1024 * 1024 * 1024; // 1.000 GB (1 TB) / mês grátis
 const RTDB_USAGE_STORAGE_KEY = 'tavern_rtdb_usage_v1';
-const USAGE_ALERT_DAILY_BYTES = 50 * 1024 * 1024; // 50 MB/dia por usuário
-const USAGE_ALERT_HOURLY_BYTES = 25 * 1024 * 1024; // 25 MB/hora por usuário
-const USAGE_ALERT_HOURLY_READS = 2500; // 2.500 leituras/hora por usuário
+const USAGE_ALERT_DAILY_BYTES = 50 * 1024 * 1024; // 50 MB/dia por usuário (RTDB)
+const USAGE_ALERT_HOURLY_BYTES = 25 * 1024 * 1024; // 25 MB/hora por usuário (RTDB)
+const USAGE_ALERT_HOURLY_READS = 2500; // 2.500 leituras/hora por usuário (RTDB)
+const USAGE_ALERT_SFU_DAILY_BYTES = 25 * 1024 * 1024 * 1024; // 25 GB/dia por usuário (SFU)
+const USAGE_ALERT_SFU_HOURLY_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB/hora por usuário (SFU)
 
 let rtdbUsageMem = null;
 let rtdbUsagePersistTimer = null;
 let lastUsageSyncSentAt = 0;
 let lastUsageSyncSentBytes = 0;
+let lastUsageSyncSentOps = -1;
+let lastUsageSyncSentWindowReads = -1;
 
 function getUsageDateKeys(ts = Date.now()) {
   const d = new Date(ts);
@@ -196,6 +201,11 @@ function createEmptyUsageBucket(now = Date.now()) {
     windowStartAt: now,
     windowDownloadBytes: 0,
     windowReads: 0,
+    sfuMonthEgressBytes: 0,
+    sfuTodayEgressBytes: 0,
+    sfuMonthIngressBytes: 0,
+    sfuTodayIngressBytes: 0,
+    sfuWindowEgressBytes: 0,
     byCategory: {
       rooms: 0,
       peers: 0,
@@ -238,6 +248,8 @@ function loadRtdbUsageState() {
     rtdbUsageMem.todayUploadBytes = 0;
     rtdbUsageMem.todayReads = 0;
     rtdbUsageMem.todayWrites = 0;
+    rtdbUsageMem.sfuTodayEgressBytes = 0;
+    rtdbUsageMem.sfuTodayIngressBytes = 0;
     rtdbUsageMem.lastAlertDayKey = null;
   }
 
@@ -245,6 +257,7 @@ function loadRtdbUsageState() {
     rtdbUsageMem.windowStartAt = now;
     rtdbUsageMem.windowDownloadBytes = 0;
     rtdbUsageMem.windowReads = 0;
+    rtdbUsageMem.sfuWindowEgressBytes = 0;
   }
 
   return rtdbUsageMem;
@@ -337,6 +350,23 @@ export function trackRtdbTraffic({ path = '', downloadBytes = 0, uploadBytes = 0
       ? category
       : classifyRtdbCategory(path);
     bucket.byCategory[cat] = (bucket.byCategory[cat] || 0) + dl + ul;
+
+    persistRtdbUsageState(false);
+  } catch (e) {}
+}
+
+export function trackSfuTraffic({ egressBytes = 0, ingressBytes = 0 } = {}) {
+  try {
+    const bucket = loadRtdbUsageState();
+    const eg = Math.max(0, Number(egressBytes) || 0);
+    const ing = Math.max(0, Number(ingressBytes) || 0);
+    if (!eg && !ing) return;
+
+    bucket.sfuMonthEgressBytes = (Number(bucket.sfuMonthEgressBytes) || 0) + eg;
+    bucket.sfuTodayEgressBytes = (Number(bucket.sfuTodayEgressBytes) || 0) + eg;
+    bucket.sfuWindowEgressBytes = (Number(bucket.sfuWindowEgressBytes) || 0) + eg;
+    bucket.sfuMonthIngressBytes = (Number(bucket.sfuMonthIngressBytes) || 0) + ing;
+    bucket.sfuTodayIngressBytes = (Number(bucket.sfuTodayIngressBytes) || 0) + ing;
 
     persistRtdbUsageState(false);
   } catch (e) {}
@@ -1675,17 +1705,31 @@ export async function syncUserUsageToRtdb(user, { force = false, username = null
   if (!user || !user.uid) return { synced: false, alertTriggered: false };
   const summary = getLocalRtdbUsageSummary();
   const now = Date.now();
-  const deltaBytes = Math.abs((summary.monthDownloadBytes || 0) - lastUsageSyncSentBytes);
+  const currentTotalBytes =
+    (summary.monthDownloadBytes || 0) +
+    (summary.monthUploadBytes || 0) +
+    (summary.sfuMonthEgressBytes || 0) +
+    (summary.sfuMonthIngressBytes || 0);
+  const deltaBytes = Math.abs(currentTotalBytes - lastUsageSyncSentBytes);
+  const totalOps = (summary.monthReads || 0) + (summary.monthWrites || 0);
+  const currentWindowReads = summary.windowReads || 0;
 
-  if (!force && (now - lastUsageSyncSentAt) < 180000 && deltaBytes < 256 * 1024) {
-    return { synced: false, alertTriggered: false, skipped: true };
+  if (!force && lastUsageSyncSentAt > 0) {
+    const nothingChanged = totalOps === lastUsageSyncSentOps
+      && deltaBytes === 0
+      && currentWindowReads === lastUsageSyncSentWindowReads;
+    if (nothingChanged || ((now - lastUsageSyncSentAt) < 180000 && deltaBytes < 256 * 1024)) {
+      return { synced: false, alertTriggered: false, skipped: true };
+    }
   }
 
   try {
     const idToken = await user.getIdToken();
     const uidEnc = encodeURIComponent(user.uid);
     lastUsageSyncSentAt = now;
-    lastUsageSyncSentBytes = summary.monthDownloadBytes || 0;
+    lastUsageSyncSentBytes = currentTotalBytes;
+    lastUsageSyncSentOps = totalOps;
+    lastUsageSyncSentWindowReads = currentWindowReads;
 
     const payload = {
       monthKey: summary.monthKey,
@@ -1700,6 +1744,11 @@ export async function syncUserUsageToRtdb(user, { force = false, username = null
       todayWrites: summary.todayWrites || 0,
       windowDownloadBytes: summary.windowDownloadBytes || 0,
       windowReads: summary.windowReads || 0,
+      sfuMonthEgressBytes: summary.sfuMonthEgressBytes || 0,
+      sfuTodayEgressBytes: summary.sfuTodayEgressBytes || 0,
+      sfuMonthIngressBytes: summary.sfuMonthIngressBytes || 0,
+      sfuTodayIngressBytes: summary.sfuTodayIngressBytes || 0,
+      sfuWindowEgressBytes: summary.sfuWindowEgressBytes || 0,
       byCategory: summary.byCategory || {},
       updatedAt: now
     };
@@ -1713,16 +1762,26 @@ export async function syncUserUsageToRtdb(user, { force = false, username = null
     const highDaily = payload.todayDownloadBytes >= USAGE_ALERT_DAILY_BYTES;
     const highHourlyBytes = payload.windowDownloadBytes >= USAGE_ALERT_HOURLY_BYTES;
     const highHourlyReads = payload.windowReads >= USAGE_ALERT_HOURLY_READS;
+    const highSfuDaily = payload.sfuTodayEgressBytes >= USAGE_ALERT_SFU_DAILY_BYTES;
+    const highSfuHourly = payload.sfuWindowEgressBytes >= USAGE_ALERT_SFU_HOURLY_BYTES;
 
-    if (highDaily || highHourlyBytes || highHourlyReads) {
+    if (highDaily || highHourlyBytes || highHourlyReads || highSfuDaily || highSfuHourly) {
       const catEntries = Object.entries(payload.byCategory || {}).sort((a, b) => (b[1] || 0) - (a[1] || 0));
-      const topCategory = catEntries[0]?.[0] || 'other';
+      const topCategory = (highSfuDaily || highSfuHourly) && !(highDaily || highHourlyBytes)
+        ? 'cloudflare-sfu'
+        : (catEntries[0]?.[0] || 'other');
       const reasons = [];
-      if (highHourlyBytes) reasons.push(`pico na última hora (${(payload.windowDownloadBytes / (1024 * 1024)).toFixed(1)} MB/h)`);
-      if (highDaily) reasons.push(`alto consumo diário (${(payload.todayDownloadBytes / (1024 * 1024)).toFixed(1)} MB hoje)`);
+      if (highHourlyBytes) reasons.push(`RTDB pico na hora (${(payload.windowDownloadBytes / (1024 * 1024)).toFixed(1)} MB/h)`);
+      if (highDaily) reasons.push(`RTDB diário (${(payload.todayDownloadBytes / (1024 * 1024)).toFixed(1)} MB hoje)`);
       if (highHourlyReads) reasons.push(`${payload.windowReads} leituras/hora`);
+      if (highSfuHourly) reasons.push(`Cloudflare SFU pico (${(payload.sfuWindowEgressBytes / (1024 * 1024 * 1024)).toFixed(2)} GB/h)`);
+      if (highSfuDaily) reasons.push(`Cloudflare SFU hoje (${(payload.sfuTodayEgressBytes / (1024 * 1024 * 1024)).toFixed(2)} GB)`);
 
-      const severity = (payload.todayDownloadBytes >= 100 * 1024 * 1024 || payload.windowDownloadBytes >= 50 * 1024 * 1024)
+      const severity = (
+        payload.todayDownloadBytes >= 100 * 1024 * 1024 ||
+        payload.windowDownloadBytes >= 50 * 1024 * 1024 ||
+        payload.sfuTodayEgressBytes >= 50 * 1024 * 1024 * 1024
+      )
         ? 'critical'
         : 'warning';
 
@@ -1740,6 +1799,8 @@ export async function syncUserUsageToRtdb(user, { force = false, username = null
         monthDownloadBytes: payload.monthDownloadBytes,
         windowDownloadBytes: payload.windowDownloadBytes,
         windowReads: payload.windowReads,
+        sfuTodayEgressBytes: payload.sfuTodayEgressBytes,
+        sfuMonthEgressBytes: payload.sfuMonthEgressBytes,
         topCategory,
         appVersion: appVersion || null,
         updatedAt: now
@@ -1811,6 +1872,10 @@ function normalizeAdminUsageRecord(rawUsage, monthKey, dayKey) {
     monthWrites: sameMonth ? (Number(rawUsage.monthWrites) || 0) : 0,
     windowDownloadBytes: sameDay ? (Number(rawUsage.windowDownloadBytes) || 0) : 0,
     windowReads: sameDay ? (Number(rawUsage.windowReads) || 0) : 0,
+    sfuMonthEgressBytes: sameMonth ? (Number(rawUsage.sfuMonthEgressBytes) || 0) : 0,
+    sfuTodayEgressBytes: sameDay ? (Number(rawUsage.sfuTodayEgressBytes) || 0) : 0,
+    sfuMonthIngressBytes: sameMonth ? (Number(rawUsage.sfuMonthIngressBytes) || 0) : 0,
+    sfuTodayIngressBytes: sameDay ? (Number(rawUsage.sfuTodayIngressBytes) || 0) : 0,
     byCategory: (sameMonth && rawUsage.byCategory && typeof rawUsage.byCategory === 'object') ? rawUsage.byCategory : {},
     updatedAt: rawUsage.updatedAt || null
   };
@@ -1983,6 +2048,9 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
   let totalTodayUploadBytes = 0;
   let totalMonthReads = 0;
   let totalMonthWrites = 0;
+  let totalSfuMonthEgressBytes = 0;
+  let totalSfuTodayEgressBytes = 0;
+  let totalSfuMonthIngressBytes = 0;
   const totalByCategory = {
     rooms: 0,
     peers: 0,
@@ -2003,6 +2071,9 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
     totalTodayUploadBytes += usage.todayUploadBytes || 0;
     totalMonthReads += usage.monthReads || 0;
     totalMonthWrites += usage.monthWrites || 0;
+    totalSfuMonthEgressBytes += usage.sfuMonthEgressBytes || 0;
+    totalSfuTodayEgressBytes += usage.sfuTodayEgressBytes || 0;
+    totalSfuMonthIngressBytes += usage.sfuMonthIngressBytes || 0;
     if (usage.byCategory && typeof usage.byCategory === 'object') {
       for (const k of Object.keys(totalByCategory)) {
         totalByCategory[k] += Number(usage.byCategory[k]) || 0;
@@ -2014,12 +2085,16 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
     monthKey,
     dayKey,
     sparkLimitBytes: RTDB_SPARK_MONTHLY_LIMIT_BYTES,
+    sfuLimitBytes: CF_SFU_MONTHLY_LIMIT_BYTES,
     totalMonthDownloadBytes,
     totalMonthUploadBytes,
     totalTodayDownloadBytes,
     totalTodayUploadBytes,
     totalMonthReads,
     totalMonthWrites,
+    totalSfuMonthEgressBytes,
+    totalSfuTodayEgressBytes,
+    totalSfuMonthIngressBytes,
     byCategory: totalByCategory,
     alerts,
     sampledUsersCount: users.length
@@ -2731,5 +2806,204 @@ export function formatFirebaseAuthError(err) {
       return err?.message || 'Não foi possível concluir a autenticação. Tente novamente.';
   }
 }
+
+// ============================================================================
+// CONFIGURAÇÃO PÚBLICA & TELEMETRIA DO CLOUDFLARE REALTIME SFU
+// (Zero segredos no RTDB ou no cliente: salva apenas URL pública do Worker)
+// ============================================================================
+const SFU_CONFIG_CACHE_KEY = 'tavern_sfu_public_cfg_v1';
+let _sfuConfigMemCache = null;
+let _sfuConfigFetchedAt = 0;
+
+export function sanitizeSfuWorkerUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isHttpLocal = parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isHttpLocal) return '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch (e) {
+    return '';
+  }
+}
+
+export async function fetchSfuGlobalConfig({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && _sfuConfigMemCache && now - _sfuConfigFetchedAt < 30000) {
+    return _sfuConfigMemCache;
+  }
+  try {
+    const res = await rtdbFetchJson('config/sfu.json', { cache: 'no-store' });
+    if (res.ok) {
+      const val = await res.json().catch(() => null);
+      const cfg = {
+        enabled: !!(val && typeof val === 'object' && val.enabled !== false && sanitizeSfuWorkerUrl(val.workerUrl)),
+        rawEnabled: val && typeof val === 'object' ? val.enabled !== false : true,
+        workerUrl: sanitizeSfuWorkerUrl(val?.workerUrl || ''),
+        updatedAt: val?.updatedAt || null
+      };
+      _sfuConfigMemCache = cfg;
+      _sfuConfigFetchedAt = now;
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(SFU_CONFIG_CACHE_KEY, JSON.stringify(cfg));
+        }
+      } catch (e) {}
+      return cfg;
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(SFU_CONFIG_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    }
+  } catch (e) {}
+
+  return { enabled: false, rawEnabled: true, workerUrl: '', updatedAt: null };
+}
+
+export async function saveSfuGlobalConfig(user, { enabled = false, workerUrl = '' } = {}) {
+  if (!user || !user.uid) throw new Error('Autenticação obrigatória.');
+  const rawInput = String(workerUrl || '').trim();
+  const cleanUrl = sanitizeSfuWorkerUrl(rawInput);
+  if (rawInput && !cleanUrl) {
+    throw new Error('URL do Worker inválida. Use https://seu-worker.workers.dev');
+  }
+  const idToken = await user.getIdToken();
+  const payload = {
+    enabled: !!enabled,
+    workerUrl: cleanUrl,
+    updatedAt: Date.now(),
+    updatedBy: user.uid
+  };
+  const res = await rtdbFetchJson(
+    'config/sfu.json',
+    { method: 'PUT', body: JSON.stringify(payload) },
+    idToken
+  );
+  if (!res.ok) {
+    throw new Error(`Falha ao salvar configuração SFU no Firebase (HTTP ${res.status}). Verifique as regras do banco.`);
+  }
+  _sfuConfigMemCache = {
+    enabled: !!(payload.enabled && cleanUrl),
+    rawEnabled: payload.enabled,
+    workerUrl: cleanUrl,
+    updatedAt: payload.updatedAt
+  };
+  _sfuConfigFetchedAt = Date.now();
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SFU_CONFIG_CACHE_KEY, JSON.stringify(_sfuConfigMemCache));
+    }
+  } catch (e) {}
+  return _sfuConfigMemCache;
+}
+
+export async function probeSfuEndpoint(baseUrl, timeoutMs = 2800) {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return { ok: false, configured: false, endpoint: null };
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, timeoutMs) : null;
+  try {
+    const res = await fetch(`${clean}/status`, {
+      cache: 'no-store',
+      signal: ctrl?.signal
+    });
+    if (!res.ok) return { ok: false, configured: false, status: res.status, endpoint: clean };
+    const data = await res.json().catch(() => null);
+    return {
+      ok: !!data?.ok,
+      configured: !!data?.configured,
+      analyticsConfigured: !!data?.analyticsConfigured,
+      endpoint: clean
+    };
+  } catch (err) {
+    return { ok: false, configured: false, error: err?.message || 'network', endpoint: clean };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function resolveActiveSfuEndpoint() {
+  const isLocalFile = typeof window !== 'undefined' && window.location?.protocol === 'file:';
+  const [rtdbCfg, serverProbe] = await Promise.all([
+    fetchSfuGlobalConfig().catch(() => ({ enabled: false, rawEnabled: true, workerUrl: '' })),
+    !isLocalFile ? probeSfuEndpoint('/api/cloudflare/sfu', 1800) : Promise.resolve({ ok: false, configured: false })
+  ]);
+
+  if (rtdbCfg && rtdbCfg.rawEnabled === false) {
+    return { enabled: false, endpoint: null, source: 'disabled', workerUrl: rtdbCfg.workerUrl || '' };
+  }
+  if (serverProbe && serverProbe.ok && serverProbe.configured) {
+    return {
+      enabled: true,
+      endpoint: '/api/cloudflare/sfu',
+      source: 'server',
+      analyticsConfigured: !!serverProbe.analyticsConfigured,
+      workerUrl: rtdbCfg?.workerUrl || ''
+    };
+  }
+  if (rtdbCfg && rtdbCfg.enabled && rtdbCfg.workerUrl) {
+    const workerProbe = await probeSfuEndpoint(rtdbCfg.workerUrl, 2500);
+    if (workerProbe.ok && workerProbe.configured) {
+      return {
+        enabled: true,
+        endpoint: rtdbCfg.workerUrl,
+        source: 'worker',
+        analyticsConfigured: !!workerProbe.analyticsConfigured,
+        workerUrl: rtdbCfg.workerUrl
+      };
+    }
+  }
+  return {
+    enabled: false,
+    endpoint: null,
+    source: 'mesh-fallback',
+    workerUrl: rtdbCfg?.workerUrl || ''
+  };
+}
+
+export async function adminFetchCloudflareGraphqlUsage(user, workerUrlOverride = '') {
+  if (!user || !user.uid) return { ok: false, configured: false };
+  const idToken = await user.getIdToken();
+  const isLocalFile = typeof window !== 'undefined' && window.location?.protocol === 'file:';
+
+  if (!isLocalFile) {
+    try {
+      const serverRes = await fetch('/api/cloudflare/usage', {
+        headers: { Authorization: `Bearer ${idToken}` },
+        cache: 'no-store'
+      });
+      if (serverRes.ok) {
+        const data = await serverRes.json().catch(() => null);
+        if (data && data.configured) return { ...data, source: 'server' };
+      }
+    } catch (e) {}
+  }
+
+  let cleanWorker = sanitizeSfuWorkerUrl(workerUrlOverride);
+  if (!cleanWorker) {
+    const cfg = await fetchSfuGlobalConfig().catch(() => null);
+    cleanWorker = cfg?.workerUrl || '';
+  }
+  if (!cleanWorker) return { ok: false, configured: false };
+
+  try {
+    const workerRes = await fetch(`${cleanWorker}/usage`, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      cache: 'no-store'
+    });
+    const data = await workerRes.json().catch(() => null);
+    return { ...(data || {}), source: 'worker' };
+  } catch (e) {
+    return { ok: false, configured: false, error: e?.message || 'network' };
+  }
+}
+
 
 

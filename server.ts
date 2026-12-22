@@ -310,6 +310,205 @@ async function startServer() {
     return res.redirect(302, "https://github.com/Hardiscore/Sussuro/releases/latest");
   });
 
+  // ============================================================================
+  // CLOUDFLARE REALTIME SFU PROXY (SEGREDOS APENAS NO SERVIDOR)
+  // ============================================================================
+  const SAFE_CF_SESSION_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+  const CF_CALLS_BASE = "https://rtc.live.cloudflare.com/v1/apps";
+  const DEFAULT_FIREBASE_DB_URL = "https://sussurro-4ef44-default-rtdb.firebaseio.com";
+
+  function getCfCreds() {
+    const appId = String(process.env.CLOUDFLARE_SFU_APP_ID || "").trim();
+    const appSecret = String(process.env.CLOUDFLARE_SFU_APP_SECRET || "").trim();
+    return { appId, appSecret, configured: Boolean(appId && appSecret) };
+  }
+
+  async function forwardCfCalls(endpointPath: string, method: string, bodyObj?: any) {
+    const { appId, appSecret, configured } = getCfCreds();
+    if (!configured) {
+      return {
+        status: 503,
+        data: { error: "CF_NOT_CONFIGURED", message: "Cloudflare SFU não configurado neste servidor." }
+      };
+    }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${appSecret}`
+    };
+    const init: RequestInit = { method, headers };
+    if (bodyObj !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(bodyObj);
+    }
+    const upstream = await fetch(`${CF_CALLS_BASE}/${encodeURIComponent(appId)}/${endpointPath}`, init);
+    const txt = await upstream.text();
+    let parsed: any = {};
+    try {
+      parsed = txt ? JSON.parse(txt) : {};
+    } catch {
+      parsed = { raw: txt.slice(0, 500) };
+    }
+    return { status: upstream.status, data: parsed };
+  }
+
+  app.get("/api/cloudflare/sfu/status", (_req: Request, res: Response) => {
+    const { configured } = getCfCreds();
+    const analyticsConfigured = Boolean(
+      String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() &&
+      String(process.env.CLOUDFLARE_ANALYTICS_TOKEN || "").trim()
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, provider: "cloudflare-sfu", configured, analyticsConfigured });
+  });
+
+  app.post("/api/cloudflare/sfu/sessions/new", async (_req: Request, res: Response) => {
+    try {
+      const out = await forwardCfCalls("sessions/new", "POST");
+      return res.status(out.status).json(out.data);
+    } catch (err: any) {
+      return res.status(502).json({ error: "Falha ao criar sessão SFU.", detail: err?.message || "network" });
+    }
+  });
+
+  app.post("/api/cloudflare/sfu/sessions/:sessionId/tracks/new", async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || "").trim();
+    if (!SAFE_CF_SESSION_ID_RE.test(sessionId)) {
+      return res.status(400).json({ error: "sessionId inválido." });
+    }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    if (Array.isArray(body.tracks) && body.tracks.length > 64) {
+      return res.status(400).json({ error: "Limite de faixas por operação excedido." });
+    }
+    try {
+      const out = await forwardCfCalls(`sessions/${encodeURIComponent(sessionId)}/tracks/new`, "POST", body);
+      return res.status(out.status).json(out.data);
+    } catch (err: any) {
+      return res.status(502).json({ error: "Falha ao negociar faixas SFU.", detail: err?.message || "network" });
+    }
+  });
+
+  app.put("/api/cloudflare/sfu/sessions/:sessionId/renegotiate", async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || "").trim();
+    if (!SAFE_CF_SESSION_ID_RE.test(sessionId)) {
+      return res.status(400).json({ error: "sessionId inválido." });
+    }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    try {
+      const out = await forwardCfCalls(`sessions/${encodeURIComponent(sessionId)}/renegotiate`, "PUT", body);
+      return res.status(out.status).json(out.data);
+    } catch (err: any) {
+      return res.status(502).json({ error: "Falha ao renegociar sessão SFU.", detail: err?.message || "network" });
+    }
+  });
+
+  app.put("/api/cloudflare/sfu/sessions/:sessionId/tracks/close", async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || "").trim();
+    if (!SAFE_CF_SESSION_ID_RE.test(sessionId)) {
+      return res.status(400).json({ error: "sessionId inválido." });
+    }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    if (Array.isArray(body.tracks) && body.tracks.length > 64) {
+      return res.status(400).json({ error: "Limite de faixas excedido." });
+    }
+    try {
+      const out = await forwardCfCalls(`sessions/${encodeURIComponent(sessionId)}/tracks/close`, "PUT", body);
+      return res.status(out.status).json(out.data);
+    } catch (err: any) {
+      return res.status(502).json({ error: "Falha ao fechar faixas SFU.", detail: err?.message || "network" });
+    }
+  });
+
+  app.get("/api/cloudflare/usage", async (req: Request, res: Response) => {
+    try {
+      const authHdr = String(req.headers.authorization || "");
+      const match = authHdr.match(/^Bearer\s+([A-Za-z0-9._-]+)$/);
+      if (!match || !match[1]) {
+        return res.status(401).json({ ok: false, error: "Token Firebase ausente." });
+      }
+      const idToken = match[1];
+      const dbUrl = String(process.env.FIREBASE_DATABASE_URL || DEFAULT_FIREBASE_DB_URL).replace(/\/$/, "");
+      const adminCheck = await fetch(`${dbUrl}/admins.json?shallow=true&auth=${encodeURIComponent(idToken)}`);
+      if (!adminCheck.ok) {
+        return res.status(403).json({ ok: false, error: "Acesso restrito a administradores autenticados." });
+      }
+
+      const accountId = String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+      const apiToken = String(process.env.CLOUDFLARE_ANALYTICS_TOKEN || "").trim();
+      if (!accountId || !apiToken) {
+        return res.json({ ok: true, configured: false });
+      }
+
+      const now = new Date();
+      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0));
+      const query = `
+        query GetCallsMonthlyUsage($accountTag: String!, $start: Time!, $end: Time!) {
+          viewer {
+            accounts(filter: { accountTag: $accountTag }) {
+              callsUsageAdaptiveGroups(
+                limit: 1000
+                filter: { datetimeHour_geq: $start, datetimeHour_lt: $end }
+              ) {
+                sum { egressBytes ingressBytes }
+              }
+              callsTurnUsageAdaptiveGroups(
+                limit: 1000
+                filter: { datetimeHour_geq: $start, datetimeHour_lt: $end }
+              ) {
+                sum { egressBytes ingressBytes }
+              }
+            }
+          }
+        }
+      `;
+      const gqlRes = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          query,
+          variables: {
+            accountTag: accountId,
+            start: monthStart.toISOString(),
+            end: now.toISOString()
+          }
+        })
+      });
+      if (!gqlRes.ok) {
+        return res.json({ ok: true, configured: true, available: false, status: gqlRes.status });
+      }
+      const json: any = await gqlRes.json().catch(() => null);
+      const acc = json?.data?.viewer?.accounts?.[0];
+      if (!acc) {
+        return res.json({ ok: true, configured: true, available: false });
+      }
+      const sumGroup = (arr: any[]) =>
+        (Array.isArray(arr) ? arr : []).reduce(
+          (tot, item) => {
+            tot.egressBytes += Number(item?.sum?.egressBytes) || 0;
+            tot.ingressBytes += Number(item?.sum?.ingressBytes) || 0;
+            return tot;
+          },
+          { egressBytes: 0, ingressBytes: 0 }
+        );
+      const sfu = sumGroup(acc.callsUsageAdaptiveGroups);
+      const turn = sumGroup(acc.callsTurnUsageAdaptiveGroups);
+      return res.json({
+        ok: true,
+        configured: true,
+        available: true,
+        monthStartIso: monthStart.toISOString(),
+        sfuEgressBytes: sfu.egressBytes,
+        sfuIngressBytes: sfu.ingressBytes,
+        turnEgressBytes: turn.egressBytes,
+        turnIngressBytes: turn.ingressBytes,
+        totalEgressBytes: sfu.egressBytes + turn.egressBytes
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || "Erro ao consultar uso Cloudflare." });
+    }
+  });
+
   // 1. Entrar na sala de RPG
   app.post("/api/rooms/:roomId/join", (req: Request, res: Response) => {
     const { roomId } = req.params;
