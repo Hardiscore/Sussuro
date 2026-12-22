@@ -521,6 +521,8 @@ function createWindow() {
       const b = mainWindow.getBounds();
       userManualCompactWidth = b.width;
       userManualCompactHeight = b.height;
+    } else if (desktopWindowMode === 'call' && !mainWindow.isMaximized()) {
+      savedCallWindowBounds = mainWindow.getBounds();
     }
   });
 
@@ -1733,6 +1735,8 @@ ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
 // ==========================================
 // Handlers IPC para Controle de Janela
 // ==========================================
+const CALL_MIN_WIDTH = 220;
+const CALL_MIN_HEIGHT = 180;
 let desktopWindowMode = 'compact'; // 'compact' | 'large-modal' | 'call'
 let savedCallWindowBounds = null;
 let savedCallWindowMaximized = false;
@@ -1740,6 +1744,25 @@ let compactScreenKey = '';
 let userManualCompactWidth = null;
 let userManualCompactHeight = null;
 let isProgrammaticWindowResize = false;
+let isCallAlwaysOnTop = false;
+
+function applyCallAlwaysOnTop(enabled) {
+  isCallAlwaysOnTop = !!enabled;
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  try {
+    if (isCallAlwaysOnTop) {
+      mainWindow.setAlwaysOnTop(true, 'floating');
+    } else {
+      mainWindow.setAlwaysOnTop(false);
+    }
+  } catch (e) {
+    try { mainWindow.setAlwaysOnTop(isCallAlwaysOnTop); } catch (_) {}
+  }
+  try {
+    mainWindow.webContents.send('always-on-top-changed', { pinned: isCallAlwaysOnTop });
+  } catch (e) {}
+  return isCallAlwaysOnTop;
+}
 
 ipcMain.on('set-window-layout', (_event, payload = {}) => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1755,6 +1778,9 @@ ipcMain.on('set-window-layout', (_event, payload = {}) => {
       } else {
         savedCallWindowBounds = mainWindow.getBounds();
       }
+      if (isCallAlwaysOnTop) {
+        applyCallAlwaysOnTop(false);
+      }
     } else if (nextMode === 'compact' && mainWindow.isMaximized()) {
       mainWindow.unmaximize();
     }
@@ -1764,13 +1790,13 @@ ipcMain.on('set-window-layout', (_event, payload = {}) => {
     const wa = display?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
 
     if (nextMode === 'call') {
-      mainWindow.setMinimumSize(860, 580);
+      mainWindow.setMinimumSize(CALL_MIN_WIDTH, CALL_MIN_HEIGHT);
       mainWindow.setMaximizable(true);
       mainWindow.setResizable(true);
       if (prevMode !== 'call') {
         if (savedCallWindowBounds) {
-          const w = Math.max(860, Math.min(savedCallWindowBounds.width, wa.width));
-          const h = Math.max(580, Math.min(savedCallWindowBounds.height, wa.height));
+          const w = Math.max(CALL_MIN_WIDTH, Math.min(savedCallWindowBounds.width, wa.width));
+          const h = Math.max(CALL_MIN_HEIGHT, Math.min(savedCallWindowBounds.height, wa.height));
           const x = Math.max(wa.x, Math.min(savedCallWindowBounds.x, wa.x + wa.width - w));
           const y = Math.max(wa.y, Math.min(savedCallWindowBounds.y, wa.y + wa.height - h));
           mainWindow.setBounds({ x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) });
@@ -1876,6 +1902,15 @@ ipcMain.on('window-maximize', () => {
 
 ipcMain.on('window-close', () => {
   if (mainWindow) mainWindow.close();
+});
+
+ipcMain.handle('set-always-on-top', (_event, enabled) => {
+  const pinned = applyCallAlwaysOnTop(!!enabled);
+  return { pinned };
+});
+
+ipcMain.handle('get-always-on-top', () => {
+  return { pinned: !!(isCallAlwaysOnTop && mainWindow && !mainWindow.isDestroyed() && mainWindow.isAlwaysOnTop()) };
 });
 
 ipcMain.handle('sync-admin-devtools-access', async (_event, payload = {}) => {

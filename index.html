@@ -67,7 +67,7 @@
           <img class="welcome-logo" src="/pwa-512x512.png" alt="Sussurro RPG" width="112" height="112" loading="lazy" />
         </div>
         <div class="welcome-heading-group">
-          <span class="update-ready-tag">v2.0.4</span>
+          <span class="update-ready-tag">v2.1.0</span>
           <h1 class="welcome-title">Sussurros de uma mesa de RPG</h1>
           <p class="welcome-subtitle">Chamadas de voz e vídeo em baixa latência com ferramentas integradas para suas sessões.</p>
         </div>
@@ -188,7 +188,7 @@
             <div class="pwa-install-banner-info">
               <div class="pwa-install-icon">📲</div>
               <div>
-                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.0.4)</div>
+                <div class="pwa-install-title">Instalar Sussurro RPG como App (v2.1.0)</div>
                 <div class="pwa-install-sub">Roda em tela cheia, atualiza sozinho e mantém sua voz ativa em 2º plano. Se o Android exibir aviso do Play Protect, toque em <strong>"Instalar assim mesmo"</strong>.</div>
               </div>
             </div>
@@ -607,6 +607,20 @@
                   <span class="layout-item-sub">Quem fala ocupa 50%, demais dividem o restante</span>
                 </div>
               </button>
+              <button class="layout-dropdown-item" data-layout="vertical" type="button">
+                <span class="layout-item-icon">↕️</span>
+                <div class="layout-item-details">
+                  <span class="layout-item-title">Vertical (Em coluna)</span>
+                  <span class="layout-item-sub">Todas as câmeras uma em cima da outra</span>
+                </div>
+              </button>
+              <button class="layout-dropdown-item" data-layout="horizontal" type="button">
+                <span class="layout-item-icon">↔️</span>
+                <div class="layout-item-details">
+                  <span class="layout-item-title">Horizontal (Lado a lado)</span>
+                  <span class="layout-item-sub">Todas as câmeras lado a lado em uma linha</span>
+                </div>
+              </button>
             </div>
           </div>
 
@@ -630,8 +644,8 @@
             <span>Rolar D20</span>
           </button>
 
-          <button class="btn btn-secondary btn-icon-only" id="btn-call-settings" data-tooltip="Configurações" title="Configurações" type="button">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <button class="btn btn-secondary btn-icon-only btn-pin-window" id="btn-pin-window" aria-pressed="false" data-tooltip="Fixar sobre outros apps" title="Fixar sobre outros apps (Sempre visível)" type="button">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
           </button>
         </div>
 
@@ -663,6 +677,12 @@
                 </button>
                 <button type="button" class="mobile-layout-option" data-mobile-layout="destaque">
                   <span>⭐</span><span>Destaque</span>
+                </button>
+                <button type="button" class="mobile-layout-option" data-mobile-layout="vertical">
+                  <span>↕️</span><span>Vertical</span>
+                </button>
+                <button type="button" class="mobile-layout-option" data-mobile-layout="horizontal">
+                  <span>↔️</span><span>Horizontal</span>
                 </button>
               </div>
               <div id="mobile-fixed-slots-row" class="mobile-fixed-slots-row hidden">
@@ -1072,7 +1092,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.0.4</span>
+              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.1.0</span>
             </div>
           </div>
         </div>
@@ -1265,6 +1285,36 @@
                 </div>
                 <div class="layout-card-desc">
                   Quem está falando ativamente fica maior na tela (ocupando até 50% do espaço), e os outros aventureiros dividem os outros 50% menores.
+                </div>
+              </div>
+            </label>
+
+            <!-- Modo 4: Vertical (Em coluna) -->
+            <label class="layout-card-option" id="card-layout-vertical" style="cursor: pointer;">
+              <input type="radio" name="settings-grid-layout" value="vertical" style="accent-color: var(--accent-blurple);" />
+              <div class="layout-card-icon">↕️</div>
+              <div class="layout-card-info">
+                <div class="layout-card-title">
+                  <span>Vertical (Uma sobre a outra)</span>
+                  <span class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: var(--accent-cyan);">Coluna Única</span>
+                </div>
+                <div class="layout-card-desc">
+                  Alinha todas as câmeras verticalmente em uma única coluna. Ideal para deixar o Sussurro estreito ao lado da sua ficha de RPG.
+                </div>
+              </div>
+            </label>
+
+            <!-- Modo 5: Horizontal (Lado a lado) -->
+            <label class="layout-card-option" id="card-layout-horizontal" style="cursor: pointer;">
+              <input type="radio" name="settings-grid-layout" value="horizontal" style="accent-color: var(--accent-blurple);" />
+              <div class="layout-card-icon">↔️</div>
+              <div class="layout-card-info">
+                <div class="layout-card-title">
+                  <span>Horizontal (Lado a lado)</span>
+                  <span class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: var(--accent-cyan);">Linha Única</span>
+                </div>
+                <div class="layout-card-desc">
+                  Alinha todas as câmeras lado a lado em uma única faixa horizontal. Ideal para fixar no topo ou rodapé da tela.
                 </div>
               </div>
             </label>
@@ -1665,10 +1715,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.0.4</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.1.0</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v2.0.4</strong>
+                    Versão atual: <strong>v2.1.0</strong>
                   </div>
                 </div>
               </div>
@@ -1839,11 +1889,11 @@
           <div class="version-compare-card">
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Sua versão instalada:</span>
-              <span class="version-badge your-ver" id="mismatch-your-version">v2.0.4</span>
+              <span class="version-badge your-ver" id="mismatch-your-version">v2.1.0</span>
             </div>
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Versão requerida na chamada:</span>
-              <span class="version-badge room-ver" id="mismatch-room-version">v2.0.4</span>
+              <span class="version-badge room-ver" id="mismatch-room-version">v2.1.0</span>
             </div>
           </div>
           <p class="warning-help-text">
@@ -1913,7 +1963,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v2.0.4</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v2.1.0</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -1973,7 +2023,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.0.4</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.1.0</span>
         </div>
 
         <p class="update-ready-desc">
@@ -2060,6 +2110,29 @@
         <div id="invite-modal-friends-section" class="invite-modal-friends-section hidden">
           <div class="invite-modal-friends-title">Convidar Amigos Diretamente</div>
           <div id="invite-modal-friends-list" class="invite-modal-friends-list"></div>
+        </div>
+
+        <div id="invite-modal-ban-section" class="invite-modal-ban-section hidden">
+          <div class="invite-modal-ban-header">
+            <span class="invite-modal-ban-title">🚫 Bloquear Entrada na Sala</span>
+            <span class="invite-modal-ban-owner-tag">Somente Dono</span>
+          </div>
+          <p class="invite-modal-ban-hint">
+            Contas bloqueadas não conseguem entrar nesta sala permanente nem por convite ou amigo na sala.
+          </p>
+          <div class="invite-ban-input-row">
+            <input type="text" id="invite-ban-handle-input" placeholder="Digite @usuario da conta..." autocomplete="off" maxlength="40" />
+            <button type="button" id="btn-invite-ban-add" class="btn-invite-ban-add">Bloquear</button>
+          </div>
+          <div id="invite-ban-feedback" class="invite-ban-feedback hidden"></div>
+          <div id="invite-ban-online-wrap" class="invite-ban-online-wrap hidden">
+            <div class="invite-ban-sublabel">Contas na sala agora</div>
+            <div id="invite-ban-online-list" class="invite-ban-chip-list"></div>
+          </div>
+          <div class="invite-ban-list-wrap">
+            <div class="invite-ban-sublabel">Bloqueados (<span id="invite-ban-count">0</span>)</div>
+            <div id="invite-ban-list" class="invite-ban-list"></div>
+          </div>
         </div>
       </div>
 

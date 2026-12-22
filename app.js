@@ -58,6 +58,8 @@ import {
   adminDeleteUserAccount,
   adminDeleteRoom,
   updatePermanentRoomModerators,
+  updatePermanentRoomBlockedUser,
+  checkPermanentRoomBlockForUser,
   sendRoomKickToRtdb,
   subscribeRoomModeration,
   checkActiveKickInRoom,
@@ -544,9 +546,15 @@ const StorageService = {
       const remoteOwnedRaw = (remoteData && Array.isArray(remoteData.ownedPermanentRooms)) ? remoteData.ownedPermanentRooms : [];
 
       const savedById = new Map();
+      let strippedTempRooms = false;
       for (const r of remoteSavedRaw) {
         const norm = this._normalizeRoomEntry(r);
-        if (norm) savedById.set(norm.id, norm);
+        if (!norm) continue;
+        if (norm.isPermanent === true) {
+          savedById.set(norm.id, norm);
+        } else {
+          strippedTempRooms = true;
+        }
       }
       const nextSaved = [...savedById.values()].slice(0, 25);
       safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.SAVED_ROOMS), JSON.stringify(nextSaved));
@@ -566,6 +574,10 @@ const StorageService = {
       }
       const nextOwned = [...ownedById.values()].slice(0, MAX_PERMANENT_ROOMS);
       safeStorage.setItem(this.getScopedKey(STORAGE_KEYS.OWNED_PERMANENT_ROOMS), JSON.stringify(nextOwned));
+
+      if (strippedTempRooms && this._activeUser) {
+        this.syncRoomsToRemoteAccount();
+      }
     } catch (e) {}
   },
 
@@ -578,7 +590,7 @@ const StorageService = {
         if (Array.isArray(parsed)) {
           return parsed
             .map(r => this._normalizeRoomEntry(r))
-            .filter(Boolean);
+            .filter(r => r && r.isPermanent === true);
         }
       }
     } catch (e) {}
@@ -594,13 +606,23 @@ const StorageService = {
       const prevIndex = rooms.findIndex(r => r.id === roomId);
       const prev = prevIndex >= 0 ? rooms[prevIndex] : {};
       const opts = typeof roomIdOrObj === 'object' && roomIdOrObj !== null ? { ...roomIdOrObj, ...extra } : extra;
+      const isPerm = typeof opts.isPermanent === 'boolean' ? opts.isPermanent : !!prev.isPermanent;
+
+      // Salas temporárias nunca ficam gravadas no histórico do usuário
+      if (!isPerm) {
+        if (prevIndex >= 0) {
+          this.deleteRoom(roomId, { skipRemoteSync: !!opts.skipRemoteSync });
+        }
+        return;
+      }
+
       const now = Date.now();
       const fallbackName = roomId.replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
       const nextEntry = {
         id: roomId,
         name: (opts.name && String(opts.name).trim()) || prev.name || fallbackName,
         isPrivate: typeof opts.isPrivate === 'boolean' ? opts.isPrivate : !!prev.isPrivate,
-        isPermanent: typeof opts.isPermanent === 'boolean' ? opts.isPermanent : !!prev.isPermanent,
+        isPermanent: true,
         ownerClientId: opts.ownerClientId || prev.ownerClientId || null,
         createdAt: prev.createdAt || opts.createdAt || now,
         lastJoinedAt: now
@@ -687,7 +709,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '2.0.4';
+export const APP_VERSION = '2.1.0';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -782,6 +804,7 @@ const state = {
   wasMicMutedBeforeDeafen: false,
   isVideoOff: false,
   isInCall: false,
+  isWindowPinned: false,
   // Modo observador: assiste/ouve sem aparecer no grid nem falar com os jogadores
   isObserver: false,
   // Modo admin isolado: monitora sala oculto, sem falar com jogadores nem observadores
@@ -862,6 +885,7 @@ const state = {
   adminSource: null,
   currentRoomMeta: null,
   currentRoomModerators: {},
+  currentRoomBlockedUsers: {},
   isCurrentRoomOwner: false,
   isCurrentRoomModerator: false
 };
@@ -1489,6 +1513,13 @@ function setupElectronTitlebar() {
           }, 20 * 60 * 1000);
         }
       }).catch(() => {});
+    }
+
+    if (typeof window.electronAPI.onAlwaysOnTopChanged === 'function') {
+      window.electronAPI.onAlwaysOnTopChanged((data) => {
+        state.isWindowPinned = !!(data && data.pinned);
+        updatePinWindowButtonUI();
+      });
     }
 
     if (typeof window.electronAPI.setWindowLayout === 'function') {
@@ -3175,6 +3206,8 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
             let peerList = [];
             let versions = [];
             let anyPrivatePeer = false;
+            let hasLiveAdminMonitor = false;
+            let hadOnlyStalePeers = false;
 
             if (pRes && pRes.ok) {
               const pDateHdr = pRes.headers.get('date');
@@ -3184,8 +3217,9 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
               let peersData = null;
               try { peersData = pRaw ? JSON.parse(pRaw) : null; } catch (e) {}
               if (peersData && typeof peersData === 'object') {
+                const rawKeys = Object.keys(peersData);
                 const checkNow = Date.now();
-                const peerIds = Object.keys(peersData).filter(pid => {
+                const peerIds = rawKeys.filter(pid => {
                   const p = peersData[pid];
                   if (!p) return false;
                   if (typeof p.hb === 'number' && typeof p.serverUpdatedAt === 'number' && Number.isFinite(serverNow)) {
@@ -3195,6 +3229,8 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
                   }
                   return true;
                 });
+                hadOnlyStalePeers = rawKeys.length > 0 && peerIds.length === 0;
+                hasLiveAdminMonitor = peerIds.some(pid => !!peersData[pid]?.adminMonitor);
                 anyPrivatePeer = peerIds.some(pid => !peersData[pid]?.adminMonitor && peersData[pid]?.roomPrivate === true);
                 observerCount = peerIds.filter(pid => peersData[pid]?.observer && !peersData[pid]?.adminMonitor).length;
                 playerIds = peerIds.filter(pid => !peersData[pid]?.observer && !peersData[pid]?.adminMonitor);
@@ -3214,8 +3250,18 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
               }
             }
 
-            if (!metaPermanent && peerList.length === 0 && observerCount === 0) {
-              emptyTempRoomCache.set(roomId, { emptyAt: Date.now() });
+            if (!metaPermanent && peerList.length === 0 && observerCount === 0 && !hasLiveAdminMonitor) {
+              const nowTs = Date.now();
+              const prevEmpty = emptyTempRoomCache.get(roomId);
+              const emptyAt = prevEmpty?.emptyAt || nowTs;
+              emptyTempRoomCache.set(roomId, { emptyAt });
+              const metaTs = Math.max(Number(metaData?.updatedAt || 0), Number(metaData?.createdAt || 0));
+              const isAgedEmpty = (metaTs > 0 && (nowTs - metaTs > 15000)) || (nowTs - emptyAt > 10000) || hadOnlyStalePeers;
+              if (isAgedEmpty) {
+                fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}.json`, { method: 'DELETE' }).catch(() => {});
+                emptyTempRoomCache.delete(roomId);
+                roomMetaCache.delete(roomId);
+              }
             } else {
               emptyTempRoomCache.delete(roomId);
             }
@@ -3425,12 +3471,13 @@ function renderUnifiedRoomsList() {
     });
   }
 
-  // 2. Salas salvas do usuário (inclui privadas do próprio usuário e históricas)
+  // 2. Salas permanentes salvas do usuário (inclui privadas permanentes que a pessoa entrou)
   for (const saved of savedRooms) {
     if (!saved || !saved.id) continue;
     const live = firebaseRoomsById.get(saved.id);
     const existing = unifiedMap.get(saved.id);
     const isPerm = live ? !!live.isPermanent : !!saved.isPermanent;
+    if (!isPerm) continue;
     const isPriv = live ? !!live.isPrivate : !!saved.isPrivate;
     const ownerClientId = (live && live.ownerClientId) || saved.ownerClientId || existing?.ownerClientId || null;
     const ownerUid = (live && live.ownerUid) || saved.ownerUid || existing?.ownerUid || null;
@@ -3449,7 +3496,7 @@ function renderUnifiedRoomsList() {
     unifiedMap.set(saved.id, {
       id: saved.id,
       name: displayName,
-      isPermanent: isPerm,
+      isPermanent: true,
       isPrivate: isPriv,
       isSaved: true,
       peerCount,
@@ -3495,7 +3542,7 @@ function renderUnifiedRoomsList() {
     }
   }
 
-  const rooms = [...unifiedMap.values()];
+  const rooms = [...unifiedMap.values()].filter(r => r.isPermanent || (r.peerCount || 0) > 0 || (r.observerCount || 0) > 0);
   rooms.sort((a, b) => {
     const aHasFriends = a.friendNames.length > 0 ? 1 : 0;
     const bHasFriends = b.friendNames.length > 0 ? 1 : 0;
@@ -4201,10 +4248,15 @@ function renderInviteModalFriends() {
     return;
   }
 
+  const blockedMap = (state.currentRoomMeta?.isPermanent === true && state.currentRoomBlockedUsers && typeof state.currentRoomBlockedUsers === 'object')
+    ? state.currentRoomBlockedUsers
+    : {};
+
   listEl.innerHTML = state.friends.map((friend) => {
     const pres = getFriendPresenceUi(friend);
     const displayName = friend.nickname || friend.username || 'Amigo';
     const handle = friend.username || friend.handle || '';
+    const isBlockedInRoom = !!blockedMap[friend.uid];
     return `
       <div class="friend-row-card" style="padding: 6px 9px;">
         <div class="friend-row-main">
@@ -4214,7 +4266,9 @@ function renderInviteModalFriends() {
             <div class="friend-row-sub">${handle ? `@${escapeHtml(handle)} · ` : ''}${escapeHtml(pres.label)}</div>
           </div>
         </div>
-        <button type="button" class="btn-friend-action is-primary btn-modal-invite-friend" data-uid="${escapeHtml(friend.uid)}">Convidar</button>
+        ${isBlockedInRoom
+          ? '<span class="friend-row-handle" style="color:#fca5a5;">Bloqueado</span>'
+          : `<button type="button" class="btn-friend-action is-primary btn-modal-invite-friend" data-uid="${escapeHtml(friend.uid)}">Convidar</button>`}
       </div>
     `;
   }).join('');
@@ -5208,24 +5262,41 @@ async function startCall(roomId, options = {}) {
   const normalizedRoomId = normalizeRoomIdForSignaling(roomId);
   if (!normalizedRoomId) return;
 
-  // Bloqueia entrada temporária se o participante tiver sido expulso recentemente (dono permanente e admin têm proteção)
+  // Bloqueia entrada definitiva em sala permanente ou expulsão temporária (dono permanente e admin têm proteção)
   const myClientOwnerId = StorageService.getClientOwnerId();
-  const kickStatus = await checkActiveKickInRoom(normalizedRoomId, {
-    accountUid: state.authUser?.uid || null,
-    clientOwnerId: myClientOwnerId,
-    isOwner: false,
-    isAdmin: !!state.isAdmin
-  }).catch(() => ({ blocked: false }));
+  const [kickStatus, permanentBlockStatus] = await Promise.all([
+    checkActiveKickInRoom(normalizedRoomId, {
+      accountUid: state.authUser?.uid || null,
+      clientOwnerId: myClientOwnerId,
+      isOwner: false,
+      isAdmin: !!state.isAdmin
+    }).catch(() => ({ blocked: false })),
+    checkPermanentRoomBlockForUser(normalizedRoomId, {
+      accountUid: state.authUser?.uid || null,
+      clientOwnerId: myClientOwnerId,
+      isAdmin: !!state.isAdmin
+    }).catch(() => ({ blocked: false, meta: null }))
+  ]);
   if (checkSeq !== startCallCheckSeq) return;
+
+  if (permanentBlockStatus?.blocked) {
+    StorageService.deleteRoom(normalizedRoomId);
+    if (normalizedRoomId !== roomId) StorageService.deleteRoom(roomId);
+    showLayoutNotification('🚫 Você foi bloqueado pelo dono desta sala permanente e não pode entrar (nem por convite ou amigo).', 7000);
+    return;
+  }
+
   if (kickStatus?.blocked) {
-    let amPermanentOwner = false;
-    try {
-      const metaRes = await fetch(`${getFirebaseDbUrl()}/rooms/${encodeURIComponent(normalizedRoomId)}/meta.json`, { cache: 'no-store' });
-      if (metaRes.ok) {
-        const metaVal = await metaRes.json().catch(() => null);
-        amPermanentOwner = isPermanentRoomOwner(metaVal);
-      }
-    } catch (e) {}
+    let amPermanentOwner = isPermanentRoomOwner(permanentBlockStatus?.meta);
+    if (!amPermanentOwner && !permanentBlockStatus?.meta) {
+      try {
+        const metaRes = await fetch(`${getFirebaseDbUrl()}/rooms/${encodeURIComponent(normalizedRoomId)}/meta.json`, { cache: 'no-store' });
+        if (metaRes.ok) {
+          const metaVal = await metaRes.json().catch(() => null);
+          amPermanentOwner = isPermanentRoomOwner(metaVal);
+        }
+      } catch (e) {}
+    }
     if (checkSeq !== startCallCheckSeq) return;
     if (!amPermanentOwner || kickStatus.kick?.kickedByRole === 'admin') {
       if (!amPermanentOwner) {
@@ -5259,6 +5330,7 @@ async function startCall(roomId, options = {}) {
   seenCallTakeoverKeys.clear();
   state.currentRoomMeta = null;
   state.currentRoomModerators = {};
+  state.currentRoomBlockedUsers = {};
   state.isCurrentRoomOwner = false;
   state.isCurrentRoomModerator = false;
 
@@ -5273,19 +5345,19 @@ async function startCall(roomId, options = {}) {
   applyObserverModeUi();
   updateCallPrivateBadge(state.currentRoomIsPrivate);
 
-  // Toda sala em que a pessoa entrar vai para a lista de Salas Salvas (exceto monitoramento admin)
+  // Salva apenas salas PERMANENTES no histórico do usuário (salas temporárias nunca ficam gravadas)
   const liveInfo = firebaseRoomsById.get(roomId);
   const resolvedIsPermanent = typeof options.isPermanent === 'boolean'
     ? options.isPermanent
-    : !!(liveInfo && liveInfo.isPermanent);
-  const resolvedName = options.roomName || (liveInfo && liveInfo.name) || undefined;
-  const resolvedOwner = options.ownerClientId || (liveInfo && liveInfo.ownerClientId) || undefined;
+    : !!(permanentBlockStatus?.meta?.isPermanent || (liveInfo && liveInfo.isPermanent));
+  const resolvedName = options.roomName || permanentBlockStatus?.meta?.name || (liveInfo && liveInfo.name) || undefined;
+  const resolvedOwner = options.ownerClientId || permanentBlockStatus?.meta?.ownerClientId || (liveInfo && liveInfo.ownerClientId) || undefined;
 
-  if (!state.isAdminMonitor) {
+  if (!state.isAdminMonitor && resolvedIsPermanent) {
     StorageService.saveRoom(roomId, {
       name: resolvedName,
       isPrivate: !!state.currentRoomIsPrivate,
-      isPermanent: resolvedIsPermanent,
+      isPermanent: true,
       ownerClientId: resolvedOwner
     });
   }
@@ -5426,12 +5498,16 @@ async function startCall(roomId, options = {}) {
       if (!metaVal || typeof metaVal !== 'object') return;
       handleRoomMetaSnapshot(roomId, metaVal);
       if (!state.isAdminMonitor) {
-        StorageService.saveRoom(roomId, {
-          name: metaVal.name || undefined,
-          isPrivate: typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!state.currentRoomIsPrivate,
-          isPermanent: !!metaVal.isPermanent,
-          ownerClientId: metaVal.ownerClientId || undefined
-        });
+        if (metaVal.isPermanent === true) {
+          StorageService.saveRoom(roomId, {
+            name: metaVal.name || undefined,
+            isPrivate: typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!state.currentRoomIsPrivate,
+            isPermanent: true,
+            ownerClientId: metaVal.ownerClientId || undefined
+          });
+        } else {
+          StorageService.deleteRoom(roomId);
+        }
       }
     },
 
@@ -5753,6 +5829,9 @@ function leaveCall(options = {}) {
   }
 
   state.isInCall = false;
+  if (state.isWindowPinned || activeCallPipWindow) {
+    setCallWindowPinned(false, { silent: true }).catch(() => {});
+  }
   if (window.electronAPI && typeof window.electronAPI.clearPresenceOverlay === 'function') {
     window.electronAPI.clearPresenceOverlay();
   }
@@ -5827,6 +5906,7 @@ function leaveCall(options = {}) {
   cleanupRoomModerationSubscription();
   state.currentRoomMeta = null;
   state.currentRoomModerators = {};
+  state.currentRoomBlockedUsers = {};
   state.isCurrentRoomOwner = false;
   state.isCurrentRoomModerator = false;
 
@@ -7572,8 +7652,14 @@ function updatePeerMetadata(peerId, peerInfo) {
  *  9, 10, 11, 12 -> 4 cols x 3 lins
  *  13, 14, 15 -> 5 cols x 3 lins
  */
-function computeGridLayout(n) {
+function computeGridLayout(n, layoutMode = state.currentLayout) {
   const count = Math.max(1, Math.min(15, n || 1));
+  if (layoutMode === 'vertical') {
+    return { cols: 1, rows: count };
+  }
+  if (layoutMode === 'horizontal') {
+    return { cols: count, rows: 1 };
+  }
   let cols, rows;
 
   if (count === 1) {
@@ -7622,7 +7708,7 @@ function updateParticipantCount() {
   updateScreenShareStageLayout();
 
   // Atribui variáveis CSS --grid-cols e --grid-rows para o CSS calcular perfeitamente
-  const { cols, rows } = computeGridLayout(totalForLayout);
+  const { cols, rows } = computeGridLayout(totalForLayout, state.currentLayout);
   grid.style.setProperty('--grid-cols', cols);
   grid.style.setProperty('--grid-rows', rows);
 
@@ -7727,7 +7813,7 @@ function handleGmUnmuteReceived(gmName) {
 // GESTÃO DOS MODOS DE EXIBIÇÃO DE VÍDEO (Layout Grid: Móvel, Fixo, Destaque)
 // ============================================================================
 function applyGridLayout(layoutMode, notifyUser = false) {
-  const allowed = ['movel', 'fixo', 'destaque'];
+  const allowed = ['movel', 'fixo', 'destaque', 'vertical', 'horizontal'];
   if (!allowed.includes(layoutMode)) layoutMode = 'movel';
 
   state.currentLayout = layoutMode;
@@ -7737,7 +7823,7 @@ function applyGridLayout(layoutMode, notifyUser = false) {
   if (!grid) return;
 
   // Atualiza classes no elemento do grid
-  grid.classList.remove('layout-movel', 'layout-fixo', 'layout-destaque');
+  grid.classList.remove('layout-movel', 'layout-fixo', 'layout-destaque', 'layout-vertical', 'layout-horizontal');
   grid.classList.add(`layout-${layoutMode}`);
 
   // Atualiza botão do cabeçalho
@@ -7746,7 +7832,9 @@ function applyGridLayout(layoutMode, notifyUser = false) {
   const layoutLabels = {
     movel: { icon: '🔀', text: 'Adaptável' },
     fixo: { icon: '🏛️', text: 'Fixo' },
-    destaque: { icon: '⭐', text: 'Destaque' }
+    destaque: { icon: '⭐', text: 'Destaque' },
+    vertical: { icon: '↕️', text: 'Vertical' },
+    horizontal: { icon: '↔️', text: 'Horizontal' }
   };
 
   if (iconSpan) iconSpan.textContent = layoutLabels[layoutMode].icon;
@@ -8067,7 +8155,7 @@ function updateNoiseGateIndicator(isPassingVoice, currentAvg, threshold) {
 }
 
 function cycleGridLayout() {
-  const modes = ['movel', 'fixo', 'destaque'];
+  const modes = ['movel', 'fixo', 'destaque', 'vertical', 'horizontal'];
   const currentIndex = modes.indexOf(state.currentLayout);
   const nextIndex = (currentIndex + 1) % modes.length;
   applyGridLayout(modes[nextIndex], true);
@@ -9005,6 +9093,141 @@ function finishHotkeyRecording(newKey) {
   }
 }
 
+let activeCallPipWindow = null;
+let pipOriginalParent = null;
+
+function updatePinWindowButtonUI() {
+  const btnPin = document.getElementById('btn-pin-window');
+  if (!btnPin) return;
+  const pinned = !!state.isWindowPinned;
+  btnPin.classList.toggle('is-pinned', pinned);
+  btnPin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+  const label = pinned ? 'Desafixar janela (voltar ao normal)' : 'Fixar sobre outros apps';
+  btnPin.setAttribute('data-tooltip', label);
+  btnPin.setAttribute('title', label);
+}
+
+function restoreCallGridFromPip() {
+  const grid = document.getElementById('video-grid');
+  const host = pipOriginalParent || document.querySelector('#call-screen .video-grid-container');
+  if (grid && host && grid.parentNode !== host) {
+    host.innerHTML = '';
+    host.appendChild(grid);
+  } else if (host) {
+    const notice = host.querySelector('.pip-active-placeholder');
+    if (notice) notice.remove();
+  }
+  pipOriginalParent = null;
+  if (activeCallPipWindow) {
+    const w = activeCallPipWindow;
+    activeCallPipWindow = null;
+    try { if (!w.closed) w.close(); } catch (e) {}
+  }
+}
+
+async function setCallWindowPinned(nextPinned, options = {}) {
+  const target = !!nextPinned;
+  const silent = !!options.silent;
+
+  if (window.electronAPI && typeof window.electronAPI.setAlwaysOnTop === 'function') {
+    try {
+      const res = await window.electronAPI.setAlwaysOnTop(target);
+      state.isWindowPinned = !!(res && res.pinned);
+      updatePinWindowButtonUI();
+      if (!silent) {
+        showLayoutNotification(state.isWindowPinned
+          ? '📌 Sussurro fixado acima de outros apps! Você pode diminuir a janela para acompanhar sua ficha.'
+          : '📌 Janela desafixada.');
+      }
+    } catch (err) {
+      console.warn('[WindowPin] Erro ao alternar fixação:', err);
+    }
+    return;
+  }
+
+  if ('documentPictureInPicture' in window && window.documentPictureInPicture) {
+    if (!target) {
+      restoreCallGridFromPip();
+      state.isWindowPinned = false;
+      updatePinWindowButtonUI();
+      if (!silent) showLayoutNotification('📌 Janela flutuante fechada.');
+      return;
+    }
+
+    const grid = document.getElementById('video-grid');
+    const container = grid?.parentElement;
+    if (!grid || !container) return;
+
+    try {
+      const isHorizontal = state.currentLayout === 'horizontal';
+      const pipWin = await window.documentPictureInPicture.requestWindow({
+        width: isHorizontal ? 680 : 310,
+        height: isHorizontal ? 210 : 520
+      });
+      activeCallPipWindow = pipWin;
+      pipOriginalParent = container;
+
+      [...document.styleSheets].forEach((sheet) => {
+        try {
+          if (sheet.href) {
+            const link = pipWin.document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = sheet.href;
+            pipWin.document.head.appendChild(link);
+          } else if (sheet.cssRules) {
+            const style = pipWin.document.createElement('style');
+            style.textContent = [...sheet.cssRules].map((r) => r.cssText).join('\n');
+            pipWin.document.head.appendChild(style);
+          }
+        } catch (e) {}
+      });
+
+      const pipBodyStyle = pipWin.document.createElement('style');
+      pipBodyStyle.textContent = `
+        html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0d0f14; overflow: hidden; display: flex; flex-direction: column; }
+        #video-grid { width: 100%; height: 100%; padding: 6px; box-sizing: border-box; }
+      `;
+      pipWin.document.head.appendChild(pipBodyStyle);
+      pipWin.document.title = 'Sussurro RPG — Câmeras Fixadas';
+
+      const placeholder = document.createElement('div');
+      placeholder.className = 'pip-active-placeholder';
+      placeholder.innerHTML = '<span>📌 Câmeras fixadas na janela flutuante</span><button type="button" class="btn btn-secondary">Trazer de volta</button>';
+      placeholder.querySelector('button').onclick = () => setCallWindowPinned(false);
+      container.appendChild(placeholder);
+
+      pipWin.document.body.appendChild(grid);
+      pipWin.addEventListener('pagehide', () => {
+        if (activeCallPipWindow === pipWin) {
+          activeCallPipWindow = null;
+          restoreCallGridFromPip();
+          state.isWindowPinned = false;
+          updatePinWindowButtonUI();
+        }
+      }, { once: true });
+
+      state.isWindowPinned = true;
+      updatePinWindowButtonUI();
+      if (!silent) {
+        showLayoutNotification('📌 Câmeras fixadas na janela flutuante sobre sua ficha!');
+      }
+    } catch (err) {
+      console.warn('[WindowPin] Erro ao abrir Picture-in-Picture:', err);
+      restoreCallGridFromPip();
+      state.isWindowPinned = false;
+      updatePinWindowButtonUI();
+      if (!silent) {
+        showLayoutNotification('📌 Não foi possível abrir a janela flutuante neste navegador.');
+      }
+    }
+    return;
+  }
+
+  if (!silent) {
+    showLayoutNotification('📌 Fixar sobre outros apps é nativo no app Desktop do Sussurro (Windows) ou Chrome/Edge.');
+  }
+}
+
 // ============================================================================
 // SELETOR DE LAYOUT NO CABEÇALHO DA CHAMADA
 // ============================================================================
@@ -9366,11 +9589,17 @@ function setupCallControls() {
   }
   setupRoomInviteModal();
 
-  // Atalhos para abrir modal de configurações direcionado para cada aba
+  // Atalhos para abrir modal de configurações e botão Fixar por cima no canto direito
   const btnOpenSettings = document.getElementById('btn-open-settings');
   if (btnOpenSettings) btnOpenSettings.onclick = () => openSettingsModal('tab-devices');
-  const btnCallSettings = document.getElementById('btn-call-settings');
-  if (btnCallSettings) btnCallSettings.onclick = () => openSettingsModal('tab-layout');
+  const btnPinWindow = document.getElementById('btn-pin-window');
+  if (btnPinWindow) {
+    updatePinWindowButtonUI();
+    btnPinWindow.onclick = (e) => {
+      e.stopPropagation();
+      setCallWindowPinned(!state.isWindowPinned);
+    };
+  }
   const btnControlSettings = document.getElementById('btn-control-settings');
   if (btnControlSettings) btnControlSettings.onclick = () => openSettingsModal('tab-devices');
 
@@ -12067,6 +12296,165 @@ function resetRoomInviteCopyBadges() {
   }
 }
 
+function setInviteBanFeedback(msg = '', isError = false) {
+  const el = document.getElementById('invite-ban-feedback');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle('hidden', !msg);
+  el.classList.toggle('is-error', !!isError);
+}
+
+async function blockAccountInCurrentPermanentRoom(targetUser) {
+  if (!state.currentRoomId || !state.authUser?.uid || !isPermanentRoomOwner(state.currentRoomMeta)) {
+    setInviteBanFeedback('Apenas o dono da sala permanente pode bloquear contas.', true);
+    return false;
+  }
+  if (!targetUser || !targetUser.uid) {
+    setInviteBanFeedback('Conta não encontrada.', true);
+    return false;
+  }
+  if (targetUser.uid === state.authUser.uid) {
+    setInviteBanFeedback('Você não pode bloquear sua própria conta.', true);
+    return false;
+  }
+
+  const displayName = targetUser.name || targetUser.nickname || targetUser.username || targetUser.handle || 'Aventureiro';
+  try {
+    await updatePermanentRoomBlockedUser(state.currentRoomId, state.authUser, targetUser.uid, {
+      username: targetUser.username || targetUser.handle || null,
+      handle: targetUser.handle || null,
+      name: displayName
+    });
+
+    // Se o usuário bloqueado estiver na sala agora, expulsa imediatamente
+    if (state.webrtc?.peers) {
+      for (const [peerId, peerObj] of state.webrtc.peers.entries()) {
+        const info = peerObj?.peerInfo;
+        if (info?.accountUid === targetUser.uid) {
+          await kickPeerFromCurrentRoom(peerId, info, info.name || displayName);
+        }
+      }
+    }
+
+    setInviteBanFeedback(`🚫 ${displayName} foi bloqueado(a) desta sala permanente.`);
+    showLayoutNotification(`🚫 ${displayName} bloqueado(a) desta sala permanente.`);
+    renderInviteModalFriends();
+    renderInviteModalBanSection();
+    return true;
+  } catch (err) {
+    setInviteBanFeedback(err?.message || 'Erro ao bloquear conta.', true);
+    return false;
+  }
+}
+
+async function unblockAccountInCurrentPermanentRoom(targetUid, displayLabel = 'Conta') {
+  if (!state.currentRoomId || !state.authUser?.uid || !isPermanentRoomOwner(state.currentRoomMeta) || !targetUid) return false;
+  try {
+    await updatePermanentRoomBlockedUser(state.currentRoomId, state.authUser, targetUid, null);
+    setInviteBanFeedback(`✅ ${displayLabel} desbloqueado(a) e liberado(a) para entrar novamente.`);
+    showLayoutNotification(`✅ ${displayLabel} foi desbloqueado(a) da sala.`);
+    renderInviteModalFriends();
+    renderInviteModalBanSection();
+    return true;
+  } catch (err) {
+    setInviteBanFeedback(err?.message || 'Erro ao desbloquear conta.', true);
+    return false;
+  }
+}
+
+function renderInviteModalBanSection() {
+  const sec = document.getElementById('invite-modal-ban-section');
+  const onlineWrap = document.getElementById('invite-ban-online-wrap');
+  const onlineList = document.getElementById('invite-ban-online-list');
+  const banList = document.getElementById('invite-ban-list');
+  const banCount = document.getElementById('invite-ban-count');
+  if (!sec) return;
+
+  const canManage = !!(
+    state.isInCall &&
+    state.authUser?.uid &&
+    state.currentRoomMeta?.isPermanent === true &&
+    isPermanentRoomOwner(state.currentRoomMeta)
+  );
+  sec.classList.toggle('hidden', !canManage);
+  if (!canManage) return;
+
+  const blockedMap = (state.currentRoomBlockedUsers && typeof state.currentRoomBlockedUsers === 'object')
+    ? state.currentRoomBlockedUsers
+    : {};
+
+  // Participantes com conta atualmente na chamada (rápido 1-clique para bloquear)
+  if (onlineWrap && onlineList) {
+    const onlineAccountPeers = [];
+    const seenUids = new Set();
+    if (state.webrtc?.peers) {
+      for (const [, peerObj] of state.webrtc.peers.entries()) {
+        const info = peerObj?.peerInfo;
+        const uid = info?.accountUid;
+        if (!uid || uid === state.authUser.uid || seenUids.has(uid) || blockedMap[uid]) continue;
+        if (info.adminMonitor || info.isAdmin) continue;
+        seenUids.add(uid);
+        onlineAccountPeers.push({
+          uid,
+          name: info.name || info.accountUsername || 'Participante',
+          username: info.accountUsername || info.accountHandle || null,
+          handle: info.accountHandle || null
+        });
+      }
+    }
+    onlineWrap.classList.toggle('hidden', onlineAccountPeers.length === 0);
+    onlineList.innerHTML = onlineAccountPeers.map((p) => {
+      const label = p.handle ? `${p.name} (@${p.handle})` : p.name;
+      return `<button type="button" class="btn-invite-ban-online-chip" data-ban-online-uid="${escapeHtml(p.uid)}" title="Bloquear e expulsar da sala">🚫 ${escapeHtml(label)}</button>`;
+    }).join('');
+    onlineList.querySelectorAll('.btn-invite-ban-online-chip').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const uid = btn.getAttribute('data-ban-online-uid');
+        const target = onlineAccountPeers.find(p => p.uid === uid);
+        if (!target) return;
+        btn.disabled = true;
+        await blockAccountInCurrentPermanentRoom(target);
+      });
+    });
+  }
+
+  // Lista de contas já bloqueadas
+  const entries = Object.values(blockedMap).filter(Boolean).sort((a, b) => (b.blockedAt || 0) - (a.blockedAt || 0));
+  if (banCount) banCount.textContent = String(entries.length);
+  if (!banList) return;
+
+  if (entries.length === 0) {
+    banList.innerHTML = '<div class="invite-ban-empty">Nenhuma conta bloqueada nesta sala.</div>';
+    return;
+  }
+
+  banList.innerHTML = entries.map((entry) => {
+    const label = entry.name || entry.username || entry.handle || 'Conta';
+    const handle = entry.username || entry.handle || '';
+    return `
+      <div class="friend-row-card" style="padding: 6px 9px;">
+        <div class="friend-row-main">
+          <div class="friend-row-text">
+            <div class="friend-row-name">${escapeHtml(label)}</div>
+            ${handle ? `<div class="friend-row-sub">@${escapeHtml(handle)}</div>` : ''}
+          </div>
+        </div>
+        <button type="button" class="btn-friend-action btn-invite-unban-user" data-unban-uid="${escapeHtml(entry.uid)}" data-unban-label="${escapeHtml(label)}">Desbloquear</button>
+      </div>
+    `;
+  }).join('');
+
+  banList.querySelectorAll('.btn-invite-unban-user').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const uid = btn.getAttribute('data-unban-uid');
+      const label = btn.getAttribute('data-unban-label') || 'Conta';
+      if (!uid) return;
+      btn.disabled = true;
+      await unblockAccountInCurrentPermanentRoom(uid, label);
+    });
+  });
+}
+
 function setupRoomInviteModal() {
   if (inviteModalBound) return;
   inviteModalBound = true;
@@ -12077,6 +12465,8 @@ function setupRoomInviteModal() {
   const btnCopyCode = document.getElementById('btn-invite-copy-code');
   const btnCopyLink = document.getElementById('btn-invite-copy-link');
   const linkBadge = document.getElementById('invite-link-copy-badge');
+  const banInput = document.getElementById('invite-ban-handle-input');
+  const btnBanAdd = document.getElementById('btn-invite-ban-add');
 
   const closeModal = () => {
     modal?.classList.add('hidden');
@@ -12085,6 +12475,87 @@ function setupRoomInviteModal() {
   if (modal) bindBackdropClose(modal, closeModal);
   if (btnCloseTop) btnCloseTop.addEventListener('click', closeModal);
   if (btnCloseBottom) btnCloseBottom.addEventListener('click', closeModal);
+
+  const submitBanByHandle = async () => {
+    if (!banInput || !btnBanAdd || !state.authUser?.uid) return;
+    const raw = String(banInput.value || '').trim();
+    const cleanHandle = normalizeUsernameHandle(raw);
+    if (!cleanHandle || cleanHandle.length < 3) {
+      setInviteBanFeedback('Digite um @usuário válido (mín. 3 caracteres).', true);
+      return;
+    }
+
+    btnBanAdd.disabled = true;
+    setInviteBanFeedback('Buscando conta...');
+    try {
+      // 1. Verifica entre participantes online na sala
+      let target = null;
+      if (state.webrtc?.peers) {
+        for (const [, peerObj] of state.webrtc.peers.entries()) {
+          const info = peerObj?.peerInfo;
+          const pHandle = normalizeUsernameHandle(info?.accountHandle || info?.accountUsername || '');
+          if (info?.accountUid && pHandle === cleanHandle) {
+            target = {
+              uid: info.accountUid,
+              name: info.name || info.accountUsername || cleanHandle,
+              username: info.accountUsername || info.accountHandle || cleanHandle,
+              handle: info.accountHandle || cleanHandle
+            };
+            break;
+          }
+        }
+      }
+      // 2. Verifica na lista de amigos
+      if (!target && Array.isArray(state.friends)) {
+        const fMatch = state.friends.find(f => normalizeUsernameHandle(f.handle || f.username || '') === cleanHandle);
+        if (fMatch?.uid) {
+          target = {
+            uid: fMatch.uid,
+            name: fMatch.nickname || fMatch.username || cleanHandle,
+            username: fMatch.username || fMatch.handle || cleanHandle,
+            handle: fMatch.handle || cleanHandle
+          };
+        }
+      }
+      // 3. Busca direta no RTDB (/usernames/{handle})
+      if (!target) {
+        const results = await searchUsersByHandle(state.authUser, cleanHandle);
+        const exact = results.find(r =>
+          normalizeUsernameHandle(r.handle || r.username || '') === cleanHandle
+        ) || (results.length === 1 ? results[0] : null);
+        if (exact) target = exact;
+      }
+
+      if (!target) {
+        const myHandle = normalizeUsernameHandle(state.accountHandle || state.accountUsername || '');
+        if (myHandle && cleanHandle === myHandle) {
+          setInviteBanFeedback('Você não pode bloquear sua própria conta.', true);
+        } else {
+          setInviteBanFeedback(`Nenhuma conta encontrada com @${cleanHandle}.`, true);
+        }
+        return;
+      }
+
+      const blocked = await blockAccountInCurrentPermanentRoom(target);
+      if (blocked) {
+        banInput.value = '';
+      }
+    } finally {
+      btnBanAdd.disabled = false;
+    }
+  };
+
+  if (btnBanAdd) {
+    btnBanAdd.addEventListener('click', submitBanByHandle);
+  }
+  if (banInput) {
+    banInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitBanByHandle();
+      }
+    });
+  }
 
   if (btnCopyCode) {
     btnCopyCode.addEventListener('click', async () => {
@@ -12141,8 +12612,10 @@ function openRoomInviteModal() {
     privacyTag.textContent = isPrivate ? '🔒 Sala Privada' : 'Sala Aberta';
   }
 
+  setInviteBanFeedback('');
   resetRoomInviteCopyBadges();
   renderInviteModalFriends();
+  renderInviteModalBanSection();
   modal.classList.remove('hidden');
 }
 
@@ -12241,7 +12714,6 @@ function showIncomingInviteModal(invite, mode = 'web') {
         clearTimeout(incomingInviteSwitchTimer);
         incomingInviteSwitchTimer = setTimeout(() => {
           applyInviteToLobbyFields(roomId, isPrivate);
-          if (!isPrivate) StorageService.saveRoom(roomId);
           startCall(roomId, { isPrivate: !!isPrivate });
         }, 700);
       };
@@ -12272,7 +12744,6 @@ function showIncomingInviteModal(invite, mode = 'web') {
       btnSecondary.textContent = '🌐 Entrar pelo Navegador';
       btnSecondary.onclick = () => {
         closeModal();
-        if (!isPrivate) StorageService.saveRoom(roomId);
         startCall(roomId, { isPrivate: !!isPrivate });
       };
     }
@@ -12290,7 +12761,6 @@ function showIncomingInviteModal(invite, mode = 'web') {
     if (btnPrimary) {
       btnPrimary.onclick = () => {
         closeModal();
-        if (!isPrivate) StorageService.saveRoom(roomId);
         startCall(roomId, { isPrivate: !!isPrivate });
       };
     }
@@ -12321,7 +12791,6 @@ function handleIncomingRoomInvite(invite) {
     if (!state.isInCall) {
       document.getElementById('room-invite-modal')?.classList.add('hidden');
       document.getElementById('incoming-invite-modal')?.classList.add('hidden');
-      if (!isPrivate) StorageService.saveRoom(roomId);
       startCall(roomId, { isPrivate });
     } else if (state.currentRoomId === roomId) {
       showLayoutNotification(`🎙️ Você já está conectado na sala "${roomId}".`);
@@ -13782,8 +14251,25 @@ function handleRoomMetaSnapshot(roomId, metaVal) {
   const wasMod = state.isCurrentRoomModerator;
   state.currentRoomMeta = metaVal;
   state.currentRoomModerators = (metaVal.moderators && typeof metaVal.moderators === 'object') ? metaVal.moderators : {};
+  state.currentRoomBlockedUsers = (metaVal.blockedUsers && typeof metaVal.blockedUsers === 'object') ? metaVal.blockedUsers : {};
   state.isCurrentRoomOwner = isPermanentRoomOwner(metaVal);
   state.isCurrentRoomModerator = isPermanentRoomModerator(metaVal);
+
+  // Expulsa imediatamente caso a conta atual tenha acabado de ser bloqueada pelo dono da sala permanente
+  const myUid = state.authUser?.uid || null;
+  if (
+    state.isInCall &&
+    metaVal.isPermanent === true &&
+    myUid &&
+    !state.isAdmin &&
+    !state.isCurrentRoomOwner &&
+    state.currentRoomBlockedUsers[myUid]
+  ) {
+    StorageService.deleteRoom(roomId);
+    leaveCall();
+    showLayoutNotification('🚫 Você foi bloqueado desta sala permanente pelo dono.', 7000);
+    return;
+  }
 
   // Vincula automaticamente o UID da conta do dono em salas permanentes criadas antes desta atualização
   if (
@@ -13812,6 +14298,12 @@ function handleRoomMetaSnapshot(roomId, metaVal) {
     } else if (wasMod && !state.isCurrentRoomModerator) {
       showLayoutNotification('🛡️ Sua permissão para expulsar participantes nesta sala foi removida.', 5000);
     }
+  }
+
+  const inviteModal = document.getElementById('room-invite-modal');
+  if (inviteModal && !inviteModal.classList.contains('hidden')) {
+    renderInviteModalFriends();
+    renderInviteModalBanSection();
   }
 
   refreshAllPeerModerationBadges();

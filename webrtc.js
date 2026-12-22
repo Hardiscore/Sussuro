@@ -848,7 +848,7 @@ export class TavernWebRTC {
     this._rnnoiseAttachToken = 0;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.0.4';
+    this.appVersion = options.appVersion || '2.1.0';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -3088,14 +3088,20 @@ export class TavernWebRTC {
         })
         .then(async (snap) => {
           if (!snap) return;
+          const peersVal = snap.exists() ? snap.val() : null;
+          const remainingNonAdmin = (peersVal && typeof peersVal === 'object')
+            ? Object.values(peersVal).filter(p => p && !p.adminMonitor)
+            : [];
           // Se ninguém sobrou, preserva salas permanentes e apaga apenas salas temporárias
-          if (!snap.exists()) {
+          if (remainingNonAdmin.length === 0) {
             const metaSnap = await get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta`)).catch(() => null);
             if (metaSnap && metaSnap.exists() && metaSnap.val()?.isPermanent === true) {
               await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/avatars`)).catch(() => {});
               return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals`)).catch(() => {});
             }
-            return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}`));
+            if (!snap.exists()) {
+              return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}`));
+            }
           }
         })
         .catch(() => {});
@@ -3818,6 +3824,14 @@ export class TavernWebRTC {
           if (!peerData.remoteStream) {
             peerData.remoteStream = new MediaStream();
           }
+          try {
+            if (event.receiver && 'playoutDelayHint' in event.receiver) {
+              event.receiver.playoutDelayHint = 0;
+            }
+            if (event.receiver && 'jitterBufferTarget' in event.receiver) {
+              event.receiver.jitterBufferTarget = 0;
+            }
+          } catch (e) {}
           replaceStreamTrackByKind(peerData.remoteStream, track);
           // Só marca vídeo como ligado se for faixa real ativa e não mutada (não transceiver vazio com câmera desligada)
           const hasRealVideoStream = !!(stream && stream.getVideoTracks().length > 0);
@@ -7206,6 +7220,14 @@ export class TavernWebRTC {
     if (meta.kindKey === 'camera') {
       this.clearRemoteCameraEndGrace(peerData);
       if (!peerData.remoteStream) peerData.remoteStream = new MediaStream();
+      try {
+        if (event.receiver && 'playoutDelayHint' in event.receiver) {
+          event.receiver.playoutDelayHint = 0;
+        }
+        if (event.receiver && 'jitterBufferTarget' in event.receiver) {
+          event.receiver.jitterBufferTarget = 0;
+        }
+      } catch (e) {}
       replaceStreamTrackByKind(peerData.remoteStream, track);
       peerData._tileNotified = true;
       this.onPeerStreamAdded(peerId, peerData.peerInfo || latestInfo, peerData.remoteStream);

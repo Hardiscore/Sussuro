@@ -117,6 +117,11 @@
             "$modUid": {
               ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists() || root.child('rooms').child($roomId).child('meta').child('ownerUid').val() === auth.uid || !root.child('rooms').child($roomId).child('meta').child('ownerUid').exists())"
             }
+          },
+          "blockedUsers": {
+            "$blockedUid": {
+              ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists() || root.child('rooms').child($roomId).child('meta').child('ownerUid').val() === auth.uid || !root.child('rooms').child($roomId).child('meta').child('ownerUid').exists())"
+            }
           }
         }
       }

@@ -2622,6 +2622,64 @@ export async function updatePermanentRoomModerators(roomId, user, targetAccountU
   return true;
 }
 
+export async function updatePermanentRoomBlockedUser(roomId, user, targetAccountUid, blockInfoOrNull) {
+  if (!roomId || !user || !user.uid || !targetAccountUid) {
+    throw new Error('Dados inválidos para atualizar bloqueio na sala.');
+  }
+  if (blockInfoOrNull && targetAccountUid === user.uid) {
+    throw new Error('O dono da sala não pode bloquear a própria conta.');
+  }
+  const idToken = await user.getIdToken();
+  const path = `rooms/${encodeURIComponent(roomId)}/meta/blockedUsers/${encodeURIComponent(targetAccountUid)}.json`;
+  const res = blockInfoOrNull
+    ? await rtdbFetchJson(
+        path,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            uid: targetAccountUid,
+            username: blockInfoOrNull.username || null,
+            handle: blockInfoOrNull.handle || null,
+            name: blockInfoOrNull.name || blockInfoOrNull.username || 'Aventureiro',
+            blockedByUid: user.uid,
+            blockedAt: Date.now()
+          })
+        },
+        idToken
+      )
+    : await rtdbFetchJson(path, { method: 'DELETE' }, idToken);
+  if (!res.ok) {
+    throw new Error('Não foi possível atualizar a lista de bloqueios desta sala.');
+  }
+  return true;
+}
+
+export async function checkPermanentRoomBlockForUser(roomId, { accountUid, clientOwnerId, isAdmin } = {}) {
+  if (!roomId || !accountUid || isAdmin) return { blocked: false, meta: null };
+  try {
+    const res = await rtdbFetchJson(`rooms/${encodeURIComponent(roomId)}/meta.json`, { cache: 'no-store' });
+    if (!res || !res.ok) return { blocked: false, meta: null };
+    const meta = await res.json().catch(() => null);
+    if (!meta || typeof meta !== 'object' || meta.isPermanent !== true) {
+      return { blocked: false, meta };
+    }
+    const isOwner = (meta.ownerUid && meta.ownerUid === accountUid)
+      || (clientOwnerId && meta.ownerClientId && meta.ownerClientId === clientOwnerId);
+    if (isOwner) {
+      return { blocked: false, meta };
+    }
+    const blockedEntry = (meta.blockedUsers && typeof meta.blockedUsers === 'object')
+      ? meta.blockedUsers[accountUid]
+      : null;
+    if (blockedEntry) {
+      return { blocked: true, meta, entry: blockedEntry };
+    }
+    return { blocked: false, meta };
+  } catch (e) {
+    return { blocked: false, meta: null };
+  }
+}
+
 export async function sendRoomKickToRtdb(roomId, payload = {}, options = {}) {
   if (!roomId) return false;
   const { db, isConfigured } = await initFirebase();

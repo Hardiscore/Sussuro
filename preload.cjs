@@ -15,6 +15,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   maximize: () => ipcRenderer.send('window-maximize'),
   close: () => ipcRenderer.send('window-close'),
   setWindowLayout: (payload) => ipcRenderer.send('set-window-layout', payload),
+  setAlwaysOnTop: (enabled) => ipcRenderer.invoke('set-always-on-top', !!enabled),
+  getAlwaysOnTop: () => ipcRenderer.invoke('get-always-on-top'),
+  onAlwaysOnTopChanged: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('always-on-top-changed', handler);
+    return () => ipcRenderer.removeListener('always-on-top-changed', handler);
+  },
 
   // Utilitários de Sistema
   openExternal: (url) => ipcRenderer.send('open-external', url),

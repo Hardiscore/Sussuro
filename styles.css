@@ -113,10 +113,19 @@ html:not(.is-electron) #custom-titlebar {
   font-weight: 700;
   color: var(--text-bright);
   letter-spacing: -0.01em;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.titlebar-brand span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .titlebar-brand svg {
   color: var(--accent-cyan);
+  flex-shrink: 0;
 }
 
 .titlebar-status-badge {
@@ -1613,6 +1622,150 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   gap: 6px;
 }
 
+.invite-modal-ban-section {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  background: rgba(239, 68, 68, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.invite-modal-ban-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.invite-modal-ban-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #fca5a5;
+}
+
+.invite-modal-ban-owner-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(250, 204, 21, 0.14);
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  color: #fde047;
+  white-space: nowrap;
+}
+
+.invite-modal-ban-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.invite-ban-input-row {
+  display: flex;
+  gap: 6px;
+}
+
+.invite-ban-input-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--text-normal);
+  font-size: 12px;
+  outline: none;
+}
+
+.invite-ban-input-row input:focus {
+  border-color: rgba(239, 68, 68, 0.65);
+}
+
+.btn-invite-ban-add {
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease;
+}
+
+.btn-invite-ban-add:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.36);
+}
+
+.btn-invite-ban-add:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.invite-ban-feedback {
+  font-size: 11.5px;
+  color: #86efac;
+}
+
+.invite-ban-feedback.is-error {
+  color: #fca5a5;
+}
+
+.invite-ban-sublabel {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.invite-ban-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.btn-invite-ban-online-chip {
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-invite-ban-online-chip:hover {
+  background: rgba(239, 68, 68, 0.28);
+}
+
+.invite-ban-list {
+  max-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.invite-ban-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+#room-invite-modal .update-ready-card {
+  max-height: calc(100dvh - 28px);
+  overflow-y: auto;
+}
+
 /* ==========================================
    MODAL DE CRIAR / ENTRAR EM SALA (+)
    ========================================== */
@@ -3052,12 +3205,50 @@ main#app-container > section#lobby-screen .lobby-subtitle,
 }
 
 @media (max-width: 768px) {
-  /* Em telas estreitas, empilha em coluna única e rola, independente do layout calculado */
-  #video-grid:not(.layout-destaque) {
+  /* Em telas estreitas, empilha em coluna única e rola, exceto nos modos Destaque e Horizontal */
+  #video-grid:not(.layout-destaque):not(.layout-horizontal) {
     grid-template-columns: 1fr !important;
     grid-template-rows: none !important;
-    grid-auto-rows: minmax(200px, auto) !important;
+    grid-auto-rows: minmax(120px, auto) !important;
   }
+}
+
+/* MODO 4: VERTICAL (Todas as câmeras em 1 coluna, uma em cima da outra) */
+#video-grid.layout-vertical:not(.has-screen-share) {
+  grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-rows: repeat(var(--grid-rows, 1), minmax(92px, 1fr)) !important;
+  grid-auto-rows: minmax(92px, 1fr) !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  align-content: stretch;
+}
+
+/* MODO 5: HORIZONTAL (Todas as câmeras lado a lado em 1 linha) */
+#video-grid.layout-horizontal:not(.has-screen-share) {
+  grid-template-columns: repeat(var(--grid-cols, 1), minmax(112px, 1fr)) !important;
+  grid-template-rows: minmax(0, 1fr) !important;
+  grid-auto-flow: column !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+}
+
+/* Placeholder quando câmeras Web estão em Picture-in-Picture flutuante */
+.pip-active-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-normal);
+  font-size: 14px;
+  font-weight: 600;
+  border: 1px dashed rgba(56, 189, 248, 0.32);
+  border-radius: 16px;
+  background: rgba(15, 17, 23, 0.65);
+  width: 100%;
+  height: 100%;
 }
 
 /* Individual Video Tile */
@@ -4210,10 +4401,31 @@ html.is-electron .dice-toast {
   z-index: 2000;
 }
 .call-header .header-meta [data-tooltip]::after,
-.call-header #btn-call-settings[data-tooltip]::after {
+.call-header #btn-pin-window[data-tooltip]::after {
   left: auto;
   right: 0;
   transform: none;
+}
+
+.btn-pin-window {
+  flex-shrink: 0;
+  transition: background 0.16s, border-color 0.16s, color 0.16s, box-shadow 0.16s;
+}
+
+.btn-pin-window svg {
+  transform: rotate(-30deg);
+  transition: transform 0.16s ease;
+}
+
+.btn-pin-window.is-pinned {
+  background: rgba(56, 189, 248, 0.2) !important;
+  border-color: var(--accent-cyan) !important;
+  color: var(--accent-cyan) !important;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+}
+
+.btn-pin-window.is-pinned svg {
+  transform: rotate(0deg);
 }
 
 /* Custom Scrollbar */
@@ -5540,18 +5752,20 @@ html.is-electron .dice-toast {
 }
 
 .mobile-layout-options {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .mobile-layout-option {
+  flex: 1 1 calc(33.333% - 6px);
+  min-width: 76px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-height: 52px;
+  min-height: 48px;
   padding: 6px 4px;
   border-radius: 10px;
   background: var(--bg-card);
@@ -5772,15 +5986,15 @@ html.is-electron .dice-toast {
      - Linha 2: Somente Microfone, Câmera e Desconectar centralizados */
   .call-header {
     display: grid !important;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-areas:
-      "identity menu"
-      "controls controls";
+      "identity menu meta"
+      "controls controls controls";
     align-items: center;
-    gap: 6px 8px;
+    gap: 5px 6px;
     height: auto !important;
     min-height: 0;
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px !important;
+    padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 6px !important;
   }
 
   .room-identity {
@@ -5794,8 +6008,8 @@ html.is-electron .dice-toast {
   .room-name-badge {
     min-width: 0;
     flex: 1;
-    gap: 6px;
-    font-size: 14px;
+    gap: 5px;
+    font-size: 13px;
   }
 
   #call-room-title {
@@ -5815,7 +6029,35 @@ html.is-electron .dice-toast {
   }
 
   .header-meta {
+    grid-area: meta;
+    display: flex !important;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .header-meta #fixed-slots-header-control,
+  .header-meta #btn-gm-mute-all,
+  .header-meta #layout-active-label {
     display: none !important;
+  }
+
+  .header-meta #btn-toggle-layout-menu {
+    padding: 5px 7px !important;
+    min-height: 32px;
+    font-size: 12px !important;
+  }
+
+  .header-meta #btn-pin-window {
+    width: 32px !important;
+    height: 32px !important;
+    min-width: 32px !important;
+    padding: 0 !important;
+  }
+
+  .btn-mobile-hamburger {
+    min-width: 32px;
+    height: 32px;
+    padding: 0 7px;
   }
 
   .control-bar-wrapper {
@@ -5831,21 +6073,21 @@ html.is-electron .dice-toast {
     width: auto;
     max-width: 100%;
     justify-content: center;
-    gap: 10px;
-    padding: 4px 10px;
+    gap: 8px;
+    padding: 3px 8px;
   }
 
   .control-bar .control-btn {
-    width: 44px;
-    height: 40px;
+    width: 38px;
+    height: 34px;
   }
 
   .control-bar .control-btn.leave-btn {
-    width: 52px;
-    height: 40px;
+    width: 46px;
+    height: 34px;
   }
 
-  /* Esconde setinhas ▾ e todos os demais botões da barra principal no celular (ficam no menu hambúrguer) */
+  /* Esconde setinhas ▾ e todos os demais botões da barra principal no celular/janela muito estreita (ficam no menu hambúrguer) */
   #btn-mic-arrow,
   #btn-cam-arrow,
   #btn-toggle-deafen,
@@ -5882,21 +6124,20 @@ html.is-electron .dice-toast {
   }
 
   .video-grid-container {
-    padding: 6px;
+    padding: 4px;
   }
 
   #video-grid {
-    padding: 4px !important;
-    gap: 8px !important;
-    overflow-y: auto;
+    padding: 2px !important;
+    gap: 6px !important;
   }
 
-  /* Em telas verticais de celular com 2 a 4 pessoas, empilha melhor os cards */
-  #video-grid[data-count="2"],
-  #video-grid[data-count="3"],
-  #video-grid[data-count="4"] {
+  /* Em telas verticais de celular com 2 a 4 pessoas (exceto Horizontal), empilha melhor os cards */
+  #video-grid:not(.layout-horizontal)[data-count="2"],
+  #video-grid:not(.layout-horizontal)[data-count="3"],
+  #video-grid:not(.layout-horizontal)[data-count="4"] {
     grid-template-columns: 1fr !important;
-    grid-auto-rows: minmax(160px, 1fr);
+    grid-auto-rows: minmax(110px, 1fr);
   }
 
   /* Oculta terminantemente card de download do app de desktop no celular */
@@ -7669,4 +7910,105 @@ html.desktop-google-auth-only #windows-download-lobby-card,
 html.desktop-google-auth-only #pwa-lobby-install-card,
 html.desktop-google-auth-only #btn-open-settings {
   display: none !important;
+}
+
+/* ==========================================================================
+   JANELA DE CHAMADA ULTRA-COMPACTA (Fixada sobre Ficha / Faixa Vertical ou Horizontal)
+   ========================================================================== */
+@media (max-width: 1060px) and (min-width: 769px) {
+  .call-header {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  #call-room-title {
+    max-width: 110px;
+  }
+  .btn-copy-room span {
+    display: none;
+  }
+  #layout-active-label {
+    display: none;
+  }
+  .control-bar {
+    gap: 3px;
+    padding: 3px 6px;
+  }
+  .control-bar .control-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (max-width: 380px) {
+  .room-identity .room-tag:not(#call-admin-monitor-badge),
+  .room-name-badge svg {
+    display: none !important;
+  }
+  .call-header {
+    padding: 4px 6px !important;
+    gap: 3px 4px !important;
+  }
+  .control-bar {
+    gap: 4px;
+    padding: 2px 6px;
+  }
+  .control-bar .control-btn {
+    width: 32px;
+    height: 30px;
+  }
+  .control-bar .control-btn.leave-btn {
+    width: 38px;
+    height: 30px;
+  }
+}
+
+@media (max-height: 290px) {
+  html.is-electron #custom-titlebar {
+    height: 28px;
+    padding: 0 8px;
+  }
+  .call-header {
+    height: auto !important;
+    min-height: 38px;
+    padding: 3px 8px !important;
+  }
+  .control-bar .control-btn {
+    width: 30px;
+    height: 28px;
+  }
+  .video-grid-container {
+    padding: 4px !important;
+  }
+  #video-grid {
+    gap: 4px !important;
+  }
+}
+
+/* Adaptação automática de avatar e rótulos dentro de tiles pequenos */
+@container (max-height: 155px) or (max-width: 175px) {
+  .avatar-fallback {
+    width: 48px !important;
+    height: 48px !important;
+    font-size: 18px !important;
+    border-width: 1.5px !important;
+  }
+  .avatar-class-icon {
+    font-size: 11px !important;
+    margin-top: 0 !important;
+  }
+  .tile-overlay {
+    padding: 4px 7px !important;
+  }
+  .participant-name {
+    font-size: 11px !important;
+  }
+  .badge-role,
+  .tile-mod-badge {
+    display: none !important;
+  }
+  .tile-icon-badge {
+    width: 20px !important;
+    height: 20px !important;
+    font-size: 10px !important;
+  }
 }
