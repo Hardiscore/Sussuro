@@ -67,7 +67,7 @@
           <img class="welcome-logo" src="/pwa-512x512.png" alt="Sussurro RPG" width="112" height="112" loading="lazy" />
         </div>
         <div class="welcome-heading-group">
-          <span class="update-ready-tag">v2.1.1</span>
+          <span class="update-ready-tag">v2.1.2</span>
           <h1 class="welcome-title">Sussurros de uma mesa de RPG</h1>
           <p class="welcome-subtitle">Chamadas de voz e vídeo em baixa latência com ferramentas integradas para suas sessões.</p>
         </div>
@@ -95,9 +95,12 @@
         var html = document.documentElement;
         var isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
         var searchStr = window.location.search || '';
-        var hasInviteParam = /(?:^|[?&])(sala|desktop_google_auth)=/.test(searchStr);
+        var hasInviteParam = /(?:^|[?&])(sala|desktop_google_auth|adminWindow)=/.test(searchStr);
         if (/(?:^|[?&])desktop_google_auth=1(?:&|$)/.test(searchStr)) {
           html.classList.add('desktop-google-auth-only');
+        }
+        if (/(?:^|[?&])adminWindow=1(?:&|$)/.test(searchStr)) {
+          html.classList.add('admin-standalone-window');
         }
         if (html.classList.contains('is-electron') || isStandalone || hasInviteParam) return;
         html.classList.add('show-welcome');
@@ -1041,14 +1044,14 @@
               </label>
             </div>
 
-            <!-- Modo Econômico: Pc da Hayfa -->
+            <!-- Modo Econômico: Vivobook -->
             <div class="settings-item-row" style="display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; margin-bottom: 12px;">
               <div class="settings-item-info" style="display: flex; flex-direction: column; gap: 4px;">
                 <div style="display: flex; align-items: center; gap: 8px;">
-                  <span class="settings-item-label" style="font-weight: 700; font-size: 13.5px; color: #38bdf8;">Pc da Hayfa</span>
+                  <span class="settings-item-label" style="font-weight: 700; font-size: 13.5px; color: #38bdf8;">Vivobook</span>
                   <span class="tag-free" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; font-size: 10.5px; padding: 2px 7px;">Modo Leve de CPU</span>
                 </div>
-                <span class="settings-item-sub" id="hayfa-mode-desc" style="font-size: 11.5px; color: var(--text-muted); line-height: 1.45;">Otimização extrema para computadores modestos e notebooks antigos. Reduz a captura da câmera para 360p / 15-20 FPS, desliga animações pesadas e segmentação de IA para manter o computador rápido, frio e sem travamentos.</span>
+                <span class="settings-item-sub" id="hayfa-mode-desc" style="font-size: 11.5px; color: var(--text-muted); line-height: 1.45;">Otimização extrema para computadores modestos e notebooks (Vivobook). Reduz a captura da câmera para 360p / 15 FPS, limita a 3 câmeras simultâneas mantendo todas as vozes e telas, e desliga animações e segmentação de IA para manter o computador rápido, frio e sem travamentos.</span>
               </div>
               <label class="toggle-switch" style="flex-shrink: 0;">
                 <input type="checkbox" id="toggle-hayfa-pc-mode">
@@ -1080,7 +1083,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.1.1</span>
+              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.1.2</span>
             </div>
           </div>
         </div>
@@ -1558,12 +1561,13 @@
                   <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
                     <label class="btn btn-primary" style="font-size: 12px; padding: 6px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
                       <span>📁 Imagem do Personagem</span>
-                      <input type="file" id="input-upload-avatar" accept="image/png,image/jpeg,image/webp" style="display: none;" />
+                      <input type="file" id="input-upload-avatar" accept="image/png,image/jpeg,image/webp,image/gif" style="display: none;" />
                     </label>
                     <button type="button" class="btn btn-secondary" id="btn-remove-custom-avatar" style="font-size: 12px; padding: 6px 12px;">
                       <span>Remover</span>
                     </button>
                   </div>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px; line-height: 1.35;">PNG, JPG, WEBP ou GIF • Reduzido automaticamente até <strong>384×384 px</strong> (máx. <strong>160 KB</strong>, GIF até 220 KB)</div>
                   <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px;">
                     <label class="role-option" style="cursor: pointer; font-size: 12px;">
                       <input type="checkbox" id="check-pngtuber-bounce" checked style="accent-color: var(--accent-blurple);" />
@@ -1703,10 +1707,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.1.1</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.1.2</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v2.1.1</strong>
+                    Versão atual: <strong>v2.1.2</strong>
                   </div>
                 </div>
               </div>
@@ -1829,16 +1833,6 @@
             </label>
           </div>
 
-          <div class="screenshare-option-row">
-            <label class="screenshare-checkbox-label">
-              <input type="checkbox" id="screenshare-check-mic" checked style="accent-color: var(--accent-blurple);" />
-              <div>
-                <span class="option-title">🎙️ Manter meu Microfone Ativo junto com a Transmissão</span>
-                <span class="option-sub">Permite falar na chamada de RPG enquanto o áudio do jogo ou aplicativo é transmitido.</span>
-              </div>
-            </label>
-          </div>
-
           <div class="screenshare-quality-row">
             <div class="form-group" style="margin: 0; flex: 1;">
               <label class="form-label" style="font-size: 11px; margin-bottom: 4px; color: var(--text-muted);">Resolução & Fluidez da Transmissão:</label>
@@ -1877,11 +1871,11 @@
           <div class="version-compare-card">
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Sua versão instalada:</span>
-              <span class="version-badge your-ver" id="mismatch-your-version">v2.1.1</span>
+              <span class="version-badge your-ver" id="mismatch-your-version">v2.1.2</span>
             </div>
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Versão requerida na chamada:</span>
-              <span class="version-badge room-ver" id="mismatch-room-version">v2.1.1</span>
+              <span class="version-badge room-ver" id="mismatch-room-version">v2.1.2</span>
             </div>
           </div>
           <p class="warning-help-text">
@@ -1951,7 +1945,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v2.1.1</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v2.1.2</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -2011,7 +2005,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.1.1</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.1.2</span>
         </div>
 
         <p class="update-ready-desc">
@@ -2439,6 +2433,9 @@
           </div>
         </div>
         <div class="admin-header-actions">
+          <a href="?adminWindow=1" target="_blank" rel="noopener" class="btn btn-secondary btn-admin-refresh admin-open-tab-link" id="btn-admin-open-tab" title="Abrir Painel Admin em janela/aba separada">
+            <span>🪟 Separar Janela</span>
+          </a>
           <button type="button" class="btn btn-secondary btn-admin-refresh" id="btn-admin-refresh" title="Atualizar dados">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
             <span>Atualizar</span>
@@ -2472,7 +2469,7 @@
         <div class="admin-usage-monitor" id="admin-usage-monitor">
           <div class="admin-usage-top">
             <div class="admin-usage-title-wrap">
-              <span class="admin-usage-title">📡 Uso Firebase RTDB</span>
+              <span class="admin-usage-title">📡 Uso Firebase RTDB (Banda)</span>
               <span class="admin-usage-sub" id="admin-usage-sub">Monitoramento em tempo real vs cota gratuita (10 GB/mês)</span>
             </div>
             <div class="admin-usage-metrics" id="admin-usage-metrics">0 MB / 10 GB (0%)</div>
@@ -2482,6 +2479,20 @@
           </div>
           <div class="admin-usage-breakdown" id="admin-usage-breakdown"></div>
           <div class="admin-usage-alerts hidden" id="admin-usage-alerts-list"></div>
+        </div>
+
+        <div class="admin-usage-monitor" id="admin-reads-monitor">
+          <div class="admin-usage-top">
+            <div class="admin-usage-title-wrap">
+              <span class="admin-usage-title">📊 Firebase Geral (Leituras &amp; Conexões)</span>
+              <span class="admin-usage-sub" id="admin-reads-sub">Limite de referência: 25.000 leituras/hora • Máx. Spark: 100 conexões simultâneas</span>
+            </div>
+            <div class="admin-usage-metrics" id="admin-reads-metrics">0 / 25.000/h (0%)</div>
+          </div>
+          <div class="admin-usage-progress-track">
+            <div class="admin-usage-progress-fill" id="admin-reads-progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="admin-usage-breakdown" id="admin-reads-breakdown"></div>
         </div>
 
         <div class="admin-usage-monitor admin-sfu-monitor" id="admin-sfu-monitor">
@@ -2668,7 +2679,16 @@
           </ul>
         </div>
         <div class="admin-sfu-step">
-          <strong>4. Ativar no Sussurro</strong>
+          <strong>4. Ativar Avatares Persistentes no Cloudflare R2 (10 GB grátis)</strong>
+          <p>Para as fotos nunca sumirem nas chamadas nem pesarem no Firebase:</p>
+          <ul>
+            <li>No menu da Cloudflare, vá em <strong>R2 Object Storage</strong> → <strong>Create bucket</strong> (ex: <code>sussurro-avatars</code>).</li>
+            <li>Abra o Worker <code>sussurro-sfu</code> → <strong>Settings</strong> → <strong>Bindings</strong> → <strong>Add</strong> → <strong>R2 Bucket</strong>.</li>
+            <li>Em <em>Variable name</em> digite exato <code>AVATARS_BUCKET</code>, selecione o bucket <code>sussurro-avatars</code> e clique em <strong>Deploy</strong>.</li>
+          </ul>
+        </div>
+        <div class="admin-sfu-step">
+          <strong>5. Ativar no Sussurro</strong>
           <p>Copie a URL do Worker (ex: <code>https://sussurro-sfu.seu-subdominio.workers.dev</code>), feche este guia, cole no campo do painel Admin, marque <strong>Ativar SFU</strong>, clique em <strong>💾 Salvar</strong> e depois em <strong>🩺 Testar</strong>.</p>
         </div>
       </div>

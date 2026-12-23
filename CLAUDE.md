@@ -23,7 +23,7 @@ App de chamadas de voz/vídeo para grupos de RPG entre amigos (substituto do Dis
 | `main.cjs` | Processo principal do Electron: janela, bandeja, atalhos globais (globalShortcut + node-global-key-listener + uiohook), captura de tela, áudio por aplicativo (loopback-capture), autoUpdater, iniciar com Windows, ícone de não lidas |
 | `preload.cjs` | Ponte `window.electronAPI` entre renderer e main |
 | `app.js` | Interface e estado (≈6000 linhas): lobby, chamada, grid, configurações, dados de RPG, atalhos, versão (`APP_VERSION`) |
-| `webrtc.js` | Classe `TavernWebRTC`: mídia, conexões, compartilhamento de tela, DataChannel, modo "Pc da Hayfa" |
+| `webrtc.js` | Classe `TavernWebRTC`: mídia, conexões, compartilhamento de tela, DataChannel, modo "Vivobook" |
 | `chat.js` | Chat dentro da chamada (`RoomChat`): texto via Firebase, arquivos P2P pelo DataChannel (até 200 MB), arrastar e soltar |
 | `lobby-chat.js` | Chat Geral da tela inicial (`LobbyChat`) + notificações (ícone e som) |
 | `video-effects.js` | Efeitos de vídeo (desfoque, fundos, acessórios, filtros) com MediaPipe; **desligados por padrão** |

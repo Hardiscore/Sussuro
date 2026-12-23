@@ -136,6 +136,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startDesktopGoogleAuth: () => ipcRenderer.invoke('start-desktop-google-auth'),
   showPresenceOverlay: (payload) => ipcRenderer.send('show-presence-overlay', payload),
   clearPresenceOverlay: () => ipcRenderer.send('clear-presence-overlay'),
-  syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload)
+  syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload),
+  openAdminWindow: (payload) => ipcRenderer.invoke('open-admin-window', payload),
+  onAdminWindowFocus: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('admin-window-focus', handler);
+    return () => ipcRenderer.removeListener('admin-window-focus', handler);
+  },
+  sendAdminJoinRoom: (payload) => ipcRenderer.send('admin-join-room', payload),
+  onAdminJoinRoomRequest: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('admin-join-room-request', handler);
+    return () => ipcRenderer.removeListener('admin-join-room-request', handler);
+  }
 });
 

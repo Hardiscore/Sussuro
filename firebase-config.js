@@ -160,10 +160,13 @@ export async function initFirebase() {
 // ============================================================================
 export const RTDB_SPARK_MONTHLY_LIMIT_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB / mês
 export const CF_SFU_MONTHLY_LIMIT_BYTES = 1000 * 1024 * 1024 * 1024; // 1.000 GB (1 TB) / mês grátis
+export const RTDB_GLOBAL_HOURLY_READS_LIMIT = 25000; // Limite de referência geral (leituras/hora somadas)
+export const RTDB_SPARK_MAX_CONNECTIONS = 100; // Limite máximo simultâneo do plano gratuito Spark
 const RTDB_USAGE_STORAGE_KEY = 'tavern_rtdb_usage_v1';
 const USAGE_ALERT_DAILY_BYTES = 50 * 1024 * 1024; // 50 MB/dia por usuário (RTDB)
 const USAGE_ALERT_HOURLY_BYTES = 25 * 1024 * 1024; // 25 MB/hora por usuário (RTDB)
 const USAGE_ALERT_HOURLY_READS = 2500; // 2.500 leituras/hora por usuário (RTDB)
+export const RTDB_PER_USER_HOURLY_READS_LIMIT = USAGE_ALERT_HOURLY_READS;
 const USAGE_ALERT_SFU_DAILY_BYTES = 25 * 1024 * 1024 * 1024; // 25 GB/dia por usuário (SFU)
 const USAGE_ALERT_SFU_HOURLY_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB/hora por usuário (SFU)
 
@@ -694,6 +697,9 @@ export async function syncUserProfileToRtdb(user, extraProfile = {}) {
       profilePatch.username = extraProfile.accountUsername;
       profilePatch.usernameLower = extraProfile.accountHandle;
       profilePatch.usernameLocked = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(extraProfile, 'avatarUrl')) {
+      profilePatch.avatarUrl = sanitizeCustomAvatarUrl(extraProfile.avatarUrl) || null;
     }
 
     const profRes = await rtdbFetchJson(
@@ -1742,6 +1748,7 @@ export async function syncUserUsageToRtdb(user, { force = false, username = null
       monthWrites: summary.monthWrites || 0,
       todayReads: summary.todayReads || 0,
       todayWrites: summary.todayWrites || 0,
+      windowStartAt: summary.windowStartAt || now,
       windowDownloadBytes: summary.windowDownloadBytes || 0,
       windowReads: summary.windowReads || 0,
       sfuMonthEgressBytes: summary.sfuMonthEgressBytes || 0,
@@ -1870,6 +1877,9 @@ function normalizeAdminUsageRecord(rawUsage, monthKey, dayKey) {
     todayUploadBytes: sameDay ? (Number(rawUsage.todayUploadBytes) || 0) : 0,
     monthReads: sameMonth ? (Number(rawUsage.monthReads) || 0) : 0,
     monthWrites: sameMonth ? (Number(rawUsage.monthWrites) || 0) : 0,
+    todayReads: sameDay ? (Number(rawUsage.todayReads) || 0) : 0,
+    todayWrites: sameDay ? (Number(rawUsage.todayWrites) || 0) : 0,
+    windowStartAt: sameDay ? (Number(rawUsage.windowStartAt) || Number(rawUsage.updatedAt) || 0) : 0,
     windowDownloadBytes: sameDay ? (Number(rawUsage.windowDownloadBytes) || 0) : 0,
     windowReads: sameDay ? (Number(rawUsage.windowReads) || 0) : 0,
     sfuMonthEgressBytes: sameMonth ? (Number(rawUsage.sfuMonthEgressBytes) || 0) : 0,
@@ -2047,10 +2057,15 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
   let totalTodayDownloadBytes = 0;
   let totalTodayUploadBytes = 0;
   let totalMonthReads = 0;
+  let totalTodayReads = 0;
+  let totalWindowReads = 0;
+  let totalWindowDownloadBytes = 0;
   let totalMonthWrites = 0;
   let totalSfuMonthEgressBytes = 0;
   let totalSfuTodayEgressBytes = 0;
   let totalSfuMonthIngressBytes = 0;
+  let onlineUsersCount = 0;
+  const nowMs = Date.now();
   const totalByCategory = {
     rooms: 0,
     peers: 0,
@@ -2063,6 +2078,7 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
   };
 
   for (const u of users) {
+    if (u?.online) onlineUsersCount++;
     const usage = u?.usage;
     if (!usage) continue;
     totalMonthDownloadBytes += usage.monthDownloadBytes || 0;
@@ -2070,7 +2086,13 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
     totalTodayDownloadBytes += usage.todayDownloadBytes || 0;
     totalTodayUploadBytes += usage.todayUploadBytes || 0;
     totalMonthReads += usage.monthReads || 0;
+    totalTodayReads += usage.todayReads || 0;
     totalMonthWrites += usage.monthWrites || 0;
+    const winTs = Number(usage.windowStartAt || usage.updatedAt) || 0;
+    if (winTs > 0 && (nowMs - winTs) <= 3600000) {
+      totalWindowReads += usage.windowReads || 0;
+      totalWindowDownloadBytes += usage.windowDownloadBytes || 0;
+    }
     totalSfuMonthEgressBytes += usage.sfuMonthEgressBytes || 0;
     totalSfuTodayEgressBytes += usage.sfuTodayEgressBytes || 0;
     totalSfuMonthIngressBytes += usage.sfuMonthIngressBytes || 0;
@@ -2086,15 +2108,22 @@ function buildAdminUsageSummary(users = [], alerts = [], monthKey, dayKey) {
     dayKey,
     sparkLimitBytes: RTDB_SPARK_MONTHLY_LIMIT_BYTES,
     sfuLimitBytes: CF_SFU_MONTHLY_LIMIT_BYTES,
+    hourlyReadsLimit: RTDB_GLOBAL_HOURLY_READS_LIMIT,
+    perUserHourlyReadsLimit: USAGE_ALERT_HOURLY_READS,
+    maxConnectionsLimit: RTDB_SPARK_MAX_CONNECTIONS,
     totalMonthDownloadBytes,
     totalMonthUploadBytes,
     totalTodayDownloadBytes,
     totalTodayUploadBytes,
     totalMonthReads,
+    totalTodayReads,
+    totalWindowReads,
+    totalWindowDownloadBytes,
     totalMonthWrites,
     totalSfuMonthEgressBytes,
     totalSfuTodayEgressBytes,
     totalSfuMonthIngressBytes,
+    onlineUsersCount,
     byCategory: totalByCategory,
     alerts,
     sampledUsersCount: users.length
@@ -3023,9 +3052,22 @@ export async function saveSfuGlobalConfig(user, { enabled = false, workerUrl = '
   return _sfuConfigMemCache;
 }
 
+export function sanitizeCustomAvatarUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isHttpLocal = parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isHttpLocal) return '';
+    return parsed.toString();
+  } catch (e) {
+    return '';
+  }
+}
+
 export async function probeSfuEndpoint(baseUrl, timeoutMs = 2800) {
   const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (!clean) return { ok: false, configured: false, endpoint: null };
+  if (!clean) return { ok: false, configured: false, r2Configured: false, endpoint: null };
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, timeoutMs) : null;
   try {
@@ -3033,16 +3075,18 @@ export async function probeSfuEndpoint(baseUrl, timeoutMs = 2800) {
       cache: 'no-store',
       signal: ctrl?.signal
     });
-    if (!res.ok) return { ok: false, configured: false, status: res.status, endpoint: clean };
+    if (!res.ok) return { ok: false, configured: false, r2Configured: false, status: res.status, endpoint: clean };
     const data = await res.json().catch(() => null);
     return {
       ok: !!data?.ok,
       configured: !!data?.configured,
       analyticsConfigured: !!data?.analyticsConfigured,
+      r2Configured: !!data?.r2Configured,
+      maxAvatarBytes: Number(data?.maxAvatarBytes) || (256 * 1024),
       endpoint: clean
     };
   } catch (err) {
-    return { ok: false, configured: false, error: err?.message || 'network', endpoint: clean };
+    return { ok: false, configured: false, r2Configured: false, error: err?.message || 'network', endpoint: clean };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -3064,6 +3108,7 @@ export async function resolveActiveSfuEndpoint() {
       endpoint: '/api/cloudflare/sfu',
       source: 'server',
       analyticsConfigured: !!serverProbe.analyticsConfigured,
+      r2Configured: !!serverProbe.r2Configured,
       workerUrl: rtdbCfg?.workerUrl || ''
     };
   }
@@ -3075,6 +3120,7 @@ export async function resolveActiveSfuEndpoint() {
         endpoint: rtdbCfg.workerUrl,
         source: 'worker',
         analyticsConfigured: !!workerProbe.analyticsConfigured,
+        r2Configured: !!workerProbe.r2Configured,
         workerUrl: rtdbCfg.workerUrl
       };
     }
@@ -3085,6 +3131,106 @@ export async function resolveActiveSfuEndpoint() {
     source: 'mesh-fallback',
     workerUrl: rtdbCfg?.workerUrl || ''
   };
+}
+
+let _r2WorkerMemCache = null;
+let _r2WorkerFetchedAt = 0;
+
+export async function resolveAvatarR2Worker({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && _r2WorkerMemCache && now - _r2WorkerFetchedAt < 45000) {
+    return _r2WorkerMemCache;
+  }
+  const rtdbCfg = await fetchSfuGlobalConfig({ force }).catch(() => null);
+  const workerUrl = sanitizeSfuWorkerUrl(rtdbCfg?.workerUrl || '');
+  if (!workerUrl) {
+    const out = { ok: false, r2Configured: false, workerUrl: '', maxAvatarBytes: 256 * 1024 };
+    _r2WorkerMemCache = out;
+    _r2WorkerFetchedAt = now;
+    return out;
+  }
+  const probe = await probeSfuEndpoint(workerUrl, 3000);
+  const out = {
+    ok: !!probe.ok,
+    r2Configured: !!(probe.ok && probe.r2Configured),
+    workerUrl,
+    maxAvatarBytes: Number(probe.maxAvatarBytes) || (256 * 1024)
+  };
+  _r2WorkerMemCache = out;
+  _r2WorkerFetchedAt = now;
+  return out;
+}
+
+export async function uploadUserAvatarToR2(user, blobOrDataUrl) {
+  if (!user || !user.uid) return { uploaded: false, reason: 'unauthenticated' };
+  const worker = await resolveAvatarR2Worker().catch(() => null);
+  if (!worker || !worker.r2Configured || !worker.workerUrl) {
+    return { uploaded: false, reason: 'r2-unavailable' };
+  }
+
+  let blob = null;
+  if (typeof Blob !== 'undefined' && blobOrDataUrl instanceof Blob) {
+    blob = blobOrDataUrl;
+  } else if (typeof blobOrDataUrl === 'string' && blobOrDataUrl.startsWith('data:image/')) {
+    try {
+      const resData = await fetch(blobOrDataUrl);
+      blob = await resData.blob();
+    } catch (e) {
+      return { uploaded: false, reason: 'invalid-image' };
+    }
+  }
+  if (!blob || blob.size < 64) {
+    return { uploaded: false, reason: 'invalid-image' };
+  }
+  if (blob.size > worker.maxAvatarBytes) {
+    return { uploaded: false, reason: 'too-large', maxAvatarBytes: worker.maxAvatarBytes };
+  }
+
+  try {
+    const idToken = await user.getIdToken();
+    const res = await fetch(`${worker.workerUrl}/avatar`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': blob.type || 'image/webp'
+      },
+      body: blob
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok || !data?.url) {
+      return { uploaded: false, reason: data?.error || `http-${res.status}`, message: data?.error || '' };
+    }
+    const cleanUrl = sanitizeCustomAvatarUrl(data.url);
+    if (!cleanUrl) {
+      return { uploaded: false, reason: 'invalid-url' };
+    }
+    await syncUserProfileToRtdb(user, { avatarUrl: cleanUrl }).catch(() => {});
+    return {
+      uploaded: true,
+      url: cleanUrl,
+      sizeBytes: Number(data.sizeBytes) || blob.size,
+      contentType: data.contentType || blob.type
+    };
+  } catch (err) {
+    return { uploaded: false, reason: 'network', message: err?.message || 'Erro de rede' };
+  }
+}
+
+export async function deleteUserAvatarFromR2(user) {
+  if (!user || !user.uid) return false;
+  await syncUserProfileToRtdb(user, { avatarUrl: null }).catch(() => {});
+  const worker = await resolveAvatarR2Worker().catch(() => null);
+  if (!worker || !worker.r2Configured || !worker.workerUrl) return false;
+  try {
+    const idToken = await user.getIdToken();
+    const res = await fetch(`${worker.workerUrl}/avatar`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` }
+    });
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
 }
 
 export async function adminFetchCloudflareGraphqlUsage(user, workerUrlOverride = '') {
@@ -3123,6 +3269,7 @@ export async function adminFetchCloudflareGraphqlUsage(user, workerUrlOverride =
     return { ok: false, configured: false, error: e?.message || 'network' };
   }
 }
+
 
 
 

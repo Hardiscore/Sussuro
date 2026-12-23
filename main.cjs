@@ -222,12 +222,10 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,In
 // Garante que o áudio de outros jogadores toque sempre sem bloqueio de Autoplay
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
-// Aceleração de Hardware por GPU estável e proteção para computadores fracos
+// Aceleração de Hardware por GPU respeitando a blocklist do Chromium para evitar travamentos de driver (Intel/notebooks)
 app.commandLine.appendSwitch('enable-gpu-rasterization');
-app.commandLine.appendSwitch('ignore-gpu-blocklist');
-app.commandLine.appendSwitch('enable-hardware-overlays');
 app.commandLine.appendSwitch('enable-accelerated-video-decode');
-app.commandLine.appendSwitch('webrtc-max-cpu-consumption-percentage', '80');
+app.commandLine.appendSwitch('webrtc-max-cpu-consumption-percentage', '65');
 
 // Suporte a atalhos globais de teclado e mouse via uiohook-napi (64-bit nativo, sem WinKeyServer.exe)
 let uIOhook = null;
@@ -244,6 +242,7 @@ if (gotSingleInstanceLock) {
 }
 
 let mainWindow = null;
+let adminWindow = null;
 
 function bringMainWindowToFront() {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -397,69 +396,59 @@ function createWindow() {
     }
   });
 
-  // Suporte oficial do Electron (Electron 17+) para getDisplayMedia com suporte completo a janelas e telas
+  // Suporte oficial do Electron (Electron 17+) para getDisplayMedia com timeout anti-travamento
   if (typeof session.defaultSession.setDisplayMediaRequestHandler === 'function') {
     session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
-      desktopCapturer.getSources({ types: ['screen', 'window'] }).then((sources) => {
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        callback(result || {});
+      };
+
+      const selectedId = currentSelectedSourceId ? String(currentSelectedSourceId) : '';
+      const targetTypes = selectedId.startsWith('screen:')
+        ? ['screen']
+        : (selectedId.startsWith('window:') ? ['window'] : ['screen', 'window']);
+
+      const timer = setTimeout(() => {
+        console.warn('[ScreenCapture] Timeout ao resolver fonte de tela no setDisplayMediaRequestHandler');
+        done({});
+      }, 4000);
+
+      desktopCapturer.getSources({
+        types: targetTypes,
+        thumbnailSize: { width: 0, height: 0 },
+        fetchWindowIcons: false
+      }).then((sources) => {
+        clearTimeout(timer);
+        if (settled) return;
         let chosen = null;
-        if (currentSelectedSourceId) {
-          chosen = sources.find(s => s.id === currentSelectedSourceId);
+        if (selectedId) {
+          chosen = sources.find(s => s.id === selectedId);
         }
         if (!chosen) {
           chosen = sources.find(s => s.id.startsWith('screen:')) || sources[0];
         }
         if (chosen) {
-          const isScreen = chosen.id.startsWith('screen:');
           const result = { video: chosen };
           if (request.audioRequested) {
             // Áudio do sistema (loopback) também para janelas: o Windows não isola o som por aplicativo
             result.audio = 'loopback';
           }
-          callback(result);
+          done(result);
         } else {
-          callback({});
+          done({});
         }
       }).catch((err) => {
+        clearTimeout(timer);
         console.warn('[ScreenCapture] Erro em setDisplayMediaRequestHandler:', err);
-        callback({});
+        done({});
       });
     });
   }
 
-  // Determina se deve carregar servidor local (dev) ou o arquivo index.html direto
-  if (app.isPackaged) {
-    mainWindow.loadFile(path.join(__dirname, 'index.html')).catch((err) => {
-      console.error('Falha ao carregar index.html empacotado:', err);
-    });
-  } else {
-    const targetUrl = process.env.ELECTRON_START_URL;
-    if (targetUrl) {
-      mainWindow.loadURL(targetUrl).catch(() => {
-        mainWindow.loadFile(path.join(__dirname, 'index.html'));
-      });
-    } else {
-      const http = require('http');
-      // Tenta primeiro conectar ao servidor em localhost:3000 se estiver ativo em desenvolvimento
-      const req = http.get('http://localhost:3000', (res) => {
-        mainWindow.loadURL('http://localhost:3000').catch(() => {
-          mainWindow.loadFile(path.join(__dirname, 'index.html'));
-        });
-      });
-
-      req.on('error', () => {
-        mainWindow.loadFile(path.join(__dirname, 'index.html')).catch((err) => {
-          console.error('Falha ao carregar index.html local:', err);
-        });
-      });
-
-      req.setTimeout(400, () => {
-        req.abort();
-        mainWindow.loadFile(path.join(__dirname, 'index.html')).catch((err) => {
-          console.error('Falha ao carregar index.html local:', err);
-        });
-      });
-    }
-  }
+  loadElectronRenderer(mainWindow);
 
   // Permite pop-up de login Google quando rodando em origem HTTP (dev); demais links abrem no navegador externo
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -539,8 +528,163 @@ function createWindow() {
     mainWindow = null;
     if (isQuitting || !minimizeToTray) {
       destroyTrayMenuWindow();
+      if (adminWindow && !adminWindow.isDestroyed()) {
+        try { adminWindow.close(); } catch (e) {}
+      }
     }
   });
+}
+
+function appendQueryParamsToUrl(rawUrl, extraQuery) {
+  if (!extraQuery || typeof extraQuery !== 'object') return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    for (const [k, v] of Object.entries(extraQuery)) {
+      if (v !== undefined && v !== null && String(v) !== '') {
+        parsed.searchParams.set(k, String(v));
+      }
+    }
+    return parsed.toString();
+  } catch (e) {
+    return rawUrl;
+  }
+}
+
+function loadElectronRenderer(win, extraQuery = null) {
+  if (!win || win.isDestroyed()) return;
+  const queryObj = {};
+  if (extraQuery && typeof extraQuery === 'object') {
+    for (const [k, v] of Object.entries(extraQuery)) {
+      if (v !== undefined && v !== null && String(v) !== '') {
+        queryObj[k] = String(v);
+      }
+    }
+  }
+  const hasQuery = Object.keys(queryObj).length > 0;
+  const loadLocalIndex = () => {
+    win.loadFile(path.join(__dirname, 'index.html'), hasQuery ? { query: queryObj } : undefined).catch((err) => {
+      console.error('Falha ao carregar index.html local:', err);
+    });
+  };
+
+  if (app.isPackaged) {
+    loadLocalIndex();
+    return;
+  }
+
+  const targetUrl = process.env.ELECTRON_START_URL;
+  if (targetUrl) {
+    win.loadURL(hasQuery ? appendQueryParamsToUrl(targetUrl, queryObj) : targetUrl).catch(loadLocalIndex);
+    return;
+  }
+
+  const http = require('http');
+  const req = http.get('http://localhost:3000', () => {
+    const devUrl = hasQuery ? appendQueryParamsToUrl('http://localhost:3000', queryObj) : 'http://localhost:3000';
+    win.loadURL(devUrl).catch(loadLocalIndex);
+  });
+  req.on('error', loadLocalIndex);
+  req.setTimeout(400, () => {
+    req.abort();
+    loadLocalIndex();
+  });
+}
+
+function createOrFocusAdminWindow({ initialTab = 'users' } = {}) {
+  const safeTab = typeof initialTab === 'string' && initialTab.trim() ? initialTab.trim() : 'users';
+  if (adminWindow && !adminWindow.isDestroyed()) {
+    if (adminWindow.isMinimized()) adminWindow.restore();
+    if (!adminWindow.isVisible()) adminWindow.show();
+    adminWindow.moveTop();
+    adminWindow.focus();
+    try {
+      adminWindow.webContents.send('admin-window-focus', { initialTab: safeTab });
+    } catch (e) {}
+    return { ok: true, reused: true };
+  }
+
+  const preloadPath = fs.existsSync(path.join(__dirname, 'preload.cjs'))
+    ? path.join(__dirname, 'preload.cjs')
+    : path.join(__dirname, 'preload.js');
+  const iconPath = fs.existsSync(path.join(__dirname, 'icon.ico'))
+    ? path.join(__dirname, 'icon.ico')
+    : undefined;
+
+  const displays = typeof screen.getAllDisplays === 'function' ? screen.getAllDisplays() : [];
+  const primaryDisplay = typeof screen.getPrimaryDisplay === 'function' ? screen.getPrimaryDisplay() : null;
+  const secondaryDisplay = displays.find((d) => primaryDisplay && d && d.id !== primaryDisplay.id) || primaryDisplay;
+  const area = (secondaryDisplay && secondaryDisplay.workArea) || { x: 0, y: 0, width: 1280, height: 800 };
+  const width = Math.max(720, Math.min(1140, area.width - 36));
+  const height = Math.max(540, Math.min(840, area.height - 36));
+  const x = Math.round(area.x + (area.width - width) / 2);
+  const y = Math.round(area.y + (area.height - height) / 2);
+
+  adminWindow = new BrowserWindow({
+    title: 'Sussurro - Painel Administrativo',
+    icon: iconPath,
+    x,
+    y,
+    width,
+    height,
+    minWidth: 680,
+    minHeight: 500,
+    maximizable: true,
+    show: true,
+    backgroundColor: '#0b0d12',
+    frame: false,
+    titleBarStyle: 'hidden',
+    autoHideMenuBar: true,
+    fullscreenable: true,
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      enableRemoteModule: false,
+      sandbox: false,
+      backgroundThrottling: false
+    }
+  });
+
+  try { adminWindow.setMenuBarVisibility(false); } catch (e) {}
+  try { adminWindow.removeMenu(); } catch (e) {}
+
+  loadElectronRenderer(adminWindow, { adminWindow: '1', adminTab: safeTab });
+
+  adminWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://') || url.startsWith('http://')) {
+      shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  adminWindow.webContents.on('before-input-event', (event, input) => {
+    if (!isAdminDevToolsAllowed) {
+      if (isBlockedBrowserOrDevToolsShortcut(input)) {
+        event.preventDefault();
+      }
+      return;
+    }
+    if (input.type === 'keyDown' && (input.key === 'F12' || ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i'))) {
+      adminWindow.webContents.toggleDevTools();
+      event.preventDefault();
+    }
+  });
+
+  adminWindow.webContents.on('devtools-opened', () => {
+    enforceDevToolsPolicyOnWindow(adminWindow);
+  });
+
+  adminWindow.webContents.on('context-menu', (event) => {
+    if (!isAdminDevToolsAllowed) {
+      event.preventDefault();
+    }
+  });
+
+  adminWindow.on('closed', () => {
+    adminWindow = null;
+  });
+
+  return { ok: true, reused: false };
 }
 
 const TRAY_MENU_WIDTH = 236;
@@ -1498,11 +1642,49 @@ function psSingleQuote(str) {
   return `'${String(str || '').replace(/'/g, "''")}'`;
 }
 
-function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath }) {
+function getSharedStoreUpdaterDir() {
+  try {
+    const homeDir = os.homedir();
+    if (homeDir) {
+      const dir = path.join(homeDir, '.sussurro-updater');
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    }
+  } catch (e) {}
+  return os.tmpdir();
+}
+
+function getWingetResultFilePath() {
+  return path.join(getSharedStoreUpdaterDir(), 'winget-result.json');
+}
+
+function readExternalWingetResult() {
+  try {
+    const p = getWingetResultFilePath();
+    if (!fs.existsSync(p)) return null;
+    const raw = fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearExternalWingetResult() {
+  try {
+    const p = getWingetResultFilePath();
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch (e) {}
+}
+
+function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath, resultPath, targetVersion }) {
   const safePid = Math.max(0, Number(appPid) || 0);
   const safeMode = mode === 'store' ? 'store' : 'winget';
   const safeFallback = openStoreFallback ? '$true' : '$false';
-  const safeLogPath = psSingleQuote(logPath || path.join(os.tmpdir(), 'sussurro-store-updater.log'));
+  const safeLogPath = psSingleQuote(logPath || path.join(getSharedStoreUpdaterDir(), 'sussurro-store-updater.log'));
+  const safeResultPath = psSingleQuote(resultPath || getWingetResultFilePath());
+  const safeTargetVersion = psSingleQuote(targetVersion || '');
   return [
     "$ErrorActionPreference = 'SilentlyContinue'",
     `$appPid = ${safePid}`,
@@ -1513,8 +1695,16 @@ function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath })
     `$mode = ${psSingleQuote(safeMode)}`,
     `$openStoreFallback = ${safeFallback}`,
     `$logPath = ${safeLogPath}`,
+    `$resultPath = ${safeResultPath}`,
+    `$targetVer = ${safeTargetVersion}`,
     'function Write-UpdLog([string]$msg) {',
     '  try { Add-Content -Path $logPath -Value "[$(Get-Date -Format o)] [StoreHelper] $msg" } catch {}',
+    '}',
+    'function Write-WingetResult([string]$status, [string]$fromVer, [string]$toVer, [int]$code) {',
+    '  try {',
+    '    $payload = @{ status = $status; fromVersion = $fromVer; toVersion = $toVer; targetVersion = $targetVer; exitCode = $code; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } | ConvertTo-Json -Compress',
+    '    [System.IO.File]::WriteAllText($resultPath, $payload, [System.Text.UTF8Encoding]::new($false))',
+    '  } catch {}',
     '}',
     '$deadline = (Get-Date).AddSeconds(20)',
     'while ((Get-Date) -lt $deadline) {',
@@ -1531,19 +1721,43 @@ function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath })
     'Write-UpdLog "Iniciado mode=$mode verBefore=$verBefore family=$familyBefore"',
     '$needStoreFallback = $false',
     "if ($mode -eq 'winget') {",
+    '  $wingetExe = $null',
     '  $wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue',
-    '  if ($wingetCmd) {',
-    '    Write-UpdLog "Executando winget upgrade --id $storeId --source msstore"',
-    "    $proc = Start-Process -FilePath $wingetCmd.Source -ArgumentList @('upgrade', '--id', $storeId, '--exact', '--source', 'msstore', '--silent', '--accept-package-agreements', '--accept-source-agreements') -WindowStyle Hidden -Wait -PassThru",
-    '    $exitCode = if ($proc) { [int]$proc.ExitCode } else { -1 }',
-    '    Write-UpdLog "winget ExitCode=$exitCode"',
+    '  if ($wingetCmd) { $wingetExe = $wingetCmd.Source }',
+    '  if (-not $wingetExe) {',
+    "    $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\winget.exe'",
+    '    if (Test-Path $aliasPath) { $wingetExe = $aliasPath }',
+    '  }',
+    '  if ($wingetExe) {',
+    '    Write-UpdLog "Atualizando catalogo msstore do winget..."',
+    "    $srcProc = Start-Process -FilePath $wingetExe -ArgumentList @('source', 'update', '--name', 'msstore', '--disable-interactivity') -WindowStyle Hidden -PassThru",
+    '    if ($srcProc) { $null = $srcProc.WaitForExit(15000) }',
+    '    Write-UpdLog "Executando winget upgrade --id $storeId --source msstore --include-unknown --force"',
+    "    $proc = Start-Process -FilePath $wingetExe -ArgumentList @('upgrade', '--id', $storeId, '--exact', '--source', 'msstore', '--include-unknown', '--force', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') -WindowStyle Hidden -PassThru",
+    '    if ($proc -and -not $proc.WaitForExit(120000)) { try { $proc.Kill() } catch {}; $exitCode = -2 } else { $exitCode = if ($proc) { [int]$proc.ExitCode } else { -1 } }',
+    '    Write-UpdLog "winget upgrade ExitCode=$exitCode"',
     '    $pkgMid = Get-AppxPackage -Name $pkgName | Select-Object -First 1',
     '    $verMid = if ($pkgMid) { [string]$pkgMid.Version } else { "" }',
-    '    if ($exitCode -ne 0 -and $exitCode -ne -1978335189 -and ($verMid -eq $verBefore) -and $openStoreFallback) {',
-    '      $needStoreFallback = $true',
+    '    if ($verMid -eq $verBefore) {',
+    '      Write-UpdLog "Upgrade nao alterou versao ($verMid). Tentando winget install --force --source msstore..."',
+    "      $instProc = Start-Process -FilePath $wingetExe -ArgumentList @('install', '--id', $storeId, '--exact', '--source', 'msstore', '--force', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') -WindowStyle Hidden -PassThru",
+    '      if ($instProc -and -not $instProc.WaitForExit(120000)) { try { $instProc.Kill() } catch {}; $instCode = -2 } else { $instCode = if ($instProc) { [int]$instProc.ExitCode } else { -1 } }',
+    '      Write-UpdLog "winget install --force ExitCode=$instCode"',
+    '      $exitCode = $instCode',
+    '      $pkgMid = Get-AppxPackage -Name $pkgName | Select-Object -First 1',
+    '      $verMid = if ($pkgMid) { [string]$pkgMid.Version } else { "" }',
+    '    }',
+    '    if ($verMid -and ($verMid -ne $verBefore)) {',
+    '      Write-UpdLog "winget atualizou com sucesso para $verMid"',
+    "      Write-WingetResult 'ok' $verBefore $verMid $exitCode",
+    '    } else {',
+    '      Write-UpdLog "winget nao atualizou o pacote (ver=$verMid, exitCode=$exitCode). Marcando falha."',
+    "      Write-WingetResult 'failed' $verBefore $verMid $exitCode",
+    '      if ($openStoreFallback) { $needStoreFallback = $true }',
     '    }',
     '  } else {',
     '    Write-UpdLog "winget.exe nao encontrado"',
+    "    Write-WingetResult 'failed' $verBefore $verBefore -404",
     '    if ($openStoreFallback) { $needStoreFallback = $true }',
     '  }',
     '} else {',
@@ -1551,6 +1765,7 @@ function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath })
     '}',
     'if ($needStoreFallback) {',
     '  Write-UpdLog "Abrindo Microsoft Store e aguardando atualizacao..."',
+    '  try { Get-CimInstance -Namespace "root\\cimv2\\mdm\\dmmap" -ClassName "MDM_EnterpriseModernAppManagement_AppManagement01" | Invoke-CimMethod -MethodName UpdateScanMethod | Out-Null } catch {}',
     '  Start-Process $storeUri',
     '  $pollUntil = (Get-Date).AddMinutes(4)',
     '  while ((Get-Date) -lt $pollUntil) {',
@@ -1570,13 +1785,14 @@ function buildStoreUpdaterPsScript({ appPid, mode, openStoreFallback, logPath })
     '  Start-Sleep -Milliseconds 600',
     '  Start-Process -FilePath "explorer.exe" -ArgumentList "shell:AppsFolder\\${familyFinal}!${appId}"',
     '}',
+    "try { schtasks.exe /Delete /TN 'SussurroStoreUpdateHelper' /F | Out-Null } catch {}",
     'try { Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue } catch {}'
   ].join('\r\n');
 }
 
 function launchUnpackagedPowerShellScript(scriptPath) {
   return new Promise((resolve) => {
-    const tmpDir = os.tmpdir();
+    const workDir = getSharedStoreUpdaterDir();
     const psExe = 'powershell.exe';
     const targetCmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath}"`;
 
@@ -1584,12 +1800,12 @@ function launchUnpackagedPowerShellScript(scriptPath) {
     const wmiCommand = [
       "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
       '$startup.ShowWindow = 0',
-      `$res = ([wmiclass]'Win32_Process').Create(${psSingleQuote(targetCmd)}, ${psSingleQuote(tmpDir)}, $startup)`,
+      `$res = ([wmiclass]'Win32_Process').Create(${psSingleQuote(targetCmd)}, ${psSingleQuote(workDir)}, $startup)`,
       'if (-not $res -or $res.ReturnValue -ne 0) { exit 1 }'
     ].join('; ');
 
     execFile(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', wmiCommand], {
-      cwd: tmpDir,
+      cwd: workDir,
       timeout: 5000,
       windowsHide: true
     }, (wmiErr) => {
@@ -1605,9 +1821,9 @@ function launchUnpackagedPowerShellScript(scriptPath) {
         '/Create', '/F', '/TN', taskName,
         '/SC', 'ONCE', '/ST', '23:59',
         '/TR', targetCmd
-      ], { cwd: tmpDir, timeout: 4000, windowsHide: true }, (createErr) => {
+      ], { cwd: workDir, timeout: 4000, windowsHide: true }, (createErr) => {
         if (!createErr) {
-          execFile('schtasks.exe', ['/Run', '/TN', taskName], { cwd: tmpDir, timeout: 4000, windowsHide: true }, (runErr) => {
+          execFile('schtasks.exe', ['/Run', '/TN', taskName], { cwd: workDir, timeout: 4000, windowsHide: true }, (runErr) => {
             if (!runErr) {
               updaterLog('info', '[StoreUpdater] Helper iniciado via schtasks fora do pacote MSIX.');
               return resolve({ ok: true, launcher: 'schtasks' });
@@ -1622,7 +1838,7 @@ function launchUnpackagedPowerShellScript(scriptPath) {
       function fallbackSpawn() {
         try {
           const child = spawn(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath], {
-            cwd: tmpDir,
+            cwd: workDir,
             detached: true,
             stdio: 'ignore',
             windowsHide: true
@@ -1639,21 +1855,86 @@ function launchUnpackagedPowerShellScript(scriptPath) {
   });
 }
 
-ipcMain.handle('get-store-updater-status', async (_event, targetVersion) => {
-  const hasWinget = await checkWingetAvailable();
-  const cleanTarget = String(targetVersion || '').replace(/^v/i, '').trim();
+function resolveWingetFailureState(cleanTarget = '') {
+  const currentVersion = String(app.getVersion() || '').replace(/^v/i, '').trim();
   const st = readStoreUpdaterState();
+  const extResult = readExternalWingetResult();
+  let stateChanged = false;
+  const patch = {};
+
+  if (st.pendingWingetAttempt && st.pendingWingetAttempt.fromVersion) {
+    const attemptFrom = String(st.pendingWingetAttempt.fromVersion).replace(/^v/i, '').trim();
+    const attemptTarget = String(st.pendingWingetAttempt.targetVersion || '').replace(/^v/i, '').trim();
+    if (attemptFrom === currentVersion) {
+      // O aplicativo reiniciou ainda na mesma versão após tentar atualizar via winget -> falhou
+      patch.wingetFailed = true;
+      patch.wingetFailedFromVersion = attemptFrom;
+      patch.wingetFailedTargetVersion = attemptTarget || cleanTarget || '';
+      patch.wingetFailedAt = Date.now();
+      patch.pendingWingetAttempt = null;
+      stateChanged = true;
+      updaterLog('warn', `[StoreUpdater] Tentativa anterior via winget falhou (continuou na v${currentVersion}). Desabilitando winget para esta atualização.`);
+    } else {
+      // A versão mudou! Verifica se foi o próprio winget ou se o fallback da Store precisou assumir
+      if (extResult && extResult.status === 'failed' && (!extResult.fromVersion || extResult.fromVersion === attemptFrom)) {
+        patch.wingetFailed = true;
+        patch.wingetFailedFromVersion = currentVersion;
+        patch.wingetFailedTargetVersion = cleanTarget || attemptTarget || '';
+        patch.wingetFailedAt = Date.now();
+      } else {
+        patch.wingetFailed = false;
+        patch.wingetFailedFromVersion = '';
+        patch.wingetFailedTargetVersion = '';
+      }
+      patch.pendingWingetAttempt = null;
+      stateChanged = true;
+    }
+  } else if (extResult && extResult.status === 'failed') {
+    const resTarget = String(extResult.targetVersion || '').replace(/^v/i, '').trim();
+    const resFrom = String(extResult.fromVersion || '').replace(/^v/i, '').trim();
+    if ((resFrom && resFrom === currentVersion) || (cleanTarget && resTarget && resTarget === cleanTarget)) {
+      if (!st.wingetFailed || st.wingetFailedTargetVersion !== (cleanTarget || resTarget)) {
+        patch.wingetFailed = true;
+        patch.wingetFailedFromVersion = currentVersion;
+        patch.wingetFailedTargetVersion = cleanTarget || resTarget || '';
+        patch.wingetFailedAt = Date.now();
+        stateChanged = true;
+      }
+    }
+  }
+
+  const nextSt = stateChanged ? { ...st, ...patch } : st;
+  if (stateChanged) {
+    writeStoreUpdaterState(patch);
+  }
+
+  const wingetFailed = Boolean(
+    nextSt.wingetFailed && (
+      nextSt.wingetFailedFromVersion === currentVersion ||
+      (cleanTarget && nextSt.wingetFailedTargetVersion === cleanTarget)
+    )
+  );
+
+  return { state: nextSt, wingetFailed };
+}
+
+ipcMain.handle('get-store-updater-status', async (_event, targetVersion) => {
+  const hasWingetRaw = await checkWingetAvailable();
+  const cleanTarget = String(targetVersion || '').replace(/^v/i, '').trim();
+  const { state: st, wingetFailed } = resolveWingetFailureState(cleanTarget);
   const lastAt = Number(st.lastAutoAt || 0);
   const sameVersionRecently = Boolean(
     cleanTarget &&
     st.lastAutoVersion === cleanTarget &&
     (Date.now() - lastAt) < STORE_AUTO_ATTEMPT_COOLDOWN_MS
   );
+  const effectiveHasWinget = hasWingetRaw && !wingetFailed;
   return {
     isWindowsStore: !!process.windowsStore,
-    hasWinget,
+    hasWinget: effectiveHasWinget,
+    wingetFailed,
     isInTray: isWindowInTray(),
-    canAutoTrigger: process.platform === 'win32' && !!process.windowsStore && hasWinget && Boolean(cleanTarget) && !sameVersionRecently
+    canAutoTrigger: process.platform === 'win32' && !!process.windowsStore && effectiveHasWinget && Boolean(cleanTarget) && !sameVersionRecently
   };
 });
 
@@ -1673,11 +1954,20 @@ ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
   const isAuto = !!opts?.auto;
   const targetVersion = String(opts?.targetVersion || '').replace(/^v/i, '').trim();
   const reopenInTray = typeof opts?.reopenInTray === 'boolean' ? opts.reopenInTray : isWindowInTray();
+  const currentVersion = String(app.getVersion() || '').replace(/^v/i, '').trim();
 
   const patch = {};
   if (targetVersion) {
     patch.lastAutoVersion = targetVersion;
     patch.lastAutoAt = Date.now();
+  }
+  if (mode === 'winget') {
+    clearExternalWingetResult();
+    patch.pendingWingetAttempt = {
+      fromVersion: currentVersion,
+      targetVersion,
+      at: Date.now()
+    };
   }
   if (reopenInTray) {
     patch.reopenInTray = true;
@@ -1687,23 +1977,45 @@ ipcMain.handle('trigger-windows-store-update', async (_event, opts = {}) => {
     writeStoreUpdaterState(patch);
   }
 
-  const scriptPath = path.join(os.tmpdir(), 'sussurro-store-updater.ps1');
-  const logPath = getUpdaterLogPath() || path.join(os.tmpdir(), 'sussurro-store-updater.log');
+  const helperDir = getSharedStoreUpdaterDir();
+  const scriptPath = path.join(helperDir, 'sussurro-store-updater.ps1');
+  const resultPath = getWingetResultFilePath();
+  const logPath = getUpdaterLogPath() || path.join(helperDir, 'sussurro-store-updater.log');
   try {
     const psContent = buildStoreUpdaterPsScript({
       appPid: process.pid,
       mode,
       openStoreFallback: !isAuto,
-      logPath
+      logPath,
+      resultPath,
+      targetVersion
     });
     fs.writeFileSync(scriptPath, psContent, 'utf8');
   } catch (err) {
     updaterLog('error', '[StoreUpdater] Erro ao gravar script PowerShell:', err);
+    if (mode === 'winget') {
+      writeStoreUpdaterState({
+        pendingWingetAttempt: null,
+        wingetFailed: true,
+        wingetFailedFromVersion: currentVersion,
+        wingetFailedTargetVersion: targetVersion,
+        wingetFailedAt: Date.now()
+      });
+    }
     return { ok: false, error: err.message };
   }
 
   const launched = await launchUnpackagedPowerShellScript(scriptPath);
   if (!launched.ok) {
+    if (mode === 'winget') {
+      writeStoreUpdaterState({
+        pendingWingetAttempt: null,
+        wingetFailed: true,
+        wingetFailedFromVersion: currentVersion,
+        wingetFailedTargetVersion: targetVersion,
+        wingetFailedAt: Date.now()
+      });
+    }
     return launched;
   }
 
@@ -1886,22 +2198,40 @@ ipcMain.on('set-window-layout', (_event, payload = {}) => {
   }
 });
 
-ipcMain.on('window-minimize', () => {
-  if (mainWindow) mainWindow.minimize();
+ipcMain.on('window-minimize', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  if (win && !win.isDestroyed()) win.minimize();
 });
 
-ipcMain.on('window-maximize', () => {
-  if (mainWindow && mainWindow.isMaximizable()) {
-    if (mainWindow.isMaximized()) {
-      mainWindow.unmaximize();
+ipcMain.on('window-maximize', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  if (win && !win.isDestroyed() && win.isMaximizable()) {
+    if (win.isMaximized()) {
+      win.unmaximize();
     } else {
-      mainWindow.maximize();
+      win.maximize();
     }
   }
 });
 
-ipcMain.on('window-close', () => {
-  if (mainWindow) mainWindow.close();
+ipcMain.on('window-close', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  if (win && !win.isDestroyed()) win.close();
+});
+
+ipcMain.handle('open-admin-window', (_event, payload = {}) => {
+  return createOrFocusAdminWindow({
+    initialTab: payload && typeof payload.initialTab === 'string' ? payload.initialTab : 'users'
+  });
+});
+
+ipcMain.on('admin-join-room', (_event, payload = {}) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    bringMainWindowToFront();
+    try {
+      mainWindow.webContents.send('admin-join-room-request', payload || {});
+    } catch (e) {}
+  }
 });
 
 ipcMain.handle('set-always-on-top', (_event, enabled) => {
@@ -1920,6 +2250,9 @@ ipcMain.handle('sync-admin-devtools-access', async (_event, payload = {}) => {
   if (!idToken || !uid) {
     isAdminDevToolsAllowed = false;
     enforceDevToolsPolicyOnWindow(mainWindow);
+    if (adminWindow && !adminWindow.isDestroyed()) {
+      try { adminWindow.close(); } catch (e) {}
+    }
     return { allowed: false };
   }
   const verified = await verifyFirebaseAdminToken(idToken, payload.dbUrl);
@@ -1928,6 +2261,12 @@ ipcMain.handle('sync-admin-devtools-access', async (_event, payload = {}) => {
   }
   isAdminDevToolsAllowed = !!verified;
   enforceDevToolsPolicyOnWindow(mainWindow);
+  if (adminWindow && !adminWindow.isDestroyed()) {
+    enforceDevToolsPolicyOnWindow(adminWindow);
+    if (!isAdminDevToolsAllowed) {
+      try { adminWindow.close(); } catch (e) {}
+    }
+  }
   return { allowed: isAdminDevToolsAllowed };
 });
 
@@ -2065,7 +2404,7 @@ function getWindowPidFromSourceId(sourceId) {
     const hwnd = match[1];
     const { execFile } = require('child_process');
     const script = `(Get-Process | Where-Object { [int64]$_.MainWindowHandle -eq ${hwnd} } | Select-Object -First 1).Id`;
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 6000, windowsHide: true }, (err, stdout) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 1200, windowsHide: true }, (err, stdout) => {
       const pid = parseInt(String(stdout || '').trim(), 10);
       resolve(!err && pid > 0 ? pid : null);
     });
@@ -2134,12 +2473,28 @@ ipcMain.on('set-selected-source-id', (event, sourceId) => {
 });
 
 ipcMain.handle('get-desktop-sources', async () => {
+  const fetchWithTimeout = (opts, ms) => Promise.race([
+    desktopCapturer.getSources(opts),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('desktopCapturer timeout')), ms))
+  ]);
+
   try {
-    const sources = await desktopCapturer.getSources({
-      types: ['window', 'screen'],
-      thumbnailSize: { width: 480, height: 270 },
-      fetchWindowIcons: true
-    });
+    let sources;
+    try {
+      sources = await fetchWithTimeout({
+        types: ['window', 'screen'],
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: true
+      }, 4500);
+    } catch (winEnumErr) {
+      console.warn('[ScreenCapture] Enumeração completa de janelas demorou/falhou, buscando apenas telas:', winEnumErr?.message || winEnumErr);
+      sources = await fetchWithTimeout({
+        types: ['screen'],
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: false
+      }, 2500);
+    }
+
     return sources.map(source => ({
       id: source.id,
       name: source.name,

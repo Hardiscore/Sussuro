@@ -75,10 +75,16 @@ import {
   adminDismissUsageAlert,
   RTDB_SPARK_MONTHLY_LIMIT_BYTES,
   CF_SFU_MONTHLY_LIMIT_BYTES,
+  RTDB_GLOBAL_HOURLY_READS_LIMIT,
+  RTDB_PER_USER_HOURLY_READS_LIMIT,
+  RTDB_SPARK_MAX_CONNECTIONS,
   fetchSfuGlobalConfig,
   saveSfuGlobalConfig,
   probeSfuEndpoint,
-  adminFetchCloudflareGraphqlUsage
+  adminFetchCloudflareGraphqlUsage,
+  sanitizeCustomAvatarUrl,
+  uploadUserAvatarToR2,
+  deleteUserAvatarFromR2
 } from './firebase-config.js';
 
 const APP_SESSION_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -99,6 +105,43 @@ try {
     registerBackground: () => {},
     registerAccessory: () => {},
     config: { bgPreset: 'none', colorFilter: 'none', selectedAccessory: 'none' }
+  };
+}
+
+if (videoEffects && typeof videoEffects === 'object') {
+  videoEffects.onError = (err, phase) => {
+    try {
+      recordUserTelemetryLog({
+        level: 'error',
+        category: 'camera-fx',
+        message: `Erro nos efeitos de câmera (${phase || 'runtime'}): ${err?.message || err}`,
+        details: err?.stack || null,
+        immediate: true
+      });
+    } catch (e) {}
+  };
+  videoEffects.onPipelineFallback = (err) => {
+    try {
+      recordUserTelemetryLog({
+        level: 'error',
+        category: 'camera-fx',
+        message: `Fallback de segurança ativado na câmera (IA desativada após falha/atraso): ${err?.message || err}`,
+        details: err?.stack || null,
+        immediate: true
+      });
+      state.bgPreset = 'none';
+      state.selectedAccessory = 'none';
+      StorageService.set(STORAGE_KEYS.BG_PRESET, 'none');
+      StorageService.set(STORAGE_KEYS.ACCESSORY, 'none');
+      document.querySelectorAll('.bg-preset-card').forEach(c => {
+        c.classList.toggle('active', c.getAttribute('data-bg') === 'none');
+      });
+      document.querySelectorAll('.acc-card').forEach(c => {
+        c.classList.toggle('active', c.getAttribute('data-acc') === 'none');
+      });
+      updateAvatarVisuals();
+      showLayoutNotification('⚠️ Filtro/fundo da câmera foi desativado automaticamente para evitar travamentos.', 5000);
+    } catch (e) {}
   };
 }
 
@@ -302,6 +345,10 @@ function bindVideoStreamSafely(videoEl, stream, onPlayBlocked = null) {
       clearTimeout(videoEl._frameRecoveryTimer);
       videoEl._frameRecoveryTimer = null;
     }
+    if (videoEl._frameRecoveryTimer2) {
+      clearTimeout(videoEl._frameRecoveryTimer2);
+      videoEl._frameRecoveryTimer2 = null;
+    }
   }
 
   if (primaryTrack) {
@@ -320,20 +367,26 @@ function bindVideoStreamSafely(videoEl, stream, onPlayBlocked = null) {
     }
   }
 
-  if (stream && primaryTrack && !videoEl._frameRecoveryTimer) {
-    videoEl._frameRecoveryTimer = setTimeout(() => {
-      videoEl._frameRecoveryTimer = null;
+  const scheduleRecoveryAttempt = (delayMs, timerField) => {
+    if (!stream || !primaryTrack || videoEl[timerField]) return;
+    videoEl[timerField] = setTimeout(() => {
+      videoEl[timerField] = null;
       if (!videoEl.isConnected || videoEl.srcObject !== stream) return;
       if (videoEl.style.display === 'none') return;
       const trackNow = (stream.getVideoTracks?.().find(t => t.id === primaryTrack.id)) || primaryTrack;
-      if (trackNow && trackNow.readyState === 'live' && !trackNow.muted && videoEl.videoWidth === 0) {
+      if (trackNow && trackNow.readyState === 'live' && videoEl.videoWidth === 0) {
         console.warn('[Video] Reanexando srcObject após vídeo sem frames');
         videoEl.srcObject = null;
         videoEl.srcObject = stream;
         videoEl._boundVideoTrackId = trackNow.id;
         videoEl.play().catch(() => {});
       }
-    }, 1800);
+    }, delayMs);
+  };
+
+  if (stream && primaryTrack) {
+    scheduleRecoveryAttempt(1500, '_frameRecoveryTimer');
+    scheduleRecoveryAttempt(3800, '_frameRecoveryTimer2');
   }
 
   if (stream && (streamChanged || videoEl.paused)) {
@@ -712,7 +765,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '2.1.1';
+export const APP_VERSION = '2.1.2';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -759,19 +812,21 @@ async function checkWindowsStoreUpdateOnStartup(installedVersion, options = {}) 
     const baseVersion = installedVersion || APP_VERSION;
     if (compareVersions(ghInfo.latestTag, baseVersion) > 0) {
       let hasWinget = false;
+      let wingetFailed = false;
       let canAutoTrigger = false;
       let isInTray = false;
       if (window.electronAPI && typeof window.electronAPI.getStoreUpdaterStatus === 'function') {
         try {
           const st = await window.electronAPI.getStoreUpdaterStatus(ghInfo.latestTag);
           hasWinget = !!st?.hasWinget;
+          wingetFailed = !!st?.wingetFailed;
           isInTray = !!st?.isInTray;
           canAutoTrigger = !!st?.canAutoTrigger && !state.isInCall;
         } catch (e) {}
       }
 
       // Minimizado na bandeja e fora de chamada: atualiza silenciosamente sem exibir aviso e reabre na bandeja
-      if (isInTray && !state.isInCall && canAutoTrigger && hasWinget) {
+      if (isInTray && !state.isInCall && canAutoTrigger && hasWinget && !wingetFailed) {
         await triggerWindowsStoreUpdateFlow('winget', ghInfo.latestTag, true, true);
         return;
       }
@@ -781,6 +836,7 @@ async function checkWindowsStoreUpdateOnStartup(installedVersion, options = {}) 
       showAppUpdateReadyModal(ghInfo.latestTag, {
         isStore: true,
         hasWinget,
+        wingetFailed,
         autoTrigger: canAutoTrigger
       });
     }
@@ -833,6 +889,7 @@ const state = {
   fixedLockSlots: [],
   fixedLockRoom: null,
   activeSpeakerId: 'local',
+  hideCamerasOff: false,
   // Volumes individuais de participantes remotos (0 a 200)
   peerVolumes: {},
   // Sons de feedback para microfone e PTT
@@ -857,7 +914,7 @@ const state = {
   accessoryConfig: savedPrefs.accessoryConfig,
   colorFilter: savedPrefs.colorFilter,
   rpgGestureMode: savedPrefs.rpgGestureMode,
-  // Modo econômico "Pc da Hayfa" (salvo apenas localmente)
+  // Modo econômico "Vivobook" (chave antiga mantida para preservar preferência salva)
   hayfaPcMode: savedPrefs.hayfaPcMode,
   audioPriorityMode: savedPrefs.audioPriorityMode,
   // Preferências exclusivas do celular (Android / iOS PWA)
@@ -1439,9 +1496,11 @@ async function initApp() {
   setupAuthLifecycle();
 
   watchMicPermissionRecovery();
-  await setupIncomingInviteHandling().catch((err) => {
-    console.warn('[Invite] Erro ao verificar convite pendente:', err);
-  });
+  if (!isAdminStandaloneWindow()) {
+    await setupIncomingInviteHandling().catch((err) => {
+      console.warn('[Invite] Erro ao verificar convite pendente:', err);
+    });
+  }
 
   window.__APP_INITIALIZED__ = true;
   const btnJoin = document.getElementById('btn-join-room');
@@ -1504,7 +1563,7 @@ function setupElectronTitlebar() {
       });
     }
 
-    if (typeof window.electronAPI.getAppVersion === 'function') {
+    if (!isAdminStandaloneWindow() && typeof window.electronAPI.getAppVersion === 'function') {
       window.electronAPI.getAppVersion().then((info) => {
         if (info && info.isWindowsStore) {
           const installedVer = info.version || APP_VERSION;
@@ -1527,7 +1586,26 @@ function setupElectronTitlebar() {
       });
     }
 
-    if (typeof window.electronAPI.setWindowLayout === 'function') {
+    if (!isAdminStandaloneWindow() && typeof window.electronAPI.onAdminJoinRoomRequest === 'function') {
+      window.electronAPI.onAdminJoinRoomRequest((payload) => {
+        if (payload && payload.roomId) {
+          enterAdminRoomMode(payload.roomId, {
+            adminMonitor: !!payload.adminMonitor,
+            meta: payload.meta || {}
+          });
+        }
+      });
+    }
+
+    if (isAdminStandaloneWindow() && typeof window.electronAPI.onAdminWindowFocus === 'function') {
+      window.electronAPI.onAdminWindowFocus((payload) => {
+        if (state.authUser && state.isAdmin) {
+          openAdminPanelModal(payload?.initialTab || null);
+        }
+      });
+    }
+
+    if (!isAdminStandaloneWindow() && typeof window.electronAPI.setWindowLayout === 'function') {
       let layoutRafId = null;
       let lastLayoutSignature = '';
       let lastMeasuredLobbyHeight = 560;
@@ -2110,7 +2188,49 @@ function setupAuthLifecycle() {
         syncUserProfileToRtdb(user, { provider: providerId, nickname: state.userName }).catch(() => {});
       }
 
+      const remoteAvatarUrl = sanitizeCustomAvatarUrl(profile?.avatarUrl || '');
+      if (remoteAvatarUrl) {
+        if (state.customAvatar !== remoteAvatarUrl) {
+          state.customAvatar = remoteAvatarUrl;
+          StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, remoteAvatarUrl);
+          if (state.webrtc) {
+            state.webrtc.userInfo.customAvatar = remoteAvatarUrl;
+            state.webrtc.broadcastAvatarViaDataChannel?.();
+          }
+        }
+      } else if (profile && profile.uid && isRemoteHttpUrl(state.customAvatar)) {
+        state.customAvatar = null;
+        try { safeStorage.removeItem(STORAGE_KEYS.CUSTOM_AVATAR); } catch (e) {}
+        if (state.webrtc) {
+          state.webrtc.userInfo.customAvatar = null;
+          state.webrtc.broadcastAvatarViaDataChannel?.();
+        }
+      } else if (typeof state.customAvatar === 'string' && state.customAvatar.startsWith('data:image/')) {
+        const legacyDataUrl = state.customAvatar;
+        (async () => {
+          try {
+            const rawRes = await fetch(legacyDataUrl);
+            let uploadBlob = await rawRes.blob();
+            if (!(uploadBlob.type === 'image/gif' && uploadBlob.size <= 220 * 1024) && uploadBlob.size > 160 * 1024) {
+              const compressed = await compressAvatarToBudget(uploadBlob);
+              uploadBlob = compressed.blob;
+            }
+            const up = await uploadUserAvatarToR2(user, uploadBlob);
+            if (up?.uploaded && up.url && state.authUser?.uid === user.uid && state.customAvatar === legacyDataUrl) {
+              state.customAvatar = up.url;
+              StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, up.url);
+              if (state.webrtc) {
+                state.webrtc.userInfo.customAvatar = up.url;
+                state.webrtc.broadcastAvatarViaDataChannel?.();
+              }
+              applyFiltersAndAvatarVisuals();
+            }
+          } catch (e) {}
+        })();
+      }
+
       initUserModerationSubscription(user).catch(() => {});
+      promotePendingCameraCrashBreadcrumb();
       flushUserLogsToRtdb().catch(() => {});
       syncCurrentUserUsage({ force: false }).catch(() => {});
       startPeriodicUsageSync();
@@ -2124,6 +2244,12 @@ function setupAuthLifecycle() {
       updateAvatarVisuals();
       renderUserSavedRooms();
       updateCreateRoomModalModeUI();
+
+      if (isAdminStandaloneWindow()) {
+        syncAdminStandaloneView();
+        pendingGoogleLoginFlow = false;
+        return;
+      }
 
       if (!state.usernameLocked) {
         pendingGoogleLoginFlow = false;
@@ -2150,11 +2276,17 @@ function setupAuthLifecycle() {
       state.accountHandle = null;
       state.usernameLocked = false;
       closeChooseUsernameModal();
-      closeAdminPanelModal();
+      if (!isAdminStandaloneWindow()) {
+        closeAdminPanelModal();
+      }
       setFriendsPanelOpen(false);
       cleanupUserModerationSubscription();
       cleanupSocialSubscriptions();
       StorageService.setActiveAccount(null);
+      if (isAdminStandaloneWindow()) {
+        syncAdminStandaloneView();
+        return;
+      }
       if (hadSignedInUser && !state.isGuestSession && !state.isInCall) {
         hadSignedInUser = false;
         showLoginScreen();
@@ -2245,6 +2377,7 @@ function syncUserHomeProfileHeader() {
     btnAdmin.classList.toggle('hidden', !(hasAccount && state.isAdmin));
     btnAdmin.classList.toggle('has-alert', !!(hasAccount && state.isAdmin && adminUiState.hasUsageAlert));
   }
+  syncAdminCallButtons();
   if (btnOpenCreateLabel) {
     btnOpenCreateLabel.textContent = hasAccount ? 'Criar ou Entrar em Sala' : 'Entrar em Sala por Código';
   }
@@ -4904,14 +5037,26 @@ async function switchSelectedVideoDevice(deviceId) {
   const selectSettingsCam = document.getElementById('settings-select-cam');
   if (selectLobbyCam) selectLobbyCam.value = deviceId;
   if (selectSettingsCam) selectSettingsCam.value = deviceId;
-  if (state.isInCall && state.webrtc) {
-    await state.webrtc.switchVideoDevice(deviceId);
-  } else {
-    await initLobbyPreview();
-  }
-  if (typeof window.__isSettingsCamPreviewActive === 'function' && window.__isSettingsCamPreviewActive()) {
-    window.__stopSettingsCamPreview?.();
-    await window.__startSettingsCamPreview?.();
+  try {
+    if (state.isInCall && state.webrtc) {
+      await state.webrtc.switchVideoDevice(deviceId);
+    } else {
+      await initLobbyPreview();
+    }
+    if (typeof window.__isSettingsCamPreviewActive === 'function' && window.__isSettingsCamPreviewActive()) {
+      window.__stopSettingsCamPreview?.();
+      await window.__startSettingsCamPreview?.();
+    }
+  } catch (err) {
+    console.error('[Video] Erro ao alternar dispositivo de câmera:', err);
+    recordUserTelemetryLog({
+      level: 'error',
+      category: 'camera',
+      message: `Erro ao trocar câmera: ${err?.message || err}`,
+      details: err?.stack || null,
+      immediate: true
+    });
+    showLayoutNotification('⚠️ Não foi possível alternar para a câmera selecionada.', 4500);
   }
 }
 
@@ -5483,8 +5628,25 @@ async function startCall(roomId, options = {}) {
       recordUserTelemetryLog({
         ...entry,
         roomId: entry?.roomId || state.currentRoomId || roomId,
-        immediate: entry?.level === 'disconnect'
+        immediate: entry?.level === 'disconnect' || entry?.level === 'error' || entry?.category === 'camera'
       });
+    },
+
+    onCameraError: (err, stage) => {
+      const code = err?.code || err?.name || '';
+      let msg = '⚠️ Não foi possível ligar a câmera.';
+      if (stage === 'publish') {
+        msg = '⚠️ Câmera aberta localmente, mas falhou ao enviar para a sala. Se continuar sem imagem, tente desligar e ligar a câmera.';
+      } else if (code === 'MEDIA_TIMEOUT' || code === 'MediaTimeoutError') {
+        msg = '⚠️ A câmera demorou muito para responder (driver/webcam ocupada). Verifique se outro programa está usando a câmera.';
+      } else if (code === 'NotAllowedError' || code === 'PermissionDeniedError') {
+        msg = '⚠️ Permissão da câmera negada pelo navegador/Windows.';
+      } else if (code === 'NotReadableError' || code === 'TrackStartError') {
+        msg = '⚠️ A câmera está ocupada por outro aplicativo (Discord, OBS, navegador) ou bloqueada.';
+      } else if (code === 'NotFoundError' || code === 'DevicesNotFoundError') {
+        msg = '⚠️ Nenhuma câmera conectada foi encontrada.';
+      }
+      showLayoutNotification(msg, 5500);
     },
 
     onNoAudioWarning: (warningMsg) => {
@@ -5907,13 +6069,18 @@ function leaveCall(options = {}) {
   staleStageCleanupTimer = null;
   focusedScreenTileId = null;
   screenParticipantsCollapsed = false;
+  state.hideCamerasOff = false;
   const grid = document.getElementById('video-grid');
   if (tileLocal && grid && tileLocal.parentElement !== grid) {
     grid.prepend(tileLocal);
   }
+  tileLocal?.classList.remove('camera-off-hidden');
+  document.getElementById('cam-filter-restore-btn')?.remove();
+  document.getElementById('cam-filter-empty-state')?.remove();
   const tiles = grid.querySelectorAll('.video-tile:not(#tile-local)');
   tiles.forEach(t => t.remove());
   document.getElementById('screen-share-stage')?.remove();
+  clearScreenDockStyles(grid);
   grid.classList.remove('has-screen-share', 'has-room-stage', 'participants-collapsed');
   grid.setAttribute('data-count', '1');
 
@@ -5959,7 +6126,7 @@ function applyObserverModeUi() {
   document.documentElement.classList.toggle('admin-monitor-mode', isAdminMon);
   document.getElementById('tile-local')?.classList.toggle('observer-hidden', isPureObserver || isAdminMon);
   document.getElementById('call-admin-monitor-badge')?.classList.toggle('hidden', !isAdminMon);
-  document.getElementById('btn-call-open-admin')?.classList.toggle('hidden', !isAdminMon);
+  syncAdminCallButtons();
   updateWhisperButton();
   syncMobileMenuState();
 }
@@ -6415,7 +6582,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       <video autoplay playsinline muted></video>
       <audio autoplay playsinline id="audio-${peerId}"></audio>
       <div class="avatar-fallback ${peerInfo.role === 'mestre' ? 'mestre' : ''} ${peerInfo.customAvatar ? 'has-custom-img' : ''}" id="avatar-${peerId}" style="display: none;">
-        <img class="avatar-pngtuber-img" id="avatar-img-${peerId}" src="${peerInfo.customAvatar || ''}" alt="Avatar" style="display: ${peerInfo.customAvatar ? 'block' : 'none'};" />
+        <img class="avatar-pngtuber-img" id="avatar-img-${peerId}" alt="Avatar" style="display: ${peerInfo.customAvatar ? 'block' : 'none'};" />
         <div id="avatar-icon-wrap-${peerId}" style="display: ${peerInfo.customAvatar ? 'none' : 'flex'}; flex-direction: column; align-items: center; justify-content: center;">
           <span class="avatar-class-icon" style="font-size: 32px; margin-bottom: 6px;">${peerInfo.classIcon || '⚔️'}</span>
           <span class="avatar-name" style="font-size: 13px; font-weight: 600; color: var(--text-bright); text-align: center; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(peerInfo.name || 'Aventureiro')}</span>
@@ -6485,6 +6652,21 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
     `;
 
     grid.appendChild(tile);
+    const initialAvatarImg = document.getElementById(`avatar-img-${peerId}`);
+    const initialAvatarBox = document.getElementById(`avatar-${peerId}`);
+    const initialIconWrap = document.getElementById(`avatar-icon-wrap-${peerId}`);
+    if (initialAvatarImg) {
+      applyAvatarImgWithRetry(initialAvatarImg, peerInfo.customAvatar || '', {
+        onTempFallback: () => {
+          initialAvatarBox?.classList.remove('has-custom-img');
+          if (initialIconWrap) initialIconWrap.style.display = 'flex';
+        },
+        onRestored: () => {
+          initialAvatarBox?.classList.add('has-custom-img');
+          if (initialIconWrap) initialIconWrap.style.display = 'none';
+        }
+      });
+    }
     updatePeerModerationBadge(peerId, peerInfo);
 
     // Clique duplo para tela cheia
@@ -6567,7 +6749,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
   );
   const peerConnData = state.webrtc?.peers?.get(peerId);
   const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
-  const pauseRemoteVideo = !!(state.mobileAudioOnlyMode || peerConnData && state.webrtc?._autoAudioOnlyPaused);
+  const pauseRemoteVideo = !!(state.mobileAudioOnlyMode || (peerConnData && (state.webrtc?._autoAudioOnlyPaused || peerConnData.videoPausedByVivobook)));
   const isVideoVisible = !pauseRemoteVideo && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideoTrack || hasActiveCamGrace)));
 
   if (avatarEl && video) {
@@ -6853,11 +7035,383 @@ function notifyScreenViewing(sharerId, watching, attempt = 0) {
 
 let focusedScreenTileId = null;
 let screenParticipantsCollapsed = false;
+let screenStageResizeRaf = null;
+
+function isTileCameraOn(tile) {
+  if (!tile) return false;
+  if (tile.classList.contains('screen-share') || tile.classList.contains('is-screen-sharing') || tile.classList.contains('is-room-staged')) {
+    return true;
+  }
+  if (tile.id === 'tile-local') {
+    return !state.isVideoOff;
+  }
+  if (tile.id && tile.id.startsWith('tile-')) {
+    const peerId = tile.id.slice(5);
+    const peerInfo = state.webrtc?.peers?.get(peerId)?.peerInfo || peerTileCache.get(peerId);
+    const videoEl = tile.querySelector('video');
+    const isVideoDomShown = !!(videoEl && videoEl.style.display !== 'none' && videoEl.srcObject);
+    if (state.mobileAudioOnlyMode) {
+      return peerInfo ? (peerInfo.videoOff === false) : isVideoDomShown;
+    }
+    if (peerInfo && typeof peerInfo.videoOff === 'boolean') {
+      return !peerInfo.videoOff || isVideoDomShown;
+    }
+    return isVideoDomShown;
+  }
+  return false;
+}
+
+function syncCameraOffFilter(grid = document.getElementById('video-grid')) {
+  if (!grid) return { visibleCamCount: 0, hiddenCamCount: 0 };
+  const active = !!state.hideCamerasOff;
+  let visibleCamCount = 0;
+  let hiddenCamCount = 0;
+
+  grid.querySelectorAll('.empty-slot').forEach((slot) => {
+    slot.classList.toggle('camera-off-hidden', active);
+  });
+
+  grid.querySelectorAll('.video-tile:not(.empty-slot):not(.observer-hidden):not(.screen-share):not(.is-screen-sharing)').forEach((tile) => {
+    if (tile.classList.contains('is-room-staged')) {
+      tile.classList.remove('camera-off-hidden');
+      visibleCamCount++;
+      return;
+    }
+    if (!active) {
+      tile.classList.remove('camera-off-hidden');
+      visibleCamCount++;
+      return;
+    }
+    const camOn = isTileCameraOn(tile);
+    tile.classList.toggle('camera-off-hidden', !camOn);
+    if (camOn) visibleCamCount++;
+    else hiddenCamCount++;
+  });
+
+  grid.classList.toggle('filter-cameras-on', active);
+
+  const container = grid.closest('.video-grid-container');
+  if (container) {
+    let restoreBtn = document.getElementById('cam-filter-restore-btn');
+    let emptyEl = document.getElementById('cam-filter-empty-state');
+
+    const hasStageContent = !!grid.querySelector('#screen-stage-tiles .video-tile');
+
+    if (active && state.isInCall) {
+      if (visibleCamCount === 0 && !hasStageContent) {
+        if (!emptyEl) {
+          emptyEl = document.createElement('div');
+          emptyEl.id = 'cam-filter-empty-state';
+          emptyEl.className = 'cam-filter-empty-state';
+          emptyEl.innerHTML = `
+            <div>📷 Nenhuma pessoa está com a câmera ligada no momento.</div>
+            <button type="button" class="cam-filter-empty-action">Mostrar todas as pessoas</button>
+          `;
+          emptyEl.querySelector('.cam-filter-empty-action').onclick = (e) => {
+            e.stopPropagation();
+            toggleHideCamerasOff(false);
+          };
+          container.appendChild(emptyEl);
+        }
+        emptyEl.classList.remove('hidden');
+        restoreBtn?.classList.add('hidden');
+      } else {
+        emptyEl?.classList.add('hidden');
+        if (!restoreBtn) {
+          restoreBtn = document.createElement('button');
+          restoreBtn.type = 'button';
+          restoreBtn.id = 'cam-filter-restore-btn';
+          restoreBtn.className = 'cam-filter-restore-btn';
+          restoreBtn.onclick = (e) => {
+            e.stopPropagation();
+            toggleHideCamerasOff(false);
+          };
+          container.appendChild(restoreBtn);
+        }
+        restoreBtn.textContent = hiddenCamCount > 0
+          ? `📷 Só câmeras ligadas (${hiddenCamCount} oculta${hiddenCamCount === 1 ? '' : 's'}) · Mostrar todas`
+          : '📷 Só câmeras ligadas · Mostrar todas';
+        restoreBtn.classList.remove('hidden');
+      }
+    } else {
+      restoreBtn?.classList.add('hidden');
+      emptyEl?.classList.add('hidden');
+    }
+  }
+
+  return { visibleCamCount, hiddenCamCount };
+}
+
+function toggleHideCamerasOff(forceState = null) {
+  const next = (typeof forceState === 'boolean') ? forceState : !state.hideCamerasOff;
+  if (state.hideCamerasOff === next) return;
+  state.hideCamerasOff = next;
+  applyGridLayout(state.currentLayout);
+  if (next) {
+    showLayoutNotification('📷 Mostrando somente participantes com câmera ligada.');
+  } else {
+    showLayoutNotification('👥 Mostrando todos os participantes da chamada.');
+  }
+}
+
+function clearScreenDockStyles(grid) {
+  if (!grid) return;
+  grid.classList.remove('has-l-dock', 'has-bottom-dock', 'has-empty-dock');
+  grid.style.removeProperty('--stage-grid-cols');
+  grid.style.removeProperty('--stage-grid-rows');
+  grid.style.removeProperty('--stage-col-span');
+  grid.style.removeProperty('--stage-row-span');
+  grid.style.removeProperty('--stage-gap');
+  grid.querySelectorAll('.video-tile').forEach((tile) => {
+    tile.style.removeProperty('--dock-col');
+    tile.style.removeProperty('--dock-row');
+    tile.style.removeProperty('--dock-h');
+  });
+}
+
+function computeScreenDockGeometry({ width, height, count, gap }) {
+  if (count <= 0) {
+    return { mode: 'empty' };
+  }
+
+  // Telas estreitas (celular / retrato): palco em cima e todas as câmeras em grade embaixo
+  if (width <= 768) {
+    const cols = Math.min(count, Math.max(2, Math.floor((width + gap) / (104 + gap))));
+    const bottomRows = Math.ceil(count / cols);
+    const maxDockH = Math.max(110, Math.floor(height * 0.48));
+    const rowH = Math.max(66, Math.min(115, Math.floor((maxDockH - (bottomRows - 1) * gap) / bottomRows)));
+    return {
+      mode: 'bottom',
+      cols,
+      bottomRows,
+      rowH
+    };
+  }
+
+  const sideOnlyW = Math.round(Math.max(190, Math.min(280, width * 0.2)));
+  const minRightOnlyH = height >= 720 ? 108 : 98;
+  const maxRightOnly = Math.max(1, Math.floor((height + gap) / (minRightOnlyH + gap)));
+
+  if (count <= maxRightOnly) {
+    const tileH = Math.min(156, Math.max(76, Math.floor((height - (count - 1) * gap) / count)));
+    return {
+      mode: 'right',
+      sideW: sideOnlyW,
+      tileH
+    };
+  }
+
+  // Muitos participantes: organiza em "L" (coluna à direita + fileira(s) abaixo da transmissão),
+  // reduzindo o palco suavemente para que todas as câmeras permaneçam 100% visíveis na tela.
+  const sideW = Math.round(Math.max(176, Math.min(256, width * 0.175)));
+  const stageW = Math.max(240, width - sideW - gap);
+  const minStageH = Math.max(190, Math.round(height * 0.42));
+  const maxBotRowH = Math.min(134, Math.max(88, Math.round(height * 0.175)));
+  const minBotRowH = Math.min(88, maxBotRowH);
+
+  let best = null;
+
+  for (let bottomRows = 1; bottomRows <= 3; bottomRows++) {
+    const rawMaxBot = Math.floor((height - minStageH - bottomRows * gap) / bottomRows);
+    if (rawMaxBot < 64) continue;
+    const botRowH = Math.max(Math.min(minBotRowH, rawMaxBot), Math.min(maxBotRowH, rawMaxBot));
+    const availStageH = height - bottomRows * (botRowH + gap);
+    if (availStageH < minStageH && bottomRows > 1) continue;
+
+    const maxR = Math.max(1, Math.floor((availStageH + gap) / (76 + gap)));
+    const upperR = Math.min(count - bottomRows - 1, maxR);
+
+    for (let R = upperR; R >= 1; R--) {
+      const rightTotal = R + bottomRows;
+      const B = count - rightTotal;
+      if (B < 1) continue;
+
+      const colsBottom = Math.ceil(B / bottomRows);
+      const botTileW = (stageW - (colsBottom - 1) * gap) / colsBottom;
+      const rightTileH = (availStageH - (R - 1) * gap) / R;
+
+      if (botTileW < 84 || rightTileH < 68) continue;
+
+      let score = 0;
+      if (bottomRows === 1) score += 500;
+      else if (bottomRows === 2) score += 160;
+      else score += 40;
+
+      if (B % bottomRows === 0) score += 220;
+      if (botTileW >= 122 && botTileW <= 310) score += 180;
+      else if (botTileW > 310) score -= Math.min(260, (botTileW - 310) * 0.5);
+      else score -= Math.min(220, (122 - botTileW) * 3);
+
+      if (rightTileH >= 88 && rightTileH <= 165) score += 150;
+      else if (rightTileH > 165) score -= Math.min(120, (rightTileH - 165) * 0.6);
+      else score -= Math.min(200, (88 - rightTileH) * 3);
+
+      score += (availStageH / Math.max(1, height)) * 120;
+
+      if (!best || score > best.score) {
+        best = {
+          mode: 'l-dock',
+          score,
+          sideW,
+          R,
+          bottomRows,
+          botRowH,
+          rightTileH: Math.floor(rightTileH),
+          rightTotal,
+          colsBottom
+        };
+      }
+    }
+    if (best && best.botRowH >= 84 && best.rightTileH >= 82 && best.score >= 600) {
+      break;
+    }
+  }
+
+  if (best) return best;
+
+  // Fallback extremo para janelas minúsculas com muitas câmeras: garante zero corte
+  const fallbackBottomRows = Math.min(3, Math.max(1, Math.ceil(count / 5)));
+  const fallbackBotH = Math.max(58, Math.min(92, Math.floor((height * 0.48) / fallbackBottomRows)));
+  const fallbackAvailH = Math.max(120, height - fallbackBottomRows * (fallbackBotH + gap));
+  const fallbackR = Math.max(1, Math.min(count - fallbackBottomRows - 1, Math.max(2, Math.floor(fallbackAvailH / 70))));
+  const fallbackRightTotal = fallbackR + fallbackBottomRows;
+  const fallbackB = Math.max(1, count - fallbackRightTotal);
+  return {
+    mode: 'l-dock',
+    sideW,
+    R: fallbackR,
+    bottomRows: fallbackBottomRows,
+    botRowH: fallbackBotH,
+    rightTileH: Math.max(54, Math.floor((fallbackAvailH - (fallbackR - 1) * gap) / fallbackR)),
+    rightTotal: fallbackRightTotal,
+    colsBottom: Math.ceil(fallbackB / fallbackBottomRows)
+  };
+}
+
+function applyScreenDockGeometry(grid, stage) {
+  if (!grid || !stage) return;
+  if (screenParticipantsCollapsed) {
+    clearScreenDockStyles(grid);
+    return;
+  }
+
+  const cornerScreens = Array.from(grid.children).filter(
+    (el) => el.classList?.contains('video-tile') &&
+      el.classList.contains('is-cornered-by-stage') &&
+      !el.classList.contains('camera-off-hidden') &&
+      !el.classList.contains('observer-hidden')
+  );
+  const participantTiles = Array.from(grid.children).filter(
+    (el) => el.classList?.contains('video-tile') &&
+      !el.classList.contains('screen-share') &&
+      !el.classList.contains('is-screen-sharing') &&
+      !el.classList.contains('is-room-staged') &&
+      !el.classList.contains('observer-hidden') &&
+      !el.classList.contains('camera-off-hidden')
+  );
+
+  if (state.currentLayout === 'fixo' && state.fixedGridLock) {
+    participantTiles.sort((a, b) => (parseInt(a.style.order, 10) || 0) - (parseInt(b.style.order, 10) || 0));
+  }
+
+  const dockTiles = [...cornerScreens, ...participantTiles];
+  const container = grid.closest('.video-grid-container');
+  const contRect = container?.getBoundingClientRect();
+  const gridRect = grid.getBoundingClientRect();
+  const pad = window.innerHeight <= 290 ? 8 : (window.innerWidth <= 768 ? 8 : 16);
+  const W = Math.max(240, Math.floor((contRect?.width || gridRect.width || window.innerWidth) - pad));
+  const H = Math.max(180, Math.floor((contRect?.height || gridRect.height || window.innerHeight) - pad));
+  const gap = H < 340 ? 4 : 8;
+
+  grid.style.setProperty('--stage-gap', `${gap}px`);
+
+  const plan = computeScreenDockGeometry({ width: W, height: H, count: dockTiles.length, gap });
+
+  grid.classList.remove('has-l-dock', 'has-bottom-dock', 'has-empty-dock');
+
+  if (plan.mode === 'empty') {
+    grid.classList.add('has-empty-dock');
+    grid.style.setProperty('--stage-grid-cols', 'minmax(0, 1fr)');
+    grid.style.setProperty('--stage-grid-rows', 'minmax(0, 1fr)');
+    grid.style.setProperty('--stage-col-span', '1 / 2');
+    grid.style.setProperty('--stage-row-span', '1 / 2');
+    return;
+  }
+
+  if (plan.mode === 'right') {
+    grid.style.setProperty('--stage-grid-cols', `minmax(0, 1fr) ${plan.sideW}px`);
+    grid.style.setProperty('--stage-grid-rows', `repeat(${dockTiles.length}, ${plan.tileH}px) minmax(0, 1fr)`);
+    grid.style.setProperty('--stage-col-span', '1 / 2');
+    grid.style.setProperty('--stage-row-span', '1 / -1');
+    dockTiles.forEach((tile, idx) => {
+      tile.style.setProperty('--dock-col', '2 / 3');
+      tile.style.setProperty('--dock-row', `${idx + 1} / ${idx + 2}`);
+      tile.style.setProperty('--dock-h', `${plan.tileH}px`);
+    });
+    return;
+  }
+
+  if (plan.mode === 'bottom') {
+    grid.classList.add('has-bottom-dock');
+    grid.style.setProperty('--stage-grid-cols', `repeat(${plan.cols}, minmax(0, 1fr))`);
+    grid.style.setProperty('--stage-grid-rows', `minmax(160px, 1fr) repeat(${plan.bottomRows}, ${plan.rowH}px)`);
+    grid.style.setProperty('--stage-col-span', '1 / -1');
+    grid.style.setProperty('--stage-row-span', '1 / 2');
+    dockTiles.forEach((tile, idx) => {
+      const col = (idx % plan.cols) + 1;
+      const row = 2 + Math.floor(idx / plan.cols);
+      tile.style.setProperty('--dock-col', `${col} / ${col + 1}`);
+      tile.style.setProperty('--dock-row', `${row} / ${row + 1}`);
+      tile.style.setProperty('--dock-h', `${plan.rowH}px`);
+    });
+    return;
+  }
+
+  // Modo em "L": coluna vertical à direita + fileira(s) horizontais abaixo do palco
+  grid.classList.add('has-l-dock');
+  const rightColLine = plan.colsBottom + 1;
+  grid.style.setProperty('--stage-grid-cols', `repeat(${plan.colsBottom}, minmax(0, 1fr)) ${plan.sideW}px`);
+  grid.style.setProperty('--stage-grid-rows', `repeat(${plan.R}, minmax(0, 1fr)) repeat(${plan.bottomRows}, ${plan.botRowH}px)`);
+  grid.style.setProperty('--stage-col-span', `1 / ${rightColLine}`);
+  grid.style.setProperty('--stage-row-span', `1 / ${plan.R + 1}`);
+
+  dockTiles.forEach((tile, idx) => {
+    if (idx < plan.rightTotal) {
+      const row = idx + 1;
+      const h = idx < plan.R ? plan.rightTileH : plan.botRowH;
+      tile.style.setProperty('--dock-col', `${rightColLine} / ${rightColLine + 1}`);
+      tile.style.setProperty('--dock-row', `${row} / ${row + 1}`);
+      tile.style.setProperty('--dock-h', `${h}px`);
+    } else {
+      const bi = idx - plan.rightTotal;
+      const bRow = plan.R + 1 + Math.floor(bi / plan.colsBottom);
+      const bCol = (bi % plan.colsBottom) + 1;
+      tile.style.setProperty('--dock-col', `${bCol} / ${bCol + 1}`);
+      tile.style.setProperty('--dock-row', `${bRow} / ${bRow + 1}`);
+      tile.style.setProperty('--dock-h', `${plan.botRowH}px`);
+    }
+  });
+}
 
 function setupParticipantsEdgeProximity(grid) {
   const container = grid.closest('.video-grid-container') || grid;
   if (!container || container.dataset.edgeProximityBound === 'true') return;
   container.dataset.edgeProximityBound = 'true';
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (screenStageResizeRaf) return;
+      screenStageResizeRaf = requestAnimationFrame(() => {
+        screenStageResizeRaf = null;
+        const activeGrid = document.getElementById('video-grid');
+        const activeStage = document.getElementById('screen-share-stage');
+        if (activeGrid && activeStage && activeGrid.classList.contains('has-screen-share')) {
+          applyScreenDockGeometry(activeGrid, activeStage);
+        }
+      });
+    });
+    ro.observe(container);
+  }
 
   container.addEventListener('mousemove', (e) => {
     const stage = document.getElementById('screen-share-stage');
@@ -6871,7 +7425,7 @@ function setupParticipantsEdgeProximity(grid) {
 
     const rect = stage.getBoundingClientRect();
     let isNear = false;
-    if (window.innerWidth <= 1024) {
+    if (window.innerWidth <= 768) {
       isNear = e.clientX >= rect.left && e.clientX <= rect.right && Math.abs(e.clientY - rect.bottom) <= 72;
     } else {
       isNear = e.clientY >= rect.top && e.clientY <= rect.bottom && Math.abs(e.clientX - rect.right) <= 72;
@@ -7175,7 +7729,9 @@ function updateScreenShareStageLayout() {
     focusedScreenTileId = null;
     spotlightEffects.stop();
     document.getElementById('screen-share-stage')?.remove();
+    clearScreenDockStyles(grid);
     grid.classList.remove('has-screen-share', 'has-room-stage', 'participants-collapsed');
+    syncCameraOffFilter(grid);
     return;
   }
 
@@ -7230,7 +7786,9 @@ function updateScreenShareStageLayout() {
     focusedScreenTileId = null;
     spotlightEffects.stop();
     stage.remove();
+    clearScreenDockStyles(grid);
     grid.classList.remove('has-screen-share', 'has-room-stage', 'participants-collapsed');
+    syncCameraOffFilter(grid);
     return;
   }
 
@@ -7309,6 +7867,8 @@ function updateScreenShareStageLayout() {
     }
   }
 
+  syncCameraOffFilter(grid);
+  applyScreenDockGeometry(grid, stage);
   syncStageEventBar();
 }
 
@@ -7353,9 +7913,10 @@ const spotlightEffects = (() => {
   let lastFrameTs = 0;
 
   const prefersReducedMotion = () => (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    !!state.hayfaPcMode ||
+    (typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   );
 
   function spawnParticle(width, height, { burst = false } = {}) {
@@ -7591,6 +8152,9 @@ function syncRoomStageLayout({ celebrate = false } = {}) {
   const myPeerId = state.webrtc?.myPeerId || null;
   if (state.webrtc) {
     state.webrtc.isLocalOnStage = !!(stageData && myPeerId && stageData.peerId === myPeerId);
+    if (typeof state.webrtc.setStagedPeerId === 'function') {
+      state.webrtc.setStagedPeerId(stageData?.peerId || null);
+    }
   }
 
   let movedOutAny = false;
@@ -8196,6 +8760,7 @@ function updatePeerMetadata(peerId, peerInfo) {
     name: peerInfo.name,
     audioMuted: peerInfo.audioMuted,
     videoOff: peerInfo.videoOff,
+    videoPausedByVivobook: !!state.webrtc?.peers?.get(peerId)?.videoPausedByVivobook,
     isSpeaking: peerInfo.isSpeaking,
     isScreenSharing: peerInfo.isScreenSharing,
     customAvatar: peerInfo.customAvatar,
@@ -8216,15 +8781,23 @@ function updatePeerMetadata(peerId, peerInfo) {
     const iconWrap = document.getElementById(`avatar-icon-wrap-${peerId}`);
     if (peerInfo.customAvatar) {
       avatarEl.classList.add('has-custom-img');
-      if (avatarImg) {
-        avatarImg.src = peerInfo.customAvatar;
-        avatarImg.style.display = 'block';
-      }
       if (iconWrap) iconWrap.style.display = 'none';
+      if (avatarImg) {
+        applyAvatarImgWithRetry(avatarImg, peerInfo.customAvatar, {
+          onTempFallback: () => {
+            avatarEl.classList.remove('has-custom-img');
+            if (iconWrap) iconWrap.style.display = 'flex';
+          },
+          onRestored: () => {
+            avatarEl.classList.add('has-custom-img');
+            if (iconWrap) iconWrap.style.display = 'none';
+          }
+        });
+      }
     } else {
       avatarEl.classList.remove('has-custom-img');
       if (avatarImg) {
-        avatarImg.style.display = 'none';
+        applyAvatarImgWithRetry(avatarImg, '');
       }
       if (iconWrap) iconWrap.style.display = 'flex';
     }
@@ -8232,10 +8805,25 @@ function updatePeerMetadata(peerId, peerInfo) {
 
   if (nameEl && (!cached || cached.name !== peerInfo.name)) {
     nameEl.textContent = peerInfo.name;
+    const avatarNameEl = document.querySelector(`#avatar-icon-wrap-${peerId} .avatar-name`);
+    if (avatarNameEl) {
+      avatarNameEl.textContent = peerInfo.name || 'Aventureiro';
+    }
+    const volBtn = document.getElementById(`btn-vol-${peerId}`);
+    if (volBtn && peerInfo.name) {
+      volBtn.title = `Ajuste de volume de ${peerInfo.name}`;
+    }
     const screenTileTitle = document.querySelector(`#tile-${peerId}-screen .participant-name`);
     if (screenTileTitle && peerInfo.name) {
       screenTileTitle.textContent = `🖥️ ${peerInfo.name} (Tela)`;
       updateScreenShareStageLayout();
+    }
+    if (screenViewers.has(peerId) && peerInfo.name) {
+      screenViewers.set(peerId, peerInfo.name);
+      updateScreenViewerBadge();
+    }
+    if (state.currentRoomStage?.peerId === peerId && peerInfo.name) {
+      state.currentRoomStage.name = peerInfo.name;
     }
     if (peerInfo.name && !manuallyAdjustedPeerVolumes.has(peerId)) {
       const remembered = getSavedPeerVolume(peerInfo.name, false);
@@ -8256,12 +8844,14 @@ function updatePeerMetadata(peerId, peerInfo) {
       removeScreenTile(peerId);
     }
   }
-  if (videoIcon && tile && (!cached || cached.videoOff !== peerInfo.videoOff || state.mobileAudioOnlyMode)) {
+  const currentPeerConnData = state.webrtc?.peers?.get(peerId);
+  const isVivobookPausedNow = !!(state.webrtc?._autoAudioOnlyPaused || currentPeerConnData?.videoPausedByVivobook);
+  if (videoIcon && tile && (!cached || cached.videoOff !== peerInfo.videoOff || cached.videoPausedByVivobook !== !!currentPeerConnData?.videoPausedByVivobook || state.mobileAudioOnlyMode)) {
     const video = tile.querySelector('video');
-    const peerConnData = state.webrtc?.peers?.get(peerId);
+    const peerConnData = currentPeerConnData;
     const hasActiveCamGrace = !!peerConnData?.cameraEndGraceTimer;
     const hasLiveVideo = !!(video && video.srcObject && video.srcObject.getVideoTracks && video.srcObject.getVideoTracks().some(t => t.enabled !== false && t.readyState === 'live' && (!t.muted || video.videoWidth > 0)));
-    const showVideo = !state.mobileAudioOnlyMode && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideo || hasActiveCamGrace)));
+    const showVideo = !state.mobileAudioOnlyMode && !isVivobookPausedNow && ((peerInfo.videoOff === false) || (peerInfo.videoOff !== true && (hasLiveVideo || hasActiveCamGrace)));
 
     if (peerInfo.videoOff) videoIcon.classList.add('muted');
     else videoIcon.classList.remove('muted');
@@ -8275,6 +8865,9 @@ function updatePeerMetadata(peerId, peerInfo) {
         video.style.display = 'block';
         bindVideoStreamSafely(video, peerConnData?.remoteStream || video.srcObject);
       }
+    }
+    if (state.hideCamerasOff) {
+      scheduleGridLayoutUpdate();
     }
   }
 
@@ -8377,21 +8970,23 @@ function updateParticipantCount() {
   const grid = document.getElementById('video-grid');
   if (!grid) return;
 
-  const realTiles = grid.querySelectorAll('.video-tile:not(.empty-slot):not(.observer-hidden)').length;
+  const realTiles = grid.querySelectorAll('.video-tile:not(.empty-slot):not(.observer-hidden):not(.screen-share):not(.is-screen-sharing)').length;
   const countEl = document.getElementById('call-participant-count');
   if (countEl) {
     countEl.textContent = `${realTiles}/${MAX_PARTICIPANTS}`;
   }
 
+  syncCameraOffFilter(grid);
+  const visibleRealTiles = grid.querySelectorAll('.video-tile:not(.empty-slot):not(.observer-hidden):not(.camera-off-hidden):not(.screen-share):not(.is-screen-sharing)').length;
+
   // Define total de elementos a acomodar no grid:
-  // - No modo Fixo: acomoda a quantidade de vagas escolhida (state.fixedGridSlots)
-  // - Nos outros modos: acomoda os tiles reais existentes
-  let totalForLayout = realTiles;
-  if (state.currentLayout === 'fixo') {
-    // Com a trava por nome, as vagas reservadas também ocupam espaço no grid
+  // - No modo Fixo: acomoda a quantidade de vagas escolhida (state.fixedGridSlots), ou só câmeras ativas se filtro ligado
+  // - Nos outros modos: acomoda os tiles visíveis existentes
+  let totalForLayout = visibleRealTiles;
+  if (state.currentLayout === 'fixo' && !state.hideCamerasOff) {
     totalForLayout = state.fixedGridLock
-      ? Math.max(realTiles, state.fixedGridSlots, grid.querySelectorAll('.video-tile:not(.observer-hidden)').length)
-      : Math.max(realTiles, state.fixedGridSlots);
+      ? Math.max(visibleRealTiles, state.fixedGridSlots, grid.querySelectorAll('.video-tile:not(.observer-hidden):not(.camera-off-hidden):not(.screen-share):not(.is-screen-sharing)').length)
+      : Math.max(visibleRealTiles, state.fixedGridSlots);
   }
 
   updateScreenShareStageLayout();
@@ -8985,6 +9580,219 @@ const ANCHOR_DEFAULTS = {
   side: { y: 15, x: 38, scale: 80 }
 };
 
+const AVATAR_TARGET_MAX_BYTES = 160 * 1024;
+const AVATAR_GIF_MAX_BYTES = 220 * 1024;
+const AVATAR_UPLOAD_MAX_INPUT_BYTES = 15 * 1024 * 1024;
+
+function isRemoteHttpUrl(val) {
+  return typeof val === 'string' && /^https?:\/\//i.test(val.trim());
+}
+
+function readBlobAsDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (evt) => resolve(String(evt.target?.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Falha ao ler imagem'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function canvasToBlobAsync(canvas, mimeType, quality) {
+  return new Promise((resolve) => {
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob((blob) => resolve(blob || null), mimeType, quality);
+      return;
+    }
+    try {
+      const url = canvas.toDataURL(mimeType, quality);
+      fetch(url).then((r) => r.blob()).then(resolve).catch(() => resolve(null));
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+async function decodeImageForAvatar(fileOrBlob) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(fileOrBlob);
+      return {
+        source: bmp,
+        width: bmp.width,
+        height: bmp.height,
+        cleanup: () => { try { bmp.close?.(); } catch (e) {} }
+      };
+    } catch (e) {}
+  }
+  const objectUrl = URL.createObjectURL(fileOrBlob);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Imagem inválida'));
+      el.src = objectUrl;
+    });
+    return {
+      source: img,
+      width: img.naturalWidth || img.width || 384,
+      height: img.naturalHeight || img.height || 384,
+      cleanup: () => { try { URL.revokeObjectURL(objectUrl); } catch (e) {} }
+    };
+  } catch (err) {
+    try { URL.revokeObjectURL(objectUrl); } catch (e) {}
+    throw err;
+  }
+}
+
+async function compressAvatarToBudget(fileOrBlob) {
+  if (!fileOrBlob) throw new Error('Arquivo inválido');
+  if (fileOrBlob.type === 'image/gif' && fileOrBlob.size <= AVATAR_GIF_MAX_BYTES) {
+    const dataUrl = await readBlobAsDataUrl(fileOrBlob);
+    return {
+      blob: fileOrBlob,
+      dataUrl,
+      width: null,
+      height: null,
+      sizeBytes: fileOrBlob.size,
+      isAnimatedGif: true,
+      wasGifDowngraded: false
+    };
+  }
+
+  const wasGifDowngraded = fileOrBlob.type === 'image/gif' && fileOrBlob.size > AVATAR_GIF_MAX_BYTES;
+  const decoded = await decodeImageForAvatar(fileOrBlob);
+  try {
+    const srcW = Math.max(1, decoded.width || 384);
+    const srcH = Math.max(1, decoded.height || 384);
+    const attempts = [
+      { maxSide: 384, qualities: [0.84, 0.72, 0.60, 0.48] },
+      { maxSide: 256, qualities: [0.76, 0.62, 0.48] }
+    ];
+
+    let best = null;
+    for (const step of attempts) {
+      const scale = Math.min(1, step.maxSide / Math.max(srcW, srcH));
+      const w = Math.max(1, Math.round(srcW * scale));
+      const h = Math.max(1, Math.round(srcH * scale));
+      const cv = document.createElement('canvas');
+      cv.width = w;
+      cv.height = h;
+      const ctx = cv.getContext('2d');
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(decoded.source, 0, 0, w, h);
+
+      for (const q of step.qualities) {
+        let blob = await canvasToBlobAsync(cv, 'image/webp', q);
+        if (!blob || blob.type !== 'image/webp') {
+          blob = await canvasToBlobAsync(cv, 'image/jpeg', q);
+        }
+        if (!blob) continue;
+        if (!best || blob.size < best.blob.size) {
+          best = { blob, width: w, height: h };
+        }
+        if (blob.size <= AVATAR_TARGET_MAX_BYTES) {
+          best = { blob, width: w, height: h };
+          break;
+        }
+      }
+      if (best && best.blob.size <= AVATAR_TARGET_MAX_BYTES) break;
+    }
+
+    if (!best) {
+      const cv = document.createElement('canvas');
+      cv.width = Math.min(256, srcW);
+      cv.height = Math.min(256, srcH);
+      cv.getContext('2d').drawImage(decoded.source, 0, 0, cv.width, cv.height);
+      const fallbackBlob = await canvasToBlobAsync(cv, 'image/png', 0.9);
+      if (!fallbackBlob) throw new Error('Falha ao converter imagem');
+      best = { blob: fallbackBlob, width: cv.width, height: cv.height };
+    }
+
+    const dataUrl = await readBlobAsDataUrl(best.blob);
+    return {
+      blob: best.blob,
+      dataUrl,
+      width: best.width,
+      height: best.height,
+      sizeBytes: best.blob.size,
+      isAnimatedGif: false,
+      wasGifDowngraded
+    };
+  } finally {
+    decoded.cleanup();
+  }
+}
+
+function bindAvatarImgResilience(imgEl) {
+  if (!imgEl || imgEl.dataset.avatarResilientBound === '1') return;
+  imgEl.dataset.avatarResilientBound = '1';
+
+  imgEl.addEventListener('load', () => {
+    if (imgEl._avatarRetryTimer) {
+      clearTimeout(imgEl._avatarRetryTimer);
+      imgEl._avatarRetryTimer = null;
+    }
+    imgEl.dataset.avatarRetryCount = '0';
+    if (imgEl.dataset.targetAvatarSrc) {
+      imgEl.style.display = 'block';
+      imgEl._avatarCallbacks?.onRestored?.();
+    }
+  });
+
+  imgEl.addEventListener('error', () => {
+    const target = imgEl.dataset.targetAvatarSrc || '';
+    if (!target) return;
+    imgEl.style.display = 'none';
+    imgEl._avatarCallbacks?.onTempFallback?.();
+
+    if (!isRemoteHttpUrl(target)) return;
+    const attempt = Number(imgEl.dataset.avatarRetryCount || '0');
+    if (attempt >= 2) return;
+
+    imgEl.dataset.avatarRetryCount = String(attempt + 1);
+    const delayMs = attempt === 0 ? 1200 : 3500;
+    if (imgEl._avatarRetryTimer) clearTimeout(imgEl._avatarRetryTimer);
+    imgEl._avatarRetryTimer = setTimeout(() => {
+      imgEl._avatarRetryTimer = null;
+      if (!imgEl.isConnected || imgEl.dataset.targetAvatarSrc !== target) return;
+      imgEl.removeAttribute('src');
+      imgEl.src = target;
+    }, delayMs);
+  });
+}
+
+function applyAvatarImgWithRetry(imgEl, src, callbacks = null) {
+  if (!imgEl) return;
+  bindAvatarImgResilience(imgEl);
+  imgEl._avatarCallbacks = callbacks || null;
+
+  const cleanSrc = String(src || '').trim();
+  const prevTarget = imgEl.dataset.targetAvatarSrc || '';
+  if (prevTarget !== cleanSrc && imgEl._avatarRetryTimer) {
+    clearTimeout(imgEl._avatarRetryTimer);
+    imgEl._avatarRetryTimer = null;
+  }
+  imgEl.dataset.targetAvatarSrc = cleanSrc;
+
+  if (!cleanSrc) {
+    imgEl.dataset.avatarRetryCount = '0';
+    if (imgEl.getAttribute('src')) imgEl.removeAttribute('src');
+    imgEl.style.display = 'none';
+    return;
+  }
+
+  const currentAttr = imgEl.getAttribute('src') || '';
+  const needsAssign = currentAttr !== cleanSrc || (imgEl.complete && imgEl.naturalWidth === 0);
+  if (needsAssign) {
+    imgEl.dataset.avatarRetryCount = '0';
+    imgEl.src = cleanSrc;
+  }
+  imgEl.style.display = 'block';
+  if (imgEl.complete && imgEl.naturalWidth > 0) {
+    callbacks?.onRestored?.();
+  }
+}
+
 // Posições geométricas calibradas para ancoragem precisa sobre o Avatar de Personagem (PNGTuber)
 const AVATAR_ANCHOR_POSITIONS = {
   head: { x: 50, y: 16, scale: 1.0 },
@@ -9064,19 +9872,78 @@ function applyFiltersAndAvatarVisuals() {
   const filtersPlaceholder = document.getElementById('filters-preview-placeholder');
 
   if (customImg) {
-    if (settingsPreviewImg) { settingsPreviewImg.src = customImg; settingsPreviewImg.style.display = 'block'; }
-    if (settingsPlaceholder) settingsPlaceholder.style.display = 'none';
-    if (settingsBox) settingsBox.classList.add('has-custom-img');
+    if (settingsPreviewImg) {
+      if (settingsPlaceholder) settingsPlaceholder.style.display = 'none';
+      if (settingsBox) settingsBox.classList.add('has-custom-img');
+      applyAvatarImgWithRetry(settingsPreviewImg, customImg, {
+        onTempFallback: () => {
+          if (settingsPlaceholder) {
+            settingsPlaceholder.style.display = 'block';
+            settingsPlaceholder.textContent = state.userClassIcon || '⚔️';
+          }
+          if (settingsBox) settingsBox.classList.remove('has-custom-img');
+        },
+        onRestored: () => {
+          if (settingsPlaceholder) settingsPlaceholder.style.display = 'none';
+          if (settingsBox) settingsBox.classList.add('has-custom-img');
+        }
+      });
+    }
 
-    if (lobbyPreviewImg) { lobbyPreviewImg.src = customImg; lobbyPreviewImg.style.display = 'block'; }
-    if (lobbyAvatarLetter) lobbyAvatarLetter.style.display = 'none';
-    if (lobbyAvatarBox) lobbyAvatarBox.classList.add('has-custom-img');
+    if (lobbyPreviewImg) {
+      if (lobbyAvatarLetter) lobbyAvatarLetter.style.display = 'none';
+      if (lobbyAvatarBox) lobbyAvatarBox.classList.add('has-custom-img');
+      applyAvatarImgWithRetry(lobbyPreviewImg, customImg, {
+        onTempFallback: () => {
+          if (lobbyAvatarLetter) lobbyAvatarLetter.style.display = 'block';
+          if (lobbyAvatarBox) lobbyAvatarBox.classList.remove('has-custom-img');
+        },
+        onRestored: () => {
+          if (lobbyAvatarLetter) lobbyAvatarLetter.style.display = 'none';
+          if (lobbyAvatarBox) lobbyAvatarBox.classList.add('has-custom-img');
+        }
+      });
+    }
 
-    if (localAvatarImg) { localAvatarImg.src = customImg; localAvatarImg.style.display = 'block'; }
-    if (localAvatarIconWrap) localAvatarIconWrap.style.display = 'none';
-    if (localAvatarFallback) localAvatarFallback.classList.add('has-custom-img');
+    if (localAvatarImg) {
+      if (localAvatarIconWrap) localAvatarIconWrap.style.display = 'none';
+      if (localAvatarFallback) localAvatarFallback.classList.add('has-custom-img');
+      applyAvatarImgWithRetry(localAvatarImg, customImg, {
+        onTempFallback: () => {
+          if (localAvatarIconWrap) localAvatarIconWrap.style.display = 'flex';
+          if (localAvatarFallback) localAvatarFallback.classList.remove('has-custom-img');
+        },
+        onRestored: () => {
+          if (localAvatarIconWrap) localAvatarIconWrap.style.display = 'none';
+          if (localAvatarFallback) localAvatarFallback.classList.add('has-custom-img');
+        }
+      });
+    }
 
-    if (filtersAvatarImg) { filtersAvatarImg.src = customImg; filtersAvatarImg.style.display = 'block'; }
+    if (filtersAvatarImg) {
+      applyAvatarImgWithRetry(filtersAvatarImg, customImg, {
+        onTempFallback: () => {
+          if (filtersAvatarFallback) {
+            filtersAvatarFallback.classList.remove('has-custom-img');
+            filtersAvatarFallback.style.display = 'none';
+          }
+          const pVid = document.getElementById('filters-preview-video');
+          const isCamRunning = pVid && pVid.srcObject && pVid.style.display !== 'none';
+          if (!isCamRunning && filtersPlaceholder) filtersPlaceholder.style.display = 'flex';
+        },
+        onRestored: () => {
+          if (filtersAvatarFallback) {
+            filtersAvatarFallback.classList.add('has-custom-img');
+            const pVid = document.getElementById('filters-preview-video');
+            const isCamRunning = pVid && pVid.srcObject && pVid.style.display !== 'none';
+            if (!isCamRunning) {
+              filtersAvatarFallback.style.display = 'flex';
+              if (filtersPlaceholder) filtersPlaceholder.style.display = 'none';
+            }
+          }
+        }
+      });
+    }
     if (filtersAvatarFallback) {
       filtersAvatarFallback.classList.add('has-custom-img');
       const pVid = document.getElementById('filters-preview-video');
@@ -9087,19 +9954,19 @@ function applyFiltersAndAvatarVisuals() {
       }
     }
   } else {
-    if (settingsPreviewImg) { settingsPreviewImg.src = ''; settingsPreviewImg.style.display = 'none'; }
+    if (settingsPreviewImg) applyAvatarImgWithRetry(settingsPreviewImg, '');
     if (settingsPlaceholder) { settingsPlaceholder.style.display = 'block'; settingsPlaceholder.textContent = state.userClassIcon || '⚔️'; }
     if (settingsBox) settingsBox.classList.remove('has-custom-img');
 
-    if (lobbyPreviewImg) { lobbyPreviewImg.src = ''; lobbyPreviewImg.style.display = 'none'; }
+    if (lobbyPreviewImg) applyAvatarImgWithRetry(lobbyPreviewImg, '');
     if (lobbyAvatarLetter) lobbyAvatarLetter.style.display = 'block';
     if (lobbyAvatarBox) lobbyAvatarBox.classList.remove('has-custom-img');
 
-    if (localAvatarImg) { localAvatarImg.src = ''; localAvatarImg.style.display = 'none'; }
+    if (localAvatarImg) applyAvatarImgWithRetry(localAvatarImg, '');
     if (localAvatarIconWrap) localAvatarIconWrap.style.display = 'flex';
     if (localAvatarFallback) localAvatarFallback.classList.remove('has-custom-img');
 
-    if (filtersAvatarImg) { filtersAvatarImg.src = ''; filtersAvatarImg.style.display = 'none'; }
+    if (filtersAvatarImg) applyAvatarImgWithRetry(filtersAvatarImg, '');
     if (filtersAvatarFallback) {
       filtersAvatarFallback.classList.remove('has-custom-img');
       filtersAvatarFallback.style.display = 'none';
@@ -9233,6 +10100,49 @@ function applyFiltersAndAvatarVisuals() {
   });
 }
 
+function renameSelfDisplayName(rawName, { persistAccount = true } = {}) {
+  const cleaned = String(rawName || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+  if (!cleaned) return null;
+
+  state.userName = cleaned;
+  StorageService.saveUsername(cleaned);
+
+  const nameInput = document.getElementById('input-user-name');
+  if (nameInput && document.activeElement !== nameInput) {
+    nameInput.value = cleaned;
+  }
+
+  syncUserHomeProfileHeader();
+  updateAvatarVisuals();
+
+  const localScreenTitle = document.querySelector('#tile-local-screen .participant-name');
+  if (localScreenTitle) {
+    localScreenTitle.textContent = `${cleaned} (Você)`;
+  }
+
+  if (persistAccount && state.authUser) {
+    updateAccountDisplayName(cleaned).catch(() => {});
+  }
+
+  if (state.isInCall && state.webrtc) {
+    state.webrtc.updateLocalUserName(cleaned);
+    if (state.isObserver && !state.isAdminMonitor) {
+      const observers = [];
+      for (const [pid, pObj] of state.webrtc.peers.entries()) {
+        if (pObj?.peerInfo?.observer && !pObj?.peerInfo?.adminMonitor) {
+          observers.push({ peerId: pid, name: pObj.peerInfo.name || 'Observador' });
+        }
+      }
+      updateObserverPresence(observers);
+    }
+    if (state.currentRoomStage?.peerId === state.webrtc.myPeerId) {
+      state.currentRoomStage.name = cleaned;
+    }
+  }
+
+  return cleaned;
+}
+
 function updateAvatarVisuals() {
   const initial = (state.userName || 'A')[0].toUpperCase();
   const letterEl = document.getElementById('local-avatar-letter');
@@ -9285,6 +10195,9 @@ function updateAvatarVisuals() {
   }
 
   applyFiltersAndAvatarVisuals();
+  if (state.hideCamerasOff) {
+    scheduleGridLayoutUpdate();
+  }
 }
 
 // ============================================================================
@@ -10052,7 +10965,7 @@ function syncMobileMenuState() {
   document.getElementById('mobile-menu-become-observer')?.classList.toggle('hidden', isHiddenMode);
   document.getElementById('mobile-menu-filters')?.classList.toggle('hidden', isHiddenMode);
   document.getElementById('mobile-menu-copy-room')?.classList.toggle('hidden', isAdminMon);
-  document.getElementById('mobile-menu-admin-panel')?.classList.toggle('hidden', !isAdminMon);
+  document.getElementById('mobile-menu-admin-panel')?.classList.toggle('hidden', !(state.authUser && state.isAdmin));
 
   const canShareScreen = !!(
     (window.electronAPI && window.electronAPI.isElectron) ||
@@ -10253,12 +11166,26 @@ function setupCallControls() {
   // Ligar / Desligar Câmera
   btnToggleCam.addEventListener('click', async () => {
     if (!state.webrtc || state.isAdminMonitor) return;
+    if (btnToggleCam.dataset.toggling === '1') return;
+    btnToggleCam.dataset.toggling = '1';
+    btnToggleCam.disabled = true;
     try {
       state.isVideoOff = await state.webrtc.toggleVideo();
       updateCamUI();
       updateAvatarVisuals();
     } catch (camErr) {
       console.error('[WebRTC] Erro ao alternar câmera:', camErr);
+      recordUserTelemetryLog({
+        level: 'error',
+        category: 'camera',
+        message: `Erro inesperado ao alternar câmera: ${camErr?.message || camErr}`,
+        details: camErr?.stack || null,
+        immediate: true
+      });
+      showLayoutNotification('⚠️ Ocorreu um erro ao tentar abrir/fechar a câmera.', 4500);
+    } finally {
+      btnToggleCam.dataset.toggling = '0';
+      btnToggleCam.disabled = false;
     }
   });
 
@@ -10719,6 +11646,13 @@ function setupTileContextMenu() {
     menu.appendChild(box);
   };
 
+  const addCameraFilterItem = () => {
+    addActionItem(
+      state.hideCamerasOff ? '👥 Mostrar Todas as Câmeras' : '📷 Mostrar Somente Câmeras Ligadas',
+      () => toggleHideCamerasOff()
+    );
+  };
+
   grid.addEventListener('contextmenu', (e) => {
     const tile = e.target.closest('.video-tile');
     if (!tile || tile.classList.contains('empty-slot') || tile.classList.contains('observer-hidden')) {
@@ -10748,6 +11682,95 @@ function setupTileContextMenu() {
       header.textContent = `👤 Você (${state.userName})`;
       menu.appendChild(header);
       addDivider();
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'tile-ctx-item';
+      renameBtn.textContent = '✏️ Alterar Meu Nome';
+      renameBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        menu.innerHTML = '';
+
+        const editHeader = document.createElement('div');
+        editHeader.className = 'tile-ctx-header';
+        editHeader.textContent = '✏️ Alterar Meu Nome';
+        menu.appendChild(editHeader);
+        addDivider();
+
+        const box = document.createElement('div');
+        box.className = 'tile-ctx-rename-box';
+        box.onclick = (e2) => e2.stopPropagation();
+
+        const labelEl = document.createElement('label');
+        labelEl.className = 'tile-ctx-rename-label';
+        labelEl.textContent = 'Nome na chamada (visível para todos)';
+
+        const inputEl = document.createElement('input');
+        inputEl.type = 'text';
+        inputEl.className = 'tile-ctx-rename-input';
+        inputEl.maxLength = 32;
+        inputEl.value = state.userName || '';
+        inputEl.placeholder = 'Digite seu nome...';
+        inputEl.onclick = (e2) => e2.stopPropagation();
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'tile-ctx-rename-actions';
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'tile-ctx-rename-btn cancel';
+        cancelBtn.textContent = 'Cancelar';
+        cancelBtn.onclick = (e2) => {
+          e2.stopPropagation();
+          closeMenu();
+        };
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'tile-ctx-rename-btn save';
+        saveBtn.textContent = 'Salvar';
+
+        const submitRename = () => {
+          const saved = renameSelfDisplayName(inputEl.value);
+          if (!saved) {
+            showLayoutNotification('⚠️ Digite um nome válido.', 3000);
+            inputEl.focus();
+            return;
+          }
+          closeMenu();
+          showLayoutNotification(`✅ Nome alterado para "${saved}" na chamada.`);
+        };
+
+        saveBtn.onclick = (e2) => {
+          e2.stopPropagation();
+          submitRename();
+        };
+
+        inputEl.addEventListener('keydown', (e2) => {
+          e2.stopPropagation();
+          if (e2.key === 'Enter') {
+            e2.preventDefault();
+            submitRename();
+          } else if (e2.key === 'Escape') {
+            e2.preventDefault();
+            closeMenu();
+          }
+        });
+
+        actionsEl.appendChild(cancelBtn);
+        actionsEl.appendChild(saveBtn);
+        box.appendChild(labelEl);
+        box.appendChild(inputEl);
+        box.appendChild(actionsEl);
+        menu.appendChild(box);
+
+        setTimeout(() => {
+          inputEl.focus();
+          inputEl.select();
+        }, 15);
+      };
+      menu.appendChild(renameBtn);
+
       addActionItem(
         state.isAudioMuted ? '🎙️ Desmutar meu Microfone' : '🔇 Mutar meu Microfone',
         () => toggleMute()
@@ -10760,7 +11783,17 @@ function setupTileContextMenu() {
             state.isVideoOff = await state.webrtc.toggleVideo();
             updateCamUI();
             updateAvatarVisuals();
-          } catch (err) {}
+          } catch (err) {
+            console.error('[WebRTC] Erro ao alternar câmera pelo menu:', err);
+            recordUserTelemetryLog({
+              level: 'error',
+              category: 'camera',
+              message: `Erro ao alternar câmera pelo menu: ${err?.message || err}`,
+              details: err?.stack || null,
+              immediate: true
+            });
+            showLayoutNotification('⚠️ Ocorreu um erro ao tentar abrir/fechar a câmera.', 4500);
+          }
         }
       );
       addActionItem(
@@ -10806,6 +11839,7 @@ function setupTileContextMenu() {
         );
       }
       addDivider();
+      addCameraFilterItem();
       addActionItem('🎭 Câmera e Filtros...', () => openSettingsModal('tab-filters'));
       addActionItem(
         isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
@@ -10836,6 +11870,7 @@ function setupTileContextMenu() {
             showLayoutNotification('Transmissão de tela finalizada.');
           }
         }, 'is-danger');
+        addCameraFilterItem();
         addActionItem(
           isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
           () => toggleTileFullscreen(tile)
@@ -10859,6 +11894,7 @@ function setupTileContextMenu() {
           );
         }
         addDivider();
+        addCameraFilterItem();
         addActionItem('❌ Fechar Transmissão para Mim', () => {
           removeScreenTile(peerId, { userClosed: true });
           showLayoutNotification('🖥️ Transmissão fechada. Clique em "Ver Tela" no participante para reabrir.');
@@ -11007,6 +12043,7 @@ function setupTileContextMenu() {
       }
 
       addDivider();
+      addCameraFilterItem();
       addActionItem(
         isTileInFullscreen(tile) ? '🗗 Sair da Tela Cheia' : '⛶ Tela Cheia',
         () => toggleTileFullscreen(tile)
@@ -11663,23 +12700,57 @@ function setupFilterAndAvatarSettings(modal) {
         }
       }
 
-      // 2. Se não houver câmera já ligada, solicita permissão para a prévia do menu
+      // 2. Se não houver câmera já ligada, solicita permissão para a prévia do menu com timeout de segurança
       if (!streamToUse) {
         const videoConstraints = {
-          ...(state.selectedVideoDeviceId ? { deviceId: { exact: state.selectedVideoDeviceId } } : { facingMode: 'user' }),
+          ...(state.selectedVideoDeviceId ? { deviceId: { ideal: state.selectedVideoDeviceId } } : { facingMode: 'user' }),
           width: { ideal: 640 },
           height: { ideal: 480 }
         };
+        const getUserMediaTimed = (constraints, timeoutMs = 8500) => {
+          let timedOut = false;
+          let t = null;
+          return Promise.race([
+            navigator.mediaDevices.getUserMedia(constraints).then((s) => {
+              if (timedOut && s) {
+                try { s.getTracks().forEach(tr => tr.stop()); } catch (e) {}
+              }
+              return s;
+            }),
+            new Promise((_, reject) => {
+              t = setTimeout(() => {
+                timedOut = true;
+                const err = new Error('Prévia da câmera demorou para responder (hardware travado).');
+                err.name = 'MediaTimeoutError';
+                err.code = 'MEDIA_TIMEOUT';
+                reject(err);
+              }, timeoutMs);
+            })
+          ]).finally(() => { if (t) clearTimeout(t); });
+        };
         try {
-          settingsPreviewStream = await navigator.mediaDevices.getUserMedia({
-            video: videoConstraints,
-            audio: false
-          });
-        } catch (deviceErr) {
-          settingsPreviewStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-            audio: false
-          });
+          safeStorage.setItem('sussurro_camera_pending_breadcrumb_v1', JSON.stringify({
+            ts: Date.now(),
+            phase: 'settings-preview',
+            deviceId: state.selectedVideoDeviceId || 'default',
+            roomId: state.currentRoomId || null,
+            appVersion: APP_VERSION
+          }));
+        } catch (e) {}
+        try {
+          try {
+            settingsPreviewStream = await getUserMediaTimed({
+              video: videoConstraints,
+              audio: false
+            }, 8500);
+          } catch (deviceErr) {
+            settingsPreviewStream = await getUserMediaTimed({
+              video: true,
+              audio: false
+            }, 7500);
+          }
+        } finally {
+          try { safeStorage.removeItem('sussurro_camera_pending_breadcrumb_v1'); } catch (e) {}
         }
         streamToUse = settingsPreviewStream;
       }
@@ -11705,6 +12776,13 @@ function setupFilterAndAvatarSettings(modal) {
       }
     } catch (err) {
       console.warn('[Filtros] Falha ao iniciar câmera na prévia:', err);
+      recordUserTelemetryLog({
+        level: 'error',
+        category: 'camera',
+        message: 'Falha ao iniciar câmera na prévia de filtros',
+        details: `${err?.name || 'Error'}: ${err?.message || String(err)} (device=${state.selectedVideoDeviceId || 'default'})`,
+        immediate: true
+      });
       showLayoutNotification('⚠️ Não foi possível iniciar a prévia da câmera.');
     }
   }
@@ -11780,59 +12858,58 @@ function setupFilterAndAvatarSettings(modal) {
     };
   }
 
-  const compressAvatarFile = async (file) => {
-    if (file.type === 'image/gif' && file.size <= 1.5 * 1024 * 1024) {
-      return await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (evt) => resolve(evt.target.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-    }
-    try {
-      const bmp = await createImageBitmap(file);
-      const maxSide = 512;
-      const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
-      const w = Math.max(1, Math.round(bmp.width * scale));
-      const h = Math.max(1, Math.round(bmp.height * scale));
-      const cv = document.createElement('canvas');
-      cv.width = w;
-      cv.height = h;
-      cv.getContext('2d').drawImage(bmp, 0, 0, w, h);
-      if (bmp.close) bmp.close();
-      const webpUrl = cv.toDataURL('image/webp', 0.85);
-      if (webpUrl && webpUrl.startsWith('data:image/webp')) return webpUrl;
-      return cv.toDataURL('image/png');
-    } catch (err) {
-      return await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (evt) => resolve(evt.target.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-    }
-  };
-
   if (inputUploadAvatar) {
     inputUploadAvatar.onchange = async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
-      if (file.size > 8 * 1024 * 1024) {
-        showLayoutNotification('⚠️ Por favor, escolha uma imagem de até 8MB.');
-        return;
-      }
       try {
-        const dataUrl = await compressAvatarFile(file);
-        state.customAvatar = dataUrl;
-        StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, dataUrl);
+        if (file.size > AVATAR_UPLOAD_MAX_INPUT_BYTES) {
+          showLayoutNotification('⚠️ Escolha uma imagem de até 15 MB.');
+          return;
+        }
+        const compressed = await compressAvatarToBudget(file);
+        state.customAvatar = compressed.dataUrl;
+        applyFiltersAndAvatarVisuals();
+
+        let finalAvatar = compressed.dataUrl;
+        let savedInR2 = false;
+        let finalBytes = compressed.sizeBytes || compressed.blob?.size || 0;
+
+        if (state.authUser?.uid && compressed.blob) {
+          const uploadRes = await uploadUserAvatarToR2(state.authUser, compressed.blob);
+          if (uploadRes?.uploaded && uploadRes.url) {
+            finalAvatar = uploadRes.url;
+            savedInR2 = true;
+            finalBytes = uploadRes.sizeBytes || finalBytes;
+          }
+        }
+
+        state.customAvatar = finalAvatar;
+        StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, finalAvatar);
         if (state.webrtc) {
-          state.webrtc.userInfo.customAvatar = dataUrl;
+          state.webrtc.userInfo.customAvatar = finalAvatar;
           state.webrtc.broadcastAvatarViaDataChannel?.();
         }
         applyFiltersAndAvatarVisuals();
-        showLayoutNotification('🎭 Imagem do personagem atualizada com sucesso!');
+
+        const kb = Math.max(1, Math.round(finalBytes / 1024));
+        if (savedInR2) {
+          showLayoutNotification(
+            compressed.wasGifDowngraded
+              ? `🎭 GIF acima de 220 KB convertido e salvo na nuvem (${kb} KB).`
+              : `🎭 Avatar otimizado (${kb} KB) e salvo na nuvem!`
+          );
+        } else {
+          showLayoutNotification(
+            compressed.wasGifDowngraded
+              ? `🎭 GIF acima de 220 KB convertido para imagem leve (${kb} KB).`
+              : `🎭 Imagem do personagem atualizada (${kb} KB)!`
+          );
+        }
       } catch (err) {
-        showLayoutNotification('❌ Não foi possível ler essa imagem.');
+        showLayoutNotification('❌ Não foi possível processar essa imagem.');
+      } finally {
+        try { inputUploadAvatar.value = ''; } catch (err) {}
       }
     };
   }
@@ -11847,6 +12924,9 @@ function setupFilterAndAvatarSettings(modal) {
         state.webrtc.broadcastAvatarViaDataChannel?.();
       }
       applyFiltersAndAvatarVisuals();
+      if (state.authUser?.uid) {
+        deleteUserAvatarFromR2(state.authUser).catch(() => {});
+      }
       showLayoutNotification('Imagem customizada removida. Usando ícone de classe.');
     };
   }
@@ -12480,24 +13560,44 @@ function setupVersionSettingsTab(modal) {
   let currentAppVersion = APP_VERSION;
   let isWindowsStoreApp = false;
   let hasWingetUpdater = false;
+  let wingetFailedOnMachine = false;
   if (versionPill) versionPill.textContent = `v${currentAppVersion}`;
   if (versionText) versionText.innerHTML = `Versão atual: <strong>v${currentAppVersion}</strong>`;
+
+  function syncStoreUpdateButtonsVisibility() {
+    if (!isWindowsStoreApp) return;
+    const showWinget = hasWingetUpdater && !wingetFailedOnMachine;
+    if (btnStoreWingetUpdate) {
+      btnStoreWingetUpdate.classList.toggle('hidden', !showWinget);
+    }
+    if (btnOpenStoreUpdate) {
+      btnOpenStoreUpdate.classList.remove('hidden');
+      btnOpenStoreUpdate.style.background = showWinget ? 'rgba(35, 165, 90, 0.2)' : 'var(--accent-green)';
+      btnOpenStoreUpdate.style.border = showWinget ? '1px solid var(--accent-green)' : 'none';
+    }
+    if (btnOpenStoreDownloads) {
+      btnOpenStoreDownloads.classList.remove('hidden');
+    }
+  }
 
   if (btnStoreWingetUpdate) {
     btnStoreWingetUpdate.onclick = async () => {
       btnStoreWingetUpdate.disabled = true;
-      setFeedback('🔄', 'Fechando o Sussurro para atualizar via Microsoft Store (winget) e reabrir automaticamente...', 'info');
+      setFeedback('🔄', 'Fechando o Sussurro para forçar a atualização pela Microsoft Store (winget) e reabrir automaticamente...', 'info');
       const ok = await triggerWindowsStoreUpdateFlow('winget', latestGhReleaseTag || currentAppVersion, false);
       if (!ok) {
         btnStoreWingetUpdate.disabled = false;
-        setFeedback('⚠️', 'Não foi possível iniciar a atualização automática via winget. Use o botão da Microsoft Store.', 'warn');
+        hasWingetUpdater = false;
+        wingetFailedOnMachine = true;
+        syncStoreUpdateButtonsVisibility();
+        setFeedback('⚠️', 'O winget não conseguiu atualizar neste PC. Clique em <strong>Fechar e Atualizar na Store</strong> para atualizar direto pela Microsoft Store.', 'warn');
       }
     };
   }
   if (btnOpenStoreUpdate) {
     btnOpenStoreUpdate.onclick = async () => {
       btnOpenStoreUpdate.disabled = true;
-      setFeedback('🛍️', 'Fechando o Sussurro e abrindo a Microsoft Store para atualizar sem erro de arquivo em uso...', 'info');
+      setFeedback('🛍️', 'Fechando o Sussurro e abrindo a Microsoft Store — aguarde alguns segundos na Loja para concluir a atualização...', 'info');
       const ok = await triggerWindowsStoreUpdateFlow('store', latestGhReleaseTag || currentAppVersion, false);
       if (!ok) {
         btnOpenStoreUpdate.disabled = false;
@@ -12530,13 +13630,10 @@ function setupVersionSettingsTab(modal) {
             try {
               const st = await window.electronAPI.getStoreUpdaterStatus(currentAppVersion);
               hasWingetUpdater = !!st?.hasWinget;
+              wingetFailedOnMachine = !!st?.wingetFailed;
             } catch (e) {}
           }
-          if (btnStoreWingetUpdate) {
-            btnStoreWingetUpdate.classList.toggle('hidden', !hasWingetUpdater);
-          }
-          if (btnOpenStoreUpdate) btnOpenStoreUpdate.classList.remove('hidden');
-          if (btnOpenStoreDownloads) btnOpenStoreDownloads.classList.remove('hidden');
+          syncStoreUpdateButtonsVisibility();
         }
       }
     }).catch(() => {});
@@ -12647,18 +13744,32 @@ function setupVersionSettingsTab(modal) {
           const ghInfo = await fetchLatestGithubReleaseInfo();
           if (ghInfo) {
             if (updatedAtText) updatedAtText.textContent = ghInfo.releaseDate;
+            if (typeof window.electronAPI.getStoreUpdaterStatus === 'function') {
+              try {
+                const st = await window.electronAPI.getStoreUpdaterStatus(ghInfo.latestTag || currentAppVersion);
+                hasWingetUpdater = !!st?.hasWinget;
+                wingetFailedOnMachine = !!st?.wingetFailed;
+              } catch (e) {}
+            }
+            syncStoreUpdateButtonsVisibility();
             if (ghInfo.latestTag && compareVersions(ghInfo.latestTag, currentAppVersion) > 0) {
               latestGhReleaseTag = ghInfo.latestTag;
-              setFeedback('🚀', `Nova versão <strong>v${escapeHtml(ghInfo.latestTag)}</strong> disponível! Use <strong>Atualizar Automático (winget)</strong> ou <strong>Fechar e Atualizar na Store</strong> (o app precisa fechar para a Loja concluir sem erros).`, 'success');
-              if (btnStoreWingetUpdate) btnStoreWingetUpdate.classList.toggle('hidden', !hasWingetUpdater);
-              if (btnOpenStoreUpdate) btnOpenStoreUpdate.classList.remove('hidden');
-              if (btnOpenStoreDownloads) btnOpenStoreDownloads.classList.remove('hidden');
-              showAppUpdateReadyModal(ghInfo.latestTag, { isStore: true, hasWinget: hasWingetUpdater, autoTrigger: false });
+              const showWinget = hasWingetUpdater && !wingetFailedOnMachine;
+              if (showWinget) {
+                setFeedback('🚀', `Nova versão <strong>v${escapeHtml(ghInfo.latestTag)}</strong> disponível! Use <strong>Atualizar Automático (winget)</strong> ou <strong>Fechar e Atualizar na Store</strong> (o app precisa fechar para a Loja concluir sem erros).`, 'success');
+              } else if (wingetFailedOnMachine) {
+                setFeedback('🛍️', `Nova versão <strong>v${escapeHtml(ghInfo.latestTag)}</strong> disponível! O winget não conseguiu atualizar neste PC — use <strong>Fechar e Atualizar na Store</strong> e aguarde alguns segundos na Loja.`, 'warn');
+              } else {
+                setFeedback('🚀', `Nova versão <strong>v${escapeHtml(ghInfo.latestTag)}</strong> disponível! Clique em <strong>Fechar e Atualizar na Store</strong> e aguarde alguns segundos na Loja.`, 'success');
+              }
+              showAppUpdateReadyModal(ghInfo.latestTag, {
+                isStore: true,
+                hasWinget: showWinget,
+                wingetFailed: wingetFailedOnMachine,
+                autoTrigger: false
+              });
             } else {
               setFeedback('✅', `Seu Sussurro da Microsoft Store já está na versão mais recente (<strong>v${escapeHtml(currentAppVersion)}</strong>).`, 'success');
-              if (btnStoreWingetUpdate) btnStoreWingetUpdate.classList.toggle('hidden', !hasWingetUpdater);
-              if (btnOpenStoreUpdate) btnOpenStoreUpdate.classList.remove('hidden');
-              if (btnOpenStoreDownloads) btnOpenStoreDownloads.classList.remove('hidden');
             }
           } else {
             setFeedback('🛍️', `Versão instalada via <strong>Microsoft Store (v${escapeHtml(currentAppVersion)})</strong>. Use os botões acima para abrir a página do Sussurro ou verificar atualizações na Loja.`, 'info');
@@ -12881,8 +13992,9 @@ function clearStoreAutoCountdown() {
 
 export function showAppUpdateReadyModal(newVersion = '', options = {}) {
   const isStore = !!(options && options.isStore);
-  const hasWinget = !!(options && options.hasWinget);
-  const autoTrigger = !!(options && options.autoTrigger);
+  const wingetFailed = !!(options && options.wingetFailed);
+  const hasWinget = !!(options && options.hasWinget) && !wingetFailed;
+  const autoTrigger = !!(options && options.autoTrigger) && hasWinget;
   const cleanVer = String(newVersion || '').replace(/^v/i, '').trim();
 
   const modal = document.getElementById('app-update-ready-modal');
@@ -12926,21 +14038,36 @@ export function showAppUpdateReadyModal(newVersion = '', options = {}) {
       if (infoTextEl) {
         infoTextEl.textContent = mode === 'winget'
           ? 'O Sussurro está fechando para rodar o winget sem bloqueio e reabrir sozinho na versão nova.'
-          : 'O Sussurro está fechando para a Microsoft Store instalar sem erro e reabrirá automaticamente quando terminar.';
+          : 'O Sussurro está fechando para abrir a Microsoft Store — aguarde alguns segundos na Loja que ela atualiza e reabre o app.';
       }
       const ok = await triggerWindowsStoreUpdateFlow(mode, cleanVer, isAuto);
       if (!ok) {
+        if (mode === 'winget') {
+          showAppUpdateReadyModal(cleanVer, {
+            isStore: true,
+            hasWinget: false,
+            wingetFailed: true,
+            autoTrigger: false
+          });
+          return;
+        }
         if (btnRestart) btnRestart.disabled = false;
         if (btnStoreOpen) btnStoreOpen.disabled = false;
         closeUpdateModal(false);
       }
     };
 
-    if (titleEl) titleEl.textContent = 'Nova Versão Disponível';
+    if (titleEl) {
+      titleEl.textContent = wingetFailed ? 'Atualizar pela Microsoft Store' : 'Nova Versão Disponível';
+    }
     if (descEl) {
-      descEl.innerHTML = hasWinget
-        ? 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como o app veio da Microsoft Store, ele precisa fechar por completo para atualizar sem erro.'
-        : 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como você instalou pela Microsoft Store, o app precisa fechar para a Loja concluir a atualização.';
+      if (wingetFailed) {
+        descEl.innerHTML = 'A atualização automática pelo <strong>winget</strong> não funcionou neste computador. Feche o Sussurro por aqui e abra direto na <strong>Microsoft Store</strong> para atualizar.';
+      } else if (hasWinget) {
+        descEl.innerHTML = 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como o app veio da Microsoft Store, ele precisa fechar por completo para atualizar sem erro.';
+      } else {
+        descEl.innerHTML = 'Uma nova versão do <strong>Sussurro RPG</strong> foi lançada! Como você instalou pela Microsoft Store, o app precisa fechar para a Loja concluir a atualização.';
+      }
     }
 
     if (hasWinget) {
@@ -12951,7 +14078,7 @@ export function showAppUpdateReadyModal(newVersion = '', options = {}) {
         btnStoreOpen.onclick = () => startStoreFlow('store', false);
       }
     } else {
-      if (btnRestartText) btnRestartText.textContent = 'Fechar e Atualizar na Store';
+      if (btnRestartText) btnRestartText.textContent = 'Fechar e Abrir na Microsoft Store';
       if (btnRestart) btnRestart.onclick = () => startStoreFlow('store', false);
       if (btnStoreOpen) {
         btnStoreOpen.classList.add('hidden');
@@ -12987,9 +14114,13 @@ export function showAppUpdateReadyModal(newVersion = '', options = {}) {
       }, 1000);
     } else {
       if (infoTextEl) {
-        infoTextEl.textContent = hasWinget
-          ? 'Clique em "Atualizar Agora (winget)" para fechar o app, baixar/instalar pela Microsoft Store e reabrir sozinho automaticamente.'
-          : 'Clique em "Fechar e Atualizar na Store" para encerrar o app, abrir a Loja sem erro de arquivo em uso e reabrir automaticamente após atualizar.';
+        if (hasWinget) {
+          infoTextEl.textContent = 'Clique em "Atualizar Agora (winget)" para fechar o app, forçar a atualização pela Store e reabrir sozinho automaticamente.';
+        } else if (wingetFailed) {
+          infoTextEl.textContent = 'Clique em "Fechar e Abrir na Microsoft Store" acima. Na página da Loja, aguarde alguns segundos que a atualização inicia e o Sussurro reabre sozinho.';
+        } else {
+          infoTextEl.textContent = 'Clique em "Fechar e Abrir na Microsoft Store" para encerrar o app, abrir a Loja sem erro de arquivo em uso e reabrir automaticamente após atualizar.';
+        }
       }
       if (btnDismiss) btnDismiss.textContent = 'Depois';
     }
@@ -13759,8 +14890,8 @@ function syncSettingsDeviceContext(electronInfo = null) {
 
   if (hayfaDesc) {
     hayfaDesc.textContent = info.isMobile
-      ? 'Modo econômico para celular e conexões móveis. Limita a câmera para 360p / 15-20 FPS, desliga animações pesadas e segmentação de IA para poupar bateria, aquecimento e dados.'
-      : 'Otimização extrema para computadores modestos e notebooks antigos. Reduz a captura da câmera para 360p / 15-20 FPS, desliga animações pesadas e segmentação de IA para manter o computador rápido, frio e sem travamentos.';
+      ? 'Modo econômico para celular e conexões móveis. Limita a câmera para 360p / 15 FPS, exibe no máximo 3 câmeras simultâneas em salas cheias, desliga animações pesadas e segmentação de IA para poupar bateria, aquecimento e dados.'
+      : 'Otimização extrema para computadores modestos e notebooks (Vivobook). Reduz a captura da câmera para 360p / 15 FPS, limita a 3 câmeras simultâneas mantendo todas as vozes e telas, e desliga animações e segmentação de IA para manter o computador rápido, frio e sem travamentos.';
   }
 
   if (platNameEl) {
@@ -14033,11 +15164,16 @@ function renderScreenShareSources() {
 }
 
 async function confirmScreenShare() {
+  if (state._startingScreenShare) return;
   closeScreenShareModal();
   if (!state.webrtc) return;
 
+  state._startingScreenShare = true;
+  const btnShareScreen = document.getElementById('btn-share-screen');
+  if (btnShareScreen) btnShareScreen.disabled = true;
+
+  try {
   const checkAudio = document.getElementById('screenshare-check-audio')?.checked ?? true;
-  const checkMic = document.getElementById('screenshare-check-mic')?.checked ?? true;
   const qualityVal = document.getElementById('screenshare-select-quality')?.value || '720p30';
 
   let width = 1280;
@@ -14059,7 +15195,7 @@ async function confirmScreenShare() {
     sourceId: state.selectedScreenSource?.id || null,
     sourceType: isWindow ? 'window' : 'screen',
     includeAudio: checkAudio,
-    includeMic: checkMic,
+    includeMic: true,
     width,
     height,
     frameRate,
@@ -14067,7 +15203,6 @@ async function confirmScreenShare() {
   };
 
   const isSharing = await state.webrtc.startScreenShare(options);
-  const btnShareScreen = document.getElementById('btn-share-screen');
 
   if (isSharing) {
     if (btnShareScreen) {
@@ -14082,7 +15217,15 @@ async function confirmScreenShare() {
       showLayoutNotification(`🖥️ Transmitindo: ${options.title} (somente vídeo)`);
     }
   } else {
-    showLayoutNotification('Compartilhamento de tela cancelado.');
+    const shareErr = state.webrtc?.lastScreenShareError;
+    const isCancel = !shareErr || shareErr.name === 'NotAllowedError' || shareErr.name === 'AbortError';
+    if (isCancel) {
+      showLayoutNotification('Compartilhamento de tela cancelado.');
+    }
+  }
+  } finally {
+    state._startingScreenShare = false;
+    if (btnShareScreen) btnShareScreen.disabled = false;
   }
 }
 
@@ -14833,9 +15976,30 @@ function recordUserTelemetryLog(entry = {}) {
   } catch (e) {}
 }
 
+function promotePendingCameraCrashBreadcrumb() {
+  try {
+    const key = 'sussurro_camera_pending_breadcrumb_v1';
+    const raw = safeStorage.getItem(key);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const ageMs = Date.now() - (Number(parsed?.ts) || 0);
+    if (ageMs < 6000) return;
+    safeStorage.removeItem(key);
+    recordUserTelemetryLog({
+      level: 'error',
+      category: 'camera',
+      message: 'App travou ou foi fechado durante tentativa de abrir câmera na sessão anterior',
+      details: `phase=${parsed?.phase || 'open'}; device=${parsed?.deviceId || 'default'}; ageMs=${ageMs}; version=${parsed?.appVersion || ''}`,
+      roomId: parsed?.roomId || null,
+      immediate: true
+    });
+  } catch (e) {}
+}
+
 function setupTelemetryErrorCapture() {
   if (telemetryHooksInstalled) return;
   telemetryHooksInstalled = true;
+  promotePendingCameraCrashBreadcrumb();
 
   window.addEventListener('error', (event) => {
     const msg = event?.message || event?.error?.message || 'Erro de execução inesperado';
@@ -14844,7 +16008,8 @@ function setupTelemetryErrorCapture() {
       level: 'error',
       category: 'runtime',
       message: msg,
-      details: event?.error?.stack || src || null
+      details: event?.error?.stack || src || null,
+      immediate: true
     });
   });
 
@@ -14855,7 +16020,8 @@ function setupTelemetryErrorCapture() {
       level: 'error',
       category: 'promise',
       message: msg,
-      details: reason?.stack || null
+      details: reason?.stack || null,
+      immediate: true
     });
   });
 
@@ -15486,8 +16652,7 @@ async function checkAdminUsageAlertsOnLogin(user) {
     (localSummary?.sfuMonthEgressBytes || 0) >= CF_SFU_MONTHLY_LIMIT_BYTES * 0.7
   );
   adminUiState.hasUsageAlert = (alerts.length > 0 || hasHighLocal);
-  const btnAdmin = document.getElementById('btn-user-home-admin');
-  if (btnAdmin) btnAdmin.classList.toggle('has-alert', adminUiState.hasUsageAlert);
+  syncAdminCallButtons();
 
   if (alerts.length > 0) {
     showLayoutNotification(
@@ -15632,8 +16797,73 @@ function closeConfirmAdminActionModal() {
   document.getElementById('confirm-admin-action-modal')?.classList.add('hidden');
 }
 
+function isAdminStandaloneWindow() {
+  try {
+    return document.documentElement.classList.contains('admin-standalone-window')
+      || new URLSearchParams(window.location.search || '').get('adminWindow') === '1';
+  } catch (e) {
+    return false;
+  }
+}
+
+function getAdminStandaloneInitialTab() {
+  try {
+    const tab = new URLSearchParams(window.location.search || '').get('adminTab');
+    return ['users', 'rooms', 'logs'].includes(tab) ? tab : 'users';
+  } catch (e) {
+    return 'users';
+  }
+}
+
+function syncAdminCallButtons() {
+  const isAdminUser = !!(state.authUser && state.isAdmin);
+  const hasAlert = !!(isAdminUser && adminUiState.hasUsageAlert);
+  const btnHome = document.getElementById('btn-user-home-admin');
+  if (btnHome) {
+    btnHome.classList.toggle('hidden', !(StorageService.hasActiveAccount() && state.isAdmin));
+    btnHome.classList.toggle('has-alert', hasAlert);
+  }
+  const btnCall = document.getElementById('btn-call-open-admin');
+  if (btnCall) {
+    btnCall.classList.toggle('hidden', !isAdminUser);
+    btnCall.classList.toggle('has-alert', hasAlert);
+  }
+  const btnMobile = document.getElementById('mobile-menu-admin-panel');
+  if (btnMobile) {
+    btnMobile.classList.toggle('hidden', !isAdminUser);
+  }
+}
+
+function syncAdminStandaloneView() {
+  if (!isAdminStandaloneWindow()) return;
+  const modal = document.getElementById('admin-panel-modal');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  const subtitle = document.getElementById('admin-panel-subtitle');
+  if (!state.authUser) {
+    if (subtitle) subtitle.textContent = 'Sessão não conectada';
+    setAdminFeedback('Faça login com uma conta de Administrador na janela principal para carregar este painel.', true);
+    return;
+  }
+  if (!state.isAdmin) {
+    if (subtitle) subtitle.textContent = 'Acesso restrito';
+    setAdminFeedback('Esta conta não possui permissão de Administrador.', true);
+    return;
+  }
+  if (subtitle) subtitle.textContent = 'Janela separada • Gestão de contas, salas e últimos 20 logs por usuário';
+  openAdminPanelModal(getAdminStandaloneInitialTab());
+}
+
 function closeAdminPanelModal() {
   closeConfirmAdminActionModal();
+  if (isAdminStandaloneWindow()) {
+    if (window.electronAPI && typeof window.electronAPI.close === 'function') {
+      window.electronAPI.close();
+    } else {
+      window.close();
+    }
+    return;
+  }
   document.getElementById('admin-panel-modal')?.classList.add('hidden');
 }
 
@@ -15725,8 +16955,7 @@ function renderAdminUsageMonitor() {
   }
 
   adminUiState.hasUsageAlert = (alerts.length > 0 || pct >= 70);
-  const btnAdmin = document.getElementById('btn-user-home-admin');
-  if (btnAdmin) btnAdmin.classList.toggle('has-alert', adminUiState.hasUsageAlert);
+  syncAdminCallButtons();
 
   if (alertsEl) {
     if (!alerts.length) {
@@ -15748,6 +16977,61 @@ function renderAdminUsageMonitor() {
         `;
       }).join('');
     }
+  }
+}
+
+function renderAdminReadsMonitor() {
+  const monitorEl = document.getElementById('admin-reads-monitor');
+  const subEl = document.getElementById('admin-reads-sub');
+  const metricsEl = document.getElementById('admin-reads-metrics');
+  const fillEl = document.getElementById('admin-reads-progress-fill');
+  const breakdownEl = document.getElementById('admin-reads-breakdown');
+  if (!monitorEl) return;
+
+  const summary = adminUiState.usageSummary || {};
+  const local = getLocalRtdbUsageSummary();
+  const localWinActive = !!(local && local.windowStartAt && (Date.now() - local.windowStartAt) <= 3600000);
+  const localWinReads = localWinActive ? (Number(local.windowReads) || 0) : 0;
+
+  const windowReads = Math.max(Number(summary.totalWindowReads) || 0, localWinReads);
+  const todayReads = Math.max(Number(summary.totalTodayReads) || 0, Number(local?.todayReads) || 0);
+  const monthReads = Math.max(Number(summary.totalMonthReads) || 0, Number(local?.monthReads) || 0);
+  const monthWrites = Math.max(Number(summary.totalMonthWrites) || 0, Number(local?.monthWrites) || 0);
+  const onlineUsers = Number(summary.onlineUsersCount)
+    || (adminUiState.users || []).filter((u) => u.online).length;
+
+  const hourlyReadsLimit = Number(summary.hourlyReadsLimit) || RTDB_GLOBAL_HOURLY_READS_LIMIT || 25000;
+  const perUserLimit = Number(summary.perUserHourlyReadsLimit) || RTDB_PER_USER_HOURLY_READS_LIMIT || 2500;
+  const maxConnections = Number(summary.maxConnectionsLimit) || RTDB_SPARK_MAX_CONNECTIONS || 100;
+  const alerts = Array.isArray(summary.alerts) ? summary.alerts : [];
+
+  const readsPct = hourlyReadsLimit > 0 ? Math.min(100, (windowReads / hourlyReadsLimit) * 100) : 0;
+  const connPct = maxConnections > 0 ? Math.min(100, (onlineUsers / maxConnections) * 100) : 0;
+  const peakPct = Math.max(readsPct, connPct);
+
+  const hasCritical = peakPct >= 85 || alerts.some((a) => a.severity === 'critical');
+  const hasWarn = peakPct >= 65 || alerts.length > 0;
+  monitorEl.classList.toggle('is-critical', hasCritical);
+  monitorEl.classList.toggle('is-warning', !hasCritical && hasWarn);
+
+  if (metricsEl) {
+    metricsEl.textContent = `${windowReads.toLocaleString('pt-BR')} / ${hourlyReadsLimit.toLocaleString('pt-BR')}/h (${readsPct.toFixed(1)}%)`;
+  }
+  if (subEl) {
+    subEl.textContent = `Hoje: ${todayReads.toLocaleString('pt-BR')} leituras • Mês: ${monthReads.toLocaleString('pt-BR')} leituras • Online: ${onlineUsers} / ${maxConnections} conexões (máx. Spark)`;
+  }
+  if (fillEl) {
+    fillEl.style.width = `${Math.max(windowReads > 0 ? 2 : 0, Math.min(100, readsPct)).toFixed(1)}%`;
+  }
+  if (breakdownEl) {
+    const connBadgeClass = connPct >= 70 ? 'is-warn' : 'is-online';
+    const alertBadgeClass = alerts.length > 0 ? 'is-warn' : 'is-cyan';
+    breakdownEl.innerHTML = [
+      `<span class="admin-badge ${connBadgeClass}">Conexões online: ${onlineUsers} / ${maxConnections}</span>`,
+      `<span class="admin-badge is-cyan">Escritas mês: ${monthWrites.toLocaleString('pt-BR')}</span>`,
+      `<span class="admin-badge">Alerta individual: &gt;${perUserLimit.toLocaleString('pt-BR')}/h</span>`,
+      `<span class="admin-badge ${alertBadgeClass}">Alertas ativos: ${alerts.length}</span>`
+    ].join('');
   }
 }
 
@@ -15818,13 +17102,18 @@ function renderAdminSfuMonitor() {
       ? '<span class="admin-badge is-cyan">Telemetria Oficial Cloudflare</span>'
       : '<span class="admin-badge">Estimativa WebRTC Local</span>';
 
-    breakdownEl.innerHTML = `${statusChip}${originChip}`;
+    const r2Chip = probe && probe.ok
+      ? (probe.r2Configured
+          ? '<span class="admin-badge is-online">Avatares R2 OK</span>'
+          : '<span class="admin-badge is-warn">Avatares R2: adicione binding AVATARS_BUCKET</span>')
+      : '';
+
+    breakdownEl.innerHTML = `${statusChip}${originChip}${r2Chip}`;
   }
 
   if (pct >= 70) {
     adminUiState.hasUsageAlert = true;
-    const btnAdmin = document.getElementById('btn-user-home-admin');
-    if (btnAdmin) btnAdmin.classList.add('has-alert');
+    syncAdminCallButtons();
   }
 }
 
@@ -16205,6 +17494,21 @@ async function enterAdminRoomMode(roomId, { adminMonitor = false, meta = {} } = 
     return;
   }
 
+  if (isAdminStandaloneWindow() && window.electronAPI && typeof window.electronAPI.sendAdminJoinRoom === 'function') {
+    window.electronAPI.sendAdminJoinRoom({
+      roomId: cleanId,
+      adminMonitor: !!adminMonitor,
+      meta: {
+        isPrivate: !!meta.isPrivate,
+        isPermanent: !!meta.isPermanent,
+        name: meta.name || cleanId,
+        ownerClientId: meta.ownerClientId || null
+      }
+    });
+    setAdminFeedback(`Abrindo sala "${meta.name || cleanId}" na janela principal...`, false);
+    return;
+  }
+
   closeAdminPanelModal();
   const options = {
     isPrivate: !!meta.isPrivate,
@@ -16401,6 +17705,7 @@ async function refreshAdminDashboard({ force = true } = {}) {
   if (!force && adminUiState.lastFetchedAt && (Date.now() - adminUiState.lastFetchedAt < 20000) && (adminUiState.users || []).length > 0) {
     updateAdminStatsBar();
     renderAdminUsageMonitor();
+    renderAdminReadsMonitor();
     renderAdminSfuMonitor();
     populateAdminLogUserSelect();
     renderAdminUsersList();
@@ -16462,6 +17767,7 @@ async function refreshAdminDashboard({ force = true } = {}) {
 
     updateAdminStatsBar();
     renderAdminUsageMonitor();
+    renderAdminReadsMonitor();
     renderAdminSfuMonitor();
     populateAdminLogUserSelect();
 
@@ -16489,14 +17795,23 @@ async function refreshAdminDashboard({ force = true } = {}) {
   }
 }
 
-function openAdminPanelModal(initialTab = null) {
+async function openAdminPanelModal(initialTab = null) {
   if (!state.authUser || !state.isAdmin) {
     showLayoutNotification('❌ Acesso restrito a contas registradas como Administrador.');
     return;
   }
+  const targetTab = (typeof initialTab === 'string' && initialTab) ? initialTab : (adminUiState.activeTab || 'users');
+  if (!isAdminStandaloneWindow() && window.electronAPI && typeof window.electronAPI.openAdminWindow === 'function') {
+    try {
+      const res = await window.electronAPI.openAdminWindow({ initialTab: targetTab });
+      if (res && res.ok) {
+        document.getElementById('admin-panel-modal')?.classList.add('hidden');
+        return;
+      }
+    } catch (e) {}
+  }
   const modal = document.getElementById('admin-panel-modal');
   if (!modal) return;
-  const targetTab = (typeof initialTab === 'string' && initialTab) ? initialTab : (adminUiState.activeTab || 'users');
   switchAdminTab(targetTab);
   modal.classList.remove('hidden');
   refreshAdminDashboard({ force: false });
@@ -16530,8 +17845,11 @@ function setupAdminPanelUI() {
 
   if (btnOpen) btnOpen.addEventListener('click', () => openAdminPanelModal());
   if (btnClose) btnClose.addEventListener('click', closeAdminPanelModal);
-  if (modal) bindBackdropClose(modal, closeAdminPanelModal);
+  if (modal && !isAdminStandaloneWindow()) bindBackdropClose(modal, closeAdminPanelModal);
   if (btnRefresh) btnRefresh.addEventListener('click', () => refreshAdminDashboard({ force: true }));
+  if (isAdminStandaloneWindow()) {
+    syncAdminStandaloneView();
+  }
 
   const alertsListEl = document.getElementById('admin-usage-alerts-list');
   if (alertsListEl) {
@@ -16621,7 +17939,10 @@ function setupAdminPanelUI() {
         if (probe.ok && probe.configured) {
           const cfUsage = await adminFetchCloudflareGraphqlUsage(state.authUser, targetUrl).catch(() => null);
           if (cfUsage) adminUiState.sfuCloudflareUsage = cfUsage;
-          setAdminFeedback('Cloudflare Worker respondendo com CF_APP_ID e CF_APP_SECRET configurados!', false);
+          const r2Note = probe.r2Configured
+            ? 'Avatares R2: OK!'
+            : 'Avatares R2: adicione o binding AVATARS_BUCKET no Worker (Passo 4 do guia).';
+          setAdminFeedback(`Cloudflare Worker respondendo com CF_APP_ID e CF_APP_SECRET configurados! ${r2Note}`, false);
         } else if (probe.ok && !probe.configured) {
           setAdminFeedback('Worker encontrado, mas faltam os segredos CF_APP_ID e CF_APP_SECRET nas configurações do Worker.', true);
         } else {

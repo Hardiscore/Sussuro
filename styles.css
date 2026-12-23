@@ -2023,10 +2023,47 @@ main#app-container > section#lobby-screen .lobby-subtitle,
 
 .admin-monitors-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
   gap: 10px;
   margin: 4px 20px 6px;
   flex-shrink: 0;
+}
+
+.admin-open-tab-link {
+  text-decoration: none;
+}
+
+html.admin-standalone-window #welcome-screen,
+html.admin-standalone-window #lobby-screen,
+html.admin-standalone-window #user-home-screen,
+html.admin-standalone-window #call-screen {
+  display: none !important;
+}
+
+html.admin-standalone-window #admin-panel-modal {
+  position: fixed;
+  inset: 0;
+  padding: 0;
+  background: #0b0d12;
+  backdrop-filter: none;
+  z-index: 200;
+}
+
+html.is-electron.admin-standalone-window #admin-panel-modal {
+  top: var(--titlebar-height, 34px);
+}
+
+html.admin-standalone-window #admin-panel-modal .admin-window {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+
+html.admin-standalone-window .admin-open-tab-link {
+  display: none !important;
 }
 
 .admin-usage-monitor {
@@ -2068,18 +2105,41 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   font-size: 11.5px !important;
 }
 
-.admin-sfu-guide-card {
+#admin-sfu-guide-modal .admin-sfu-guide-card {
   max-width: 640px !important;
   width: min(640px, calc(100vw - 24px)) !important;
-  max-height: min(82dvh, 680px);
-  overflow-y: auto;
+  max-height: min(86dvh, 720px) !important;
+  padding: 20px 22px 18px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  overflow: hidden !important;
   text-align: left !important;
+  gap: 0;
 }
 
+#admin-sfu-guide-modal .admin-header,
+#admin-sfu-guide-modal .update-ready-actions {
+  flex-shrink: 0;
+}
+
+#admin-sfu-guide-modal .admin-sfu-guide-steps,
 .admin-sfu-guide-steps {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-right: 6px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+html.is-electron.desktop-compact-mode #admin-sfu-guide-modal .admin-sfu-guide-card {
+  max-height: calc(100dvh - 56px) !important;
+  max-width: 640px !important;
 }
 
 .admin-sfu-step {
@@ -3308,15 +3368,18 @@ main#app-container > section#lobby-screen .lobby-subtitle,
 
 #video-grid.has-screen-share {
   display: grid !important;
-  grid-template-columns: 1fr 280px !important;
-  grid-template-rows: repeat(auto-fill, minmax(130px, 1fr)) !important;
-  gap: 8px !important;
+  grid-template-columns: var(--stage-grid-cols, minmax(0, 1fr) 280px) !important;
+  grid-template-rows: var(--stage-grid-rows, repeat(auto-fill, minmax(110px, 1fr))) !important;
+  gap: var(--stage-gap, 8px) !important;
   height: 100% !important;
+  max-height: 100% !important;
+  align-content: stretch !important;
+  overflow: hidden !important;
 }
 
 #video-grid.has-screen-share .screen-share-stage {
-  grid-column: 1 / 2 !important;
-  grid-row: 1 / -1 !important;
+  grid-column: var(--stage-col-span, 1 / 2) !important;
+  grid-row: var(--stage-row-span, 1 / -1) !important;
   height: 100% !important;
   min-height: 0 !important;
   min-width: 0 !important;
@@ -3380,9 +3443,16 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   grid-template-rows: 1fr !important;
 }
 
+#video-grid.has-screen-share.participants-collapsed .screen-share-stage,
+#video-grid.has-screen-share.has-empty-dock .screen-share-stage {
+  grid-column: 1 / -1 !important;
+  grid-row: 1 / -1 !important;
+}
+
 #video-grid.has-screen-share.participants-collapsed .video-tile:not(.screen-share):not(.is-screen-sharing):not(.is-room-staged):not(.empty-slot):not(.observer-hidden),
-#video-grid.has-screen-share.participants-collapsed .video-tile.screen-share.is-cornered-by-stage,
-#video-grid.has-screen-share.participants-collapsed .video-tile.is-screen-sharing.is-cornered-by-stage {
+#video-grid.has-screen-share.participants-collapsed .video-tile.screen-share.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen),
+#video-grid.has-screen-share.participants-collapsed .video-tile.is-screen-sharing.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen),
+#video-grid .video-tile.camera-off-hidden:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen) {
   position: absolute !important;
   top: 0 !important;
   left: 0 !important;
@@ -3399,10 +3469,85 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   pointer-events: none !important;
   overflow: hidden !important;
   z-index: -1 !important;
+  grid-column: auto !important;
+  grid-row: auto !important;
 }
 
-#video-grid.has-screen-share.participants-collapsed .empty-slot {
+#video-grid.has-screen-share.participants-collapsed .empty-slot,
+#video-grid .empty-slot.camera-off-hidden {
   display: none !important;
+}
+
+/* Barra discreta para restaurar câmeras desligadas quando o filtro está ativo */
+.cam-filter-restore-btn {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  background: rgba(15, 18, 26, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.cam-filter-restore-btn:hover {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: rgba(56, 189, 248, 0.8);
+  color: #ffffff;
+}
+
+.cam-filter-restore-btn.hidden {
+  display: none !important;
+}
+
+.cam-filter-empty-state {
+  position: absolute;
+  inset: 16px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  background: rgba(13, 16, 23, 0.86);
+  border: 1px dashed rgba(56, 189, 248, 0.34);
+  border-radius: 16px;
+  color: var(--text-normal);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.cam-filter-empty-state.hidden {
+  display: none !important;
+}
+
+.cam-filter-empty-action {
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.6);
+  background: rgba(14, 165, 233, 0.22);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.cam-filter-empty-action:hover {
+  background: rgba(14, 165, 233, 0.38);
+  border-color: rgba(125, 211, 252, 0.9);
 }
 
 .screen-stage-switcher {
@@ -3506,12 +3651,13 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   color: #fff !important;
 }
 
-#video-grid.has-screen-share .video-tile:not(.screen-share):not(.is-screen-sharing):not(.is-room-staged),
-#video-grid.has-screen-share .video-tile.screen-share.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen),
-#video-grid.has-screen-share .video-tile.is-screen-sharing.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen) {
-  grid-column: 2 / 3 !important;
-  height: 130px !important;
-  max-height: 130px !important;
+#video-grid.has-screen-share:not(.participants-collapsed) .video-tile:not(.screen-share):not(.is-screen-sharing):not(.is-room-staged):not(.camera-off-hidden):not(.observer-hidden):not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen),
+#video-grid.has-screen-share:not(.participants-collapsed) .video-tile.screen-share.is-cornered-by-stage:not(.camera-off-hidden):not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen),
+#video-grid.has-screen-share:not(.participants-collapsed) .video-tile.is-screen-sharing.is-cornered-by-stage:not(.camera-off-hidden):not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen) {
+  grid-column: var(--dock-col, 2 / 3) !important;
+  grid-row: var(--dock-row, auto) !important;
+  height: var(--dock-h, 130px) !important;
+  max-height: var(--dock-h, 130px) !important;
 }
 
 .video-tile.screen-share.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen) {
@@ -3545,23 +3691,7 @@ main#app-container > section#lobby-screen .lobby-subtitle,
   padding: 2px 5px !important;
 }
 
-@media (max-width: 1024px) {
-  #video-grid.has-screen-share {
-    grid-template-columns: 1fr !important;
-    grid-template-rows: 1fr auto !important;
-  }
-  #video-grid.has-screen-share .screen-share-stage {
-    grid-column: 1 / -1 !important;
-    grid-row: 1 / 2 !important;
-    min-height: 280px !important;
-  }
-  #video-grid.has-screen-share .video-tile:not(.screen-share):not(.is-screen-sharing):not(.is-room-staged),
-  #video-grid.has-screen-share .video-tile.screen-share.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen),
-  #video-grid.has-screen-share .video-tile.is-screen-sharing.is-cornered-by-stage:not(:fullscreen):not(:-webkit-full-screen):not(.is-css-fullscreen) {
-    grid-column: auto !important;
-    height: 110px !important;
-    max-height: 110px !important;
-  }
+@media (max-width: 768px) {
   .participants-collapse-btn {
     top: auto;
     bottom: -11px;
@@ -7230,31 +7360,46 @@ video.filter-arcane-night {
 }
 
 /* ==========================================================================
-   Modo Econômico de CPU: "Pc da Hayfa" (Ultra-Low Hardware Utilization)
+   Modo Econômico de CPU: "Vivobook" (Ultra-Low Hardware Utilization)
    ========================================================================== */
-.hayfa-mode * {
-  animation-duration: 0.001ms !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.001ms !important;
-}
-
-.hayfa-mode .atmosphere-overlay {
+.hayfa-mode *,
+.hayfa-mode *::before,
+.hayfa-mode *::after {
   animation: none !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  transition: none !important;
 }
 
+.hayfa-mode .spotlight-fx-layer,
+.hayfa-mode .spotlight-confetti-canvas {
+  display: none !important;
+}
+
+.hayfa-mode .atmosphere-overlay,
 .hayfa-mode .modal-backdrop,
+.hayfa-mode .modal-content,
 .hayfa-mode .settings-window,
 .hayfa-mode .preview-container,
 .hayfa-mode .lobby-card,
+.hayfa-mode .lobby-brand-card,
+.hayfa-mode .lobby-room-card,
 .hayfa-mode .video-tile,
+.hayfa-mode .video-label,
 .hayfa-mode .call-header,
 .hayfa-mode .control-bar,
-.hayfa-mode .call-controls-bar {
+.hayfa-mode .call-controls-bar,
+.hayfa-mode .control-btn,
+.hayfa-mode .audio-priority-banner,
+.hayfa-mode .layout-notification,
+.hayfa-mode .reaction-pill-popover,
+.hayfa-mode .stage-popover,
+.hayfa-mode .context-menu,
+.hayfa-mode .room-stage-badge,
+.hayfa-mode .room-stage-title-banner,
+.hayfa-mode .screen-share-stage {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   box-shadow: none !important;
+  filter: none !important;
 }
 
 /* ==========================================================================
@@ -7453,14 +7598,24 @@ html.observer-mode #chat-form {
   color: #fde68a;
 }
 
-.admin-panel-call-btn {
-  display: none;
+.admin-panel-call-btn:not(.hidden) {
+  display: inline-flex;
+  position: relative;
   border-color: rgba(251, 191, 36, 0.4) !important;
   background: rgba(251, 191, 36, 0.12) !important;
 }
 
-html.admin-monitor-mode .admin-panel-call-btn {
-  display: inline-flex;
+.admin-panel-call-btn.has-alert::after {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #ef4444;
+  border: 1.5px solid #131620;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
 }
 
 html.admin-monitor-mode #mic-control-group,
@@ -7765,6 +7920,73 @@ html.admin-monitor-mode #no-audio-warning-banner {
   height: 1px;
   background: rgba(255, 255, 255, 0.08);
   margin: 3px 2px;
+}
+
+.tile-ctx-rename-box {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tile-ctx-rename-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tile-ctx-rename-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.9);
+  color: var(--text-bright);
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+}
+
+.tile-ctx-rename-input:focus {
+  border-color: var(--accent-blurple);
+  box-shadow: 0 0 0 2px rgba(88, 101, 242, 0.25);
+}
+
+.tile-ctx-rename-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.tile-ctx-rename-btn {
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: none;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, opacity 0.12s;
+}
+
+.tile-ctx-rename-btn.cancel {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-normal);
+}
+
+.tile-ctx-rename-btn.cancel:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.tile-ctx-rename-btn.save {
+  background: var(--accent-blurple);
+  color: #fff;
+}
+
+.tile-ctx-rename-btn.save:hover {
+  filter: brightness(1.1);
 }
 
 /* Botão e Modo Tela Cheia para Transmissões de Tela e Câmeras */

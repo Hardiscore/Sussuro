@@ -53,18 +53,13 @@ export class VideoEffectsProcessor {
     this.customAccImage = null;
     this.latestMask = null;
     this.personCanvas = null;
+    this.onError = null;
+    this.onPipelineFallback = null;
+    this.aiDisabledDueToError = false;
 
     this.initBackgrounds();
-
-    // Pré-carrega os modelos da MediaPipe no início para estarem prontos imediatamente
-    if (typeof window !== 'undefined') {
-      const preload = () => this.loadModels().catch(() => {});
-      if (document.readyState === 'complete') {
-        setTimeout(preload, 100);
-      } else {
-        window.addEventListener('load', () => setTimeout(preload, 100));
-      }
-    }
+    // Modelos de IA (MediaPipe WASM/WebGL) são carregados estritamente sob demanda quando um filtro/acessório é ativado,
+    // evitando consumo de WebGL ou travamentos em hardware limitado ao apenas abrir a câmera.
   }
 
   /**
@@ -304,55 +299,84 @@ export class VideoEffectsProcessor {
     }
   }
 
+  async _withTimeout(promise, ms, label = 'Operação MediaPipe') {
+    let timer = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`${label} excedeu o limite de ${ms}ms`);
+            err.code = 'MEDIAPIPE_TIMEOUT';
+            reject(err);
+          }, ms);
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   /**
-   * Carrega os modelos de IA da MediaPipe sob demanda (Selfie Segmentation e Face Detection)
+   * Carrega os modelos de IA da MediaPipe sob demanda (apenas os modelos realmente necessários)
    */
-  async loadModels() {
-    if (this.isLoadingModels || (this.isSegmentationReady && this.isFaceDetectionReady)) return;
+  async loadModels({ needSegmentation = false, needFaceDetection = false } = {}) {
+    if (this.aiDisabledDueToError) return;
+    if (!needSegmentation && !needFaceDetection) return;
+    const segDone = !needSegmentation || this.isSegmentationReady;
+    const faceDone = !needFaceDetection || this.isFaceDetectionReady;
+    if (this.isLoadingModels || (segDone && faceDone)) return;
     this.isLoadingModels = true;
 
     try {
-      // 1. Inicializa MediaPipe Selfie Segmentation
-      if (typeof window.SelfieSegmentation === 'function' && !this.selfieSegmentation) {
-        this.selfieSegmentation = new window.SelfieSegmentation({
-          locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${file}`
-        });
-        this.selfieSegmentation.setOptions({
-          modelSelection: 0 // 0 = Modo Geral (Segmenta corpo inteiro, tronco, braços e mãos para gestos e dados de RPG)
-        });
-        this.selfieSegmentation.onResults((results) => {
-          if (results && results.segmentationMask) {
-            this.latestMask = results.segmentationMask;
-            for (const p of this.activePipelines.values()) {
-              p.currentMask = results.segmentationMask;
+      // 1. Inicializa MediaPipe Selfie Segmentation somente se cenário/desfoque estiver ativo
+      if (needSegmentation && !this.isSegmentationReady && typeof window.SelfieSegmentation === 'function') {
+        if (!this.selfieSegmentation) {
+          this.selfieSegmentation = new window.SelfieSegmentation({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${file}`
+          });
+          this.selfieSegmentation.setOptions({
+            modelSelection: 0 // 0 = Modo Geral (Segmenta corpo inteiro, tronco, braços e mãos para gestos e dados de RPG)
+          });
+          this.selfieSegmentation.onResults((results) => {
+            if (results && results.segmentationMask) {
+              this.latestMask = results.segmentationMask;
+              for (const p of this.activePipelines.values()) {
+                p.currentMask = results.segmentationMask;
+              }
             }
-          }
-        });
-        await this.selfieSegmentation.initialize();
+          });
+        }
+        await this._withTimeout(this.selfieSegmentation.initialize(), 12000, 'Inicialização SelfieSegmentation');
         this.isSegmentationReady = true;
       }
 
-      // 2. Inicializa MediaPipe Face Detection
-      if (typeof window.FaceDetection === 'function' && !this.faceDetection) {
-        this.faceDetection = new window.FaceDetection({
-          locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/${file}`
-        });
-        this.faceDetection.setOptions({
-          model: 'short', // Modelo de alcance curto perfeito para webcam de computador/celular
-          minDetectionConfidence: 0.45
-        });
-        this.faceDetection.onResults((results) => {
-          if (results && results.detections && results.detections.length > 0) {
-            this.updateFaceTracking(results.detections[0]);
-          } else {
-            this.faceTracker.detected = false;
-          }
-        });
-        await this.faceDetection.initialize();
+      // 2. Inicializa MediaPipe Face Detection somente se acessório facial estiver ativo
+      if (needFaceDetection && !this.isFaceDetectionReady && typeof window.FaceDetection === 'function') {
+        if (!this.faceDetection) {
+          this.faceDetection = new window.FaceDetection({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/${file}`
+          });
+          this.faceDetection.setOptions({
+            model: 'short',
+            minDetectionConfidence: 0.45
+          });
+          this.faceDetection.onResults((results) => {
+            if (results && results.detections && results.detections.length > 0) {
+              this.updateFaceTracking(results.detections[0]);
+            } else {
+              this.faceTracker.detected = false;
+            }
+          });
+        }
+        await this._withTimeout(this.faceDetection.initialize(), 12000, 'Inicialização FaceDetection');
         this.isFaceDetectionReady = true;
       }
     } catch (err) {
       console.warn('[VideoEffects] Falha ao inicializar modelos MediaPipe:', err);
+      if (typeof this.onError === 'function') {
+        try { this.onError(err, 'loadModels'); } catch (e) {}
+      }
     } finally {
       this.isLoadingModels = false;
     }
@@ -421,9 +445,12 @@ export class VideoEffectsProcessor {
       return;
     }
 
-    // Se ligou desfoque, cenário ou acessório, carrega os modelos apenas agora
-    if ((hasBgEffect || hasAccessory) && !this.isSegmentationReady) {
-      this.loadModels().catch(() => {});
+    // Se ligou desfoque, cenário ou acessório, carrega apenas os modelos necessários
+    if ((hasBgEffect && !this.isSegmentationReady) || (hasAccessory && !this.isFaceDetectionReady)) {
+      this.loadModels({
+        needSegmentation: hasBgEffect,
+        needFaceDetection: hasAccessory
+      }).catch(() => {});
     }
 
     // Pré-carrega o acessório selecionado se for imagem
@@ -550,12 +577,22 @@ export class VideoEffectsProcessor {
     if (!videoEl || !canvasEl) return;
     this.stopPipeline(id);
 
-    const hasBgEffect = this.config.bgPreset && this.config.bgPreset !== 'none';
-    const hasAccessory = this.config.selectedAccessory && this.config.selectedAccessory !== 'none';
+    const isLowCpuMode = !!this.config.hayfaPcMode;
+    const hasBgEffect = !isLowCpuMode && this.config.bgPreset && this.config.bgPreset !== 'none';
+    const hasAccessory = !isLowCpuMode && this.config.selectedAccessory && this.config.selectedAccessory !== 'none';
     const hasColorFilter = this.config.colorFilter && this.config.colorFilter !== 'none';
 
-    // Se NÃO há nenhum efeito ativado, mantém vídeo nativo puro (0% de sobrecarga de CPU)
+    // Se NÃO há nenhum efeito ativado (ou modo Vivobook desabilitou IA sem filtro de cor), mantém vídeo nativo puro
     if (!hasBgEffect && !hasAccessory && !hasColorFilter) {
+      canvasEl.classList.add('hidden');
+      videoEl.style.display = 'block';
+      if (overlayEl) overlayEl.classList.add('hidden');
+      if (atmoEl) atmoEl.classList.add('hidden');
+      return;
+    }
+
+    const ctx2d = canvasEl.getContext('2d');
+    if (!ctx2d) {
       canvasEl.classList.add('hidden');
       videoEl.style.display = 'block';
       if (overlayEl) overlayEl.classList.add('hidden');
@@ -569,7 +606,7 @@ export class VideoEffectsProcessor {
       canvasEl,
       overlayEl,
       atmoEl,
-      ctx: canvasEl.getContext('2d'),
+      ctx: ctx2d,
       animFrameId: null,
       isProcessing: false,
       lastProcessTime: 0,
@@ -579,8 +616,11 @@ export class VideoEffectsProcessor {
 
     this.activePipelines.set(id, pipeline);
 
-    if ((hasBgEffect && !this.isSegmentationReady) || (hasAccessory && !this.isFaceDetectionReady)) {
-      this.loadModels().catch(() => {});
+    if (!isLowCpuMode && ((hasBgEffect && !this.isSegmentationReady) || (hasAccessory && !this.isFaceDetectionReady))) {
+      this.loadModels({
+        needSegmentation: hasBgEffect,
+        needFaceDetection: hasAccessory
+      }).catch(() => {});
     }
 
     this.runLoop(pipeline);
@@ -728,8 +768,9 @@ export class VideoEffectsProcessor {
         }
 
         const now = performance.now();
-        const hasBgEffect = this.config.bgPreset !== 'none';
-        const hasAccessory = this.config.selectedAccessory && this.config.selectedAccessory !== 'none';
+        const isLowCpuMode = !!this.config.hayfaPcMode;
+        const hasBgEffect = !isLowCpuMode && this.config.bgPreset !== 'none';
+        const hasAccessory = !isLowCpuMode && this.config.selectedAccessory && this.config.selectedAccessory !== 'none';
         const hasColorFilter = this.config.colorFilter && this.config.colorFilter !== 'none';
 
         // Se NÃO há nenhum efeito ativado (vídeo puro):
@@ -743,24 +784,37 @@ export class VideoEffectsProcessor {
           canvasEl.classList.remove('hidden');
           videoEl.style.display = 'none';
 
-          // 1. Processamento de IA a cada ~33ms (ou ~100ms no Pc da Hayfa para economizar CPU)
-          const targetInterval = this.config.hayfaPcMode ? 100 : 32;
-          if (!pipeline.isProcessing && (now - pipeline.lastProcessTime > targetInterval)) {
+          // 1. Processamento de IA a cada ~32ms (completamente desligado no modo Vivobook)
+          const targetInterval = 32;
+          if (!isLowCpuMode && !this.aiDisabledDueToError && !pipeline.isProcessing && (now - pipeline.lastProcessTime > targetInterval)) {
             pipeline.isProcessing = true;
             pipeline.lastProcessTime = now;
 
             try {
               if (hasBgEffect && this.selfieSegmentation && this.isSegmentationReady) {
-                await this.selfieSegmentation.send({ image: videoEl });
+                await this._withTimeout(this.selfieSegmentation.send({ image: videoEl }), 3500, 'SelfieSegmentation.send');
                 if (this.latestMask) {
                   pipeline.currentMask = this.latestMask;
                 }
               }
               if (hasAccessory && this.faceDetection && this.isFaceDetectionReady) {
-                await this.faceDetection.send({ image: videoEl });
+                await this._withTimeout(this.faceDetection.send({ image: videoEl }), 3500, 'FaceDetection.send');
               }
+              pipeline.aiFailureCount = 0;
             } catch (err) {
-              // Não bloqueia o loop caso um frame falhe
+              pipeline.aiFailureCount = (pipeline.aiFailureCount || 0) + 1;
+              console.warn('[VideoEffects] Falha/atraso no processamento de IA da câmera:', err?.message || err);
+              if (pipeline.aiFailureCount >= 3) {
+                this.aiDisabledDueToError = true;
+                this.config.bgPreset = 'none';
+                this.config.selectedAccessory = 'none';
+                canvasEl.classList.add('hidden');
+                videoEl.style.display = 'block';
+                if (overlayEl) overlayEl.classList.add('hidden');
+                if (typeof this.onPipelineFallback === 'function') {
+                  try { this.onPipelineFallback(err); } catch (e) {}
+                }
+              }
             } finally {
               pipeline.isProcessing = false;
             }
@@ -784,25 +838,31 @@ export class VideoEffectsProcessor {
             }
 
             const pCtx = this.personCanvas.getContext('2d');
-            pCtx.save();
-            pCtx.clearRect(0, 0, w, h);
+            if (pCtx) {
+              pCtx.save();
+              pCtx.clearRect(0, 0, w, h);
 
-            // A) Desenha a máscara da pessoa detectada pela IA
-            pCtx.drawImage(pipeline.currentMask, 0, 0, w, h);
+              // A) Desenha a máscara da pessoa detectada pela IA
+              pCtx.drawImage(pipeline.currentMask, 0, 0, w, h);
 
-            // B) Operação 'source-in': recorta a pessoa sem qualquer perda de nitidez
-            pCtx.globalCompositeOperation = 'source-in';
-            this.applyAtmosphericGrading(pCtx);
-            pCtx.drawImage(videoEl, 0, 0, w, h);
-            pCtx.restore();
+              // B) Operação 'source-in': recorta a pessoa sem qualquer perda de nitidez
+              pCtx.globalCompositeOperation = 'source-in';
+              this.applyAtmosphericGrading(pCtx);
+              pCtx.drawImage(videoEl, 0, 0, w, h);
+              pCtx.restore();
 
-            // 2. No canvas principal, renderiza EXCLUSIVAMENTE o fundo (background)
-            ctx.save();
-            this.drawBackground(ctx, videoEl, w, h);
-            ctx.restore(); // Restaura ctx.filter para 'none' garantindo que o sujeito permaneça perfeitamente nítido
+              // 2. No canvas principal, renderiza EXCLUSIVAMENTE o fundo (background)
+              ctx.save();
+              this.drawBackground(ctx, videoEl, w, h);
+              ctx.restore(); // Restaura ctx.filter para 'none' garantindo que o sujeito permaneça perfeitamente nítido
 
-            // 3. Sobrepõe a pessoa (rosto e corpo detectados) 100% nítidos por cima do fundo borrado
-            ctx.drawImage(this.personCanvas, 0, 0, w, h);
+              // 3. Sobrepõe a pessoa (rosto e corpo detectados) 100% nítidos por cima do fundo borrado
+              ctx.drawImage(this.personCanvas, 0, 0, w, h);
+            } else {
+              this.applyAtmosphericGrading(ctx);
+              ctx.drawImage(videoEl, 0, 0, w, h);
+              ctx.filter = 'none';
+            }
           } else {
             // Sem recorte de fundo ou aguardando primeiro quadro da IA:
             // Câmera normal nítida sem qualquer borrão sobre o usuário
