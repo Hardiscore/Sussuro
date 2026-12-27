@@ -555,6 +555,24 @@ export default {
       }
     }
 
+    const updateMatch = pathname.match(/^\/sessions\/([^/]+)\/tracks\/update$/);
+    if (request.method === 'PUT' && updateMatch) {
+      const sessionId = decodeURIComponent(updateMatch[1]);
+      if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+        return jsonResponse(request, { error: 'sessionId inválido.' }, 400);
+      }
+      try {
+        const body = await readJsonBody(request);
+        if (Array.isArray(body.tracks) && body.tracks.length > 64) {
+          return jsonResponse(request, { error: 'Limite de faixas excedido.' }, 400);
+        }
+        const out = await proxyCloudflareCalls(env, `sessions/${encodeURIComponent(sessionId)}/tracks/update`, 'PUT', body);
+        return jsonResponse(request, out.data, out.status);
+      } catch (err) {
+        return jsonResponse(request, { error: 'JSON inválido.' }, 400);
+      }
+    }
+
     return jsonResponse(request, { error: 'Rota não encontrada neste Worker.' }, 404);
   }
 };

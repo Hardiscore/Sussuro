@@ -111,8 +111,27 @@
       ".read": true,
       "$roomId": {
         ".read": true,
-        ".write": true,
+        ".write": "data.child('meta').child('isPermanent').val() !== true || (auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists() || data.child('meta').child('ownerUid').val() === auth.uid))",
+        "peers": {
+          ".write": true
+        },
+        "signals": {
+          ".write": true
+        },
+        "avatars": {
+          ".write": true
+        },
+        "chat": {
+          ".write": true
+        },
+        "observerChat": {
+          ".write": true
+        },
+        "kicks": {
+          ".write": true
+        },
         "meta": {
+          ".write": "data.child('isPermanent').val() !== true || (newData.exists() && newData.child('isPermanent').val() === true) || (auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists() || data.child('ownerUid').val() === auth.uid))",
           "moderators": {
             "$modUid": {
               ".write": "auth != null && (auth.token.admin === true || root.child('admins').child(auth.uid).exists() || root.child('rooms').child($roomId).child('meta').child('ownerUid').val() === auth.uid || !root.child('rooms').child($roomId).child('meta').child('ownerUid').exists())"

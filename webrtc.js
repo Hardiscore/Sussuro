@@ -25,6 +25,19 @@ import {
   trackSfuTraffic
 } from './firebase-config.js';
 
+function compareAppVersions(v1, v2) {
+  if (!v1 || !v2) return 0;
+  const parts1 = String(v1).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  const parts2 = String(v2).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
+    const p1 = parts1[i] || 0;
+    const p2 = parts2[i] || 0;
+    if (p1 > p2) return 1;
+    if (p1 < p2) return -1;
+  }
+  return 0;
+}
+
 let _rnnoiseLoadPromise = null;
 export async function ensureRnnoiseLoaded() {
   if (!_rnnoiseLoadPromise) {
@@ -141,18 +154,18 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
     const denoisedRms = Math.sqrt(sumSq / frameSize);
 
     const a = aggressiveness / 100; // 0.10 .. 1.00
-    const openVadThreshold = 0.18 + a * 0.56; // 0.236 .. 0.740
-    const closeVadThreshold = openVadThreshold * 0.64; // Histerese evita vibração do portão em sílabas
-    const rmsFloor = (0.0004 + a * 0.0032) / micGainFactor;
-    const attackAlpha = 0.70 - a * 0.38;
-    const hangoverFrames = Math.round(56 - a * 30); // 530ms .. 260ms
-    const closedFloor = a >= 0.45 ? 0.0 : (1 - a / 0.45) * 0.06;
+    const openVadThreshold = 0.12 + a * 0.44; // 0.164 .. 0.560 (evita cortar consoantes/finais de frase)
+    const closeVadThreshold = openVadThreshold * 0.55; // Histerese suave evita picotar sílabas baixas
+    const rmsFloor = (0.00025 + a * 0.0022) / micGainFactor;
+    const attackAlpha = 0.72 - a * 0.34;
+    const hangoverFrames = Math.round(68 - a * 30); // ~650ms .. 380ms
+    const closedFloor = a >= 0.55 ? 0.0 : (1 - a / 0.55) * 0.05;
 
     vadEma = vadEma * (1 - attackAlpha) + effectiveVad * attackAlpha;
     const activeThreshold = gateOpen ? closeVadThreshold : openVadThreshold;
     const isSpeechFrame =
       (vadEma >= activeThreshold && denoisedRms >= rmsFloor) ||
-      (effectiveVad >= Math.min(0.92, openVadThreshold + 0.10) && denoisedRms >= rmsFloor * 1.35);
+      (effectiveVad >= Math.min(0.88, openVadThreshold + 0.08) && denoisedRms >= rmsFloor * 1.25);
 
     if (isSpeechFrame) {
       gateOpen = true;
@@ -210,8 +223,8 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
           this.inPhase = 0;
 
           this.outPhase = 0;
-          this.prebufferSamples = this.frameSize * 2; // ~20ms de folga anti-jitter
-          this.maxOutSamples = this.frameSize * 8; // ~80ms teto de latência
+          this.prebufferSamples = this.frameSize * 3; // ~30ms de folga anti-jitter contra micro-travas de UI
+          this.maxOutSamples = this.frameSize * 20; // ~200ms teto tolerante antes de aparar fila
           this.primed = false;
 
           this.enabled = opts.enabled !== false;
@@ -219,6 +232,14 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
           this.wetMix = 0.0;
           this.fadeInGain = 0.0;
           this.lastOutSample = 0.0;
+          this.inFlight = 0;
+          this.underrunCount = 0;
+
+          // Pool pré-alocado de buffers transferíveis (zero alocação/GC dentro de process())
+          this.freeFrames = [];
+          for (let i = 0; i < 28; i++) {
+            this.freeFrames.push(new Float32Array(this.frameSize));
+          }
 
           this.port.onmessage = (event) => {
             const msg = event.data;
@@ -239,23 +260,30 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
                   this.outPhase = 0;
                   this.primed = false;
                   this.fadeInGain = 0.0;
+                  this.inFlight = 0;
+                  this.underrunCount = 0;
                 }
               }
               return;
             }
             if (msg instanceof Float32Array) {
+              if (this.inFlight > 0) this.inFlight--;
               const len = msg.length;
               for (let i = 0; i < len; i++) {
                 this.outRing[this.outWrite] = msg[i];
                 this.outWrite = (this.outWrite + 1) & this.ringMask;
               }
+              if (len === this.frameSize && this.freeFrames.length < 36) {
+                this.freeFrames.push(msg);
+              }
               this.outCount += len;
               if (this.outCount > this.maxOutSamples) {
-                const trim = this.outCount - this.prebufferSamples;
+                const targetCount = this.frameSize * 6;
+                const trim = this.outCount - targetCount;
                 this.outRead = (this.outRead + trim) & this.ringMask;
                 this.outCount -= trim;
                 this.outPhase = 0;
-                this.fadeInGain = 0.0;
+                this.fadeInGain = Math.max(0.65, this.fadeInGain);
               }
               if (!this.primed && this.outCount >= this.prebufferSamples) {
                 this.primed = true;
@@ -318,12 +346,19 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
             }
 
             while (this.inCount >= this.frameSize) {
-              const frame = new Float32Array(this.frameSize);
+              if (this.inFlight >= 16) {
+                // Thread principal momentaneamente congestionada: descarta quadro antigo antes de acumular atraso
+                this.inRead = (this.inRead + this.frameSize) & this.ringMask;
+                this.inCount -= this.frameSize;
+                continue;
+              }
+              const frame = this.freeFrames.length > 0 ? this.freeFrames.pop() : new Float32Array(this.frameSize);
               for (let i = 0; i < this.frameSize; i++) {
                 frame[i] = this.inRing[this.inRead];
                 this.inRead = (this.inRead + 1) & this.ringMask;
               }
               this.inCount -= this.frameSize;
+              this.inFlight++;
               this.port.postMessage(frame, [frame.buffer]);
             }
           }
@@ -342,37 +377,45 @@ export async function createRnnoiseAudioNode(audioContext, getConfig) {
             if (this.primed) {
               if (!this.needsResample) {
                 if (this.outCount > 0) {
+                  this.underrunCount = 0;
                   wetSample = this.outRing[this.outRead];
                   this.outRead = (this.outRead + 1) & this.ringMask;
                   this.outCount--;
                   if (this.fadeInGain < 1.0) {
-                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.008);
-                    wetSample *= this.fadeInGain;
+                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.015);
+                    wetSample = this.lastOutSample * (1.0 - this.fadeInGain) + wetSample * this.fadeInGain;
                   }
                   this.lastOutSample = wetSample;
                 } else {
-                  // Sub-fluxo eventual: decai suavemente a partir da última amostra (zero estalo)
-                  this.lastOutSample *= 0.985;
+                  // Micro sub-fluxo: atenua suavemente sem zerar fadeInGain bruscamente
+                  this.underrunCount++;
+                  this.lastOutSample *= 0.992;
                   wetSample = this.lastOutSample;
-                  this.fadeInGain = 0.0;
+                  if (this.underrunCount > 240) {
+                    this.fadeInGain = Math.max(0.0, this.fadeInGain - 0.01);
+                  }
                 }
               } else {
                 const idx0 = Math.floor(this.outPhase);
                 if (idx0 + 1 < this.outCount) {
+                  this.underrunCount = 0;
                   const frac = this.outPhase - idx0;
                   const s0 = this.outRing[(this.outRead + idx0) & this.ringMask];
                   const s1 = this.outRing[(this.outRead + idx0 + 1) & this.ringMask];
                   wetSample = s0 + (s1 - s0) * frac;
                   this.outPhase += this.stepOut;
                   if (this.fadeInGain < 1.0) {
-                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.008);
-                    wetSample *= this.fadeInGain;
+                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.015);
+                    wetSample = this.lastOutSample * (1.0 - this.fadeInGain) + wetSample * this.fadeInGain;
                   }
                   this.lastOutSample = wetSample;
                 } else {
-                  this.lastOutSample *= 0.985;
+                  this.underrunCount++;
+                  this.lastOutSample *= 0.992;
                   wetSample = this.lastOutSample;
-                  this.fadeInGain = 0.0;
+                  if (this.underrunCount > 240) {
+                    this.fadeInGain = Math.max(0.0, this.fadeInGain - 0.01);
+                  }
                 }
               }
             }
@@ -866,7 +909,7 @@ export class TavernWebRTC {
     this._rnnoiseAttachToken = 0;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.1.2';
+    this.appVersion = options.appVersion || '2.1.3';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -898,6 +941,7 @@ export class TavernWebRTC {
     // Chamado quando o áudio de um peer parou de chegar (passo 1 do reparo: reanexar na tela)
     this.onPeerMediaStalled = options.onPeerMediaStalled || (() => {});
     this.onNetworkAudioPriorityChange = options.onNetworkAudioPriorityChange || (() => {});
+    this.onLocalNetworkAlert = options.onLocalNetworkAlert || (() => {});
     this.onTelemetryLog = options.onTelemetryLog || (() => {});
     this._actionSeq = 0;
     this._seenActionIds = new Set();
@@ -2451,27 +2495,37 @@ export class TavernWebRTC {
           }
         }
 
-        // 3. Somente APÓS o vídeo estar garantido, inicia o áudio isolado via loopback-capture (ou fallback loopback de tela)
+        // 3. Somente APÓS o vídeo estar garantido, inicia o áudio isolado via loopback-capture (no Windows, nunca cai no loopback do desktop sem exclusão do Sussurro)
+        const isWindowsPlatform = !!(window.electronAPI.platform === 'win32' || (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '')));
         if (includeAudio && stream) {
           if (hasNativeAppAudio) {
             appAudioOk = await this.startAppAudio(sourceId).catch(() => false);
           }
           if (!appAudioOk && isScreen && stream.getAudioTracks().length === 0) {
-            try {
-              const audioFallbackStream = await withCaptureTimeout(navigator.mediaDevices.getUserMedia({
-                audio: {
-                  mandatory: {
-                    chromeMediaSource: 'desktop'
-                  }
-                },
-                video: false
-              }), 4000, 'áudio do sistema');
-              const fallbackTrack = audioFallbackStream?.getAudioTracks?.()[0];
-              if (fallbackTrack) {
-                stream.addTrack(fallbackTrack);
+            if (isWindowsPlatform && hasNativeAppAudio) {
+              console.warn('[WebRTC] Captura isolada de áudio de janela/tela indisponível; omitindo áudio para evitar eco do Sussurro.');
+              try {
+                if (typeof showLayoutNotification === 'function') {
+                  showLayoutNotification('⚠️ Áudio da transmissão desativado neste momento para evitar capturar o som do Sussurro.', 5000);
+                }
+              } catch (e) {}
+            } else {
+              try {
+                const audioFallbackStream = await withCaptureTimeout(navigator.mediaDevices.getUserMedia({
+                  audio: {
+                    mandatory: {
+                      chromeMediaSource: 'desktop'
+                    }
+                  },
+                  video: false
+                }), 4000, 'áudio do sistema');
+                const fallbackTrack = audioFallbackStream?.getAudioTracks?.()[0];
+                if (fallbackTrack) {
+                  stream.addTrack(fallbackTrack);
+                }
+              } catch (audioErr) {
+                console.warn('[WebRTC] Captura de áudio fallback no Electron indisponível:', audioErr);
               }
-            } catch (audioErr) {
-              console.warn('[WebRTC] Captura de áudio fallback no Electron indisponível:', audioErr);
             }
           }
         }
@@ -2491,7 +2545,7 @@ export class TavernWebRTC {
             suppressLocalAudioPlayback: false
           } : false,
           systemAudio: includeAudio ? 'include' : 'exclude',
-          selfBrowserSurface: 'include',
+          selfBrowserSurface: 'exclude',
           surfaceSwitching: 'include'
         };
 
@@ -2649,12 +2703,17 @@ export class TavernWebRTC {
     const api = window.electronAPI;
     if (!api || typeof api.startAppAudio !== 'function' || typeof api.onAppAudioChunk !== 'function') return false;
     try {
+      let timedOut = false;
       const res = await Promise.race([
         api.startAppAudio(sourceId),
-        new Promise((resolve) => setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 2800))
+        new Promise((resolve) => setTimeout(() => {
+          timedOut = true;
+          try { if (typeof api.stopAppAudio === 'function') api.stopAppAudio(); } catch (e) {}
+          resolve({ ok: false, reason: 'timeout' });
+        }, 5000))
       ]);
-      if (!res || !res.ok) {
-        console.log('[WebRTC] Áudio por aplicativo indisponível, usando áudio do sistema:', res && res.reason);
+      if (timedOut || !res || !res.ok) {
+        console.log('[WebRTC] Áudio por aplicativo indisponível:', res && res.reason);
         return false;
       }
       const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
@@ -3378,16 +3437,18 @@ export class TavernWebRTC {
           const remainingNonAdmin = (peersVal && typeof peersVal === 'object')
             ? Object.values(peersVal).filter(p => p && !p.adminMonitor)
             : [];
-          // Se ninguém sobrou, preserva salas permanentes e apaga apenas salas temporárias
+          // Se ninguém sobrou, preserva salas permanentes e apaga apenas salas temporárias confirmadas
           if (remainingNonAdmin.length === 0) {
             const metaSnap = await get(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta`)).catch(() => null);
-            if (metaSnap && metaSnap.exists() && metaSnap.val()?.isPermanent === true) {
+            const metaVal = (metaSnap && metaSnap.exists()) ? metaSnap.val() : null;
+            if (this.isPermanent || metaVal?.isPermanent === true) {
               await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta/stage`)).catch(() => {});
               await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/meta/audienceMuted`)).catch(() => {});
               await remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/avatars`)).catch(() => {});
               return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}/signals`)).catch(() => {});
             }
-            if (!snap.exists()) {
+            // Só remove o nó da sala se a leitura de meta teve sucesso e confirmou sala temporária vazia
+            if (metaSnap !== null && !snap.exists()) {
               return remove(ref(dbSnapshot, `rooms/${roomIdSnapshot}`));
             }
           }
@@ -3509,6 +3570,11 @@ export class TavernWebRTC {
       const wasMuted = !!p.peerInfo?.audioMuted;
       const prevVideoOff = p.peerInfo?.videoOff;
       const nextInfo = { ...p.peerInfo, ...userInfo };
+      if (Object.prototype.hasOwnProperty.call(userInfo, 'netAlert')) {
+        nextInfo.netAlert = userInfo.netAlert || null;
+      } else if (userInfo.name !== undefined) {
+        nextInfo.netAlert = null;
+      }
       if (userInfo.hasCustomAvatar === false && !Object.prototype.hasOwnProperty.call(userInfo, 'customAvatar')) {
         nextInfo.customAvatar = null;
       } else if (!Object.prototype.hasOwnProperty.call(userInfo, 'customAvatar') || userInfo.customAvatar === undefined) {
@@ -3684,25 +3750,42 @@ export class TavernWebRTC {
       if (this.peers.has(peerId)) {
         this.closePeer(peerId);
       }
+      if (peerInfo?.adminMonitor || this.isAdminMonitor) {
+        return;
+      }
       if (typeof this.onVersionMismatch === 'function') {
+        const peerIsNewer = !!(peerVersion && compareAppVersions(peerVersion, this.appVersion) > 0);
         this.onVersionMismatch({
           peerId,
           peerName: peerInfo?.name || 'Aventureiro',
           peerVersion: peerVersion || 'antiga (sem verificação)',
-          yourVersion: this.appVersion
+          yourVersion: this.appVersion,
+          peerIsNewer
         });
-        if (this.peers.size === 0 && !this.versionCheckTimer) {
-          const detectedVer = peerVersion || 'Outra Versão';
+        // Nunca derruba o participante/dono atualizado quando alguém com versão mais antiga entra na sala.
+        // Só agenda o aviso bloqueante se houver participante na sala com versão estritamente MAIS NOVA que a minha.
+        if (peerIsNewer && this.peers.size === 0 && !this.versionCheckTimer) {
           this.versionCheckTimer = setTimeout(() => {
             this.versionCheckTimer = null;
             if (this._leftRoom || this.peers.size > 0 || this.roomRoster.size === 0) return;
-            const hasCompatiblePeer = [...this.roomRoster.values()].some(
-              r => r && r.id !== this.myPeerId && r.appVersion === this.appVersion
+            const rosterPeers = [...this.roomRoster.values()].filter(
+              r => r && r.id !== this.myPeerId && !r.adminMonitor
             );
-            if (!hasCompatiblePeer && typeof this.onVersionMismatch === 'function') {
+            const hasCompatiblePeer = rosterPeers.some(r => r.appVersion === this.appVersion);
+            if (hasCompatiblePeer) return;
+
+            let highestNewerVer = null;
+            for (const r of rosterPeers) {
+              if (r.appVersion && compareAppVersions(r.appVersion, this.appVersion) > 0) {
+                if (!highestNewerVer || compareAppVersions(r.appVersion, highestNewerVer) > 0) {
+                  highestNewerVer = r.appVersion;
+                }
+              }
+            }
+            if (highestNewerVer && typeof this.onVersionMismatch === 'function') {
               this.onVersionMismatch({
                 yourVersion: this.appVersion,
-                requiredVersion: detectedVer,
+                requiredVersion: highestNewerVer,
                 allIncompatible: true
               });
             }
@@ -4254,10 +4337,10 @@ export class TavernWebRTC {
           if (!peerData.remoteAudioStream) {
             peerData.remoteAudioStream = new MediaStream();
           }
-          // Desacopla atraso de reprodução do áudio em relação ao buffer de vídeo (prioridade de voz sem lip-sync travado)
+          // Mantém o jitter buffer adaptativo padrão do WebRTC na voz para evitar picotes por variação de rede
           try {
-            if (event.receiver && 'playoutDelayHint' in event.receiver) {
-              event.receiver.playoutDelayHint = 0;
+            if (event.receiver && 'playoutDelayHint' in event.receiver && event.receiver.playoutDelayHint !== null) {
+              event.receiver.playoutDelayHint = null;
             }
           } catch (e) {}
           const replacedOldAudio = replaceStreamTrackByKind(peerData.remoteStream, track);
@@ -4348,6 +4431,7 @@ export class TavernWebRTC {
     if (!safe.voiceStreamId) delete safe.voiceStreamId;
     if (!safe.cameraStreamId) delete safe.cameraStreamId;
     if (!safe.sfuSessionId) delete safe.sfuSessionId;
+    if (!safe.netAlert) delete safe.netAlert;
     return safe;
   }
 
@@ -5829,8 +5913,18 @@ export class TavernWebRTC {
       const now = Date.now();
       const timeData = this._remoteAnalyserBuf;
       for (const [peerId, entry] of this.remoteAnalysers.entries()) {
-        if (!this.peers.has(peerId)) {
+        const peerObj = this.peers.get(peerId);
+        if (!peerObj) {
           this.cleanupRemoteAudioAnalyser(peerId);
+          continue;
+        }
+        const hasLiveEnabledAudio = !peerObj.peerInfo?.audioMuted &&
+          !!peerObj.remoteStream?.getAudioTracks().some(t => t.readyState === 'live' && t.enabled);
+        if (!hasLiveEnabledAudio) {
+          if (entry.wasSpeaking) {
+            entry.wasSpeaking = false;
+            this.onSpeakingState(peerId, false, 0);
+          }
           continue;
         }
         entry.analyser.getByteTimeDomainData(timeData);
@@ -5846,6 +5940,17 @@ export class TavernWebRTC {
           entry.lastSpokeTime = now;
           const peerObj = this.peers.get(peerId);
           if (peerObj) peerObj.lastSpokeAt = now;
+          if (
+            this.isSfuMode &&
+            !this._sfuTracksUpdateUnsupported &&
+            (this.hayfaPcMode || this.peers.size >= 8) &&
+            (now - (this._lastVivobookCamSwapAt || 0)) >= 6000
+          ) {
+            const camSub = this.sfuSubscriptions?.get(`${peerId}:camera`);
+            if (camSub && camSub.preferredRid === 'l') {
+              this.scheduleSfuSubscriptionSync(250);
+            }
+          }
         }
 
         const speakingNow = isSpeaking || (now - entry.lastSpokeTime < 380);
@@ -6322,6 +6427,10 @@ export class TavernWebRTC {
     this._autoAudioOnlyPaused = false;
     this._severeNetStrikes = 0;
     this._healthyNetStrikes = 0;
+    this._netAlertBadStrikes = 0;
+    this._netAlertGoodStrikes = 0;
+    this._lastNetAlertWriteAt = 0;
+    this._lastNetAlertBroadcastAt = 0;
     this.adaptiveMetrics = { rtt: 0, packetLoss: 0, audioLoss: 0, cpuLimited: false, profile: this.adaptiveProfile, audioPriorityPausedVideo: false, lastCheck: Date.now() };
     let lastTickAt = Date.now();
 
@@ -6362,6 +6471,8 @@ export class TavernWebRTC {
       let summaryDeltaSent = 0;
       let summaryAudioLost = 0;
       let summaryAudioTotal = 0;
+      let minAvailOutBitrate = 0;
+      let hasRealCpuLag = false;
       let anyCpuLimited = !!this.hayfaPcMode;
       let totalInboundFreezeDelta = 0;
       let hasRemoteVideoActive = false;
@@ -6492,7 +6603,13 @@ export class TavernWebRTC {
         const peerAudioLossRatio = (deltaInAudRecv + deltaInAudLost) > 12 ? (deltaInAudLost / (deltaInAudRecv + deltaInAudLost)) : 0;
         const avgEncodeMs = deltaFramesEnc > 5 ? ((deltaEncTime / deltaFramesEnc) * 1000) : 0;
         const cpuStruggling = (qualityLimit === 'cpu' || avgEncodeMs > 42 || deltaFreeze >= 2 || loopLagMs > 650 || deltaFramesDropped >= 25);
-        if (cpuStruggling) anyCpuLimited = true;
+        if (cpuStruggling) {
+          anyCpuLimited = true;
+          hasRealCpuLag = true;
+        }
+        if (availOutBitrate > 0) {
+          minAvailOutBitrate = minAvailOutBitrate > 0 ? Math.min(minAvailOutBitrate, availOutBitrate) : availOutBitrate;
+        }
         totalInboundFreezeDelta += deltaFreeze;
 
         if (peerRttCount > 0) {
@@ -6661,7 +6778,13 @@ export class TavernWebRTC {
           const peerAudioLossRatio = (deltaInAudRecv + deltaInAudLost) > 12 ? (deltaInAudLost / (deltaInAudRecv + deltaInAudLost)) : 0;
           const avgEncodeMs = deltaFramesEnc > 5 ? ((deltaEncTime / deltaFramesEnc) * 1000) : 0;
           const cpuStruggling = (qualityLimit === 'cpu' || avgEncodeMs > 42 || deltaFreeze >= 2 || loopLagMs > 650 || deltaFramesDropped >= 25);
-          if (cpuStruggling) anyCpuLimited = true;
+          if (cpuStruggling) {
+            anyCpuLimited = true;
+            hasRealCpuLag = true;
+          }
+          if (availOutBitrate > 0) {
+            minAvailOutBitrate = minAvailOutBitrate > 0 ? Math.min(minAvailOutBitrate, availOutBitrate) : availOutBitrate;
+          }
           totalInboundFreezeDelta += deltaFreeze;
 
           if (peerRttCount > 0) {
@@ -6739,8 +6862,8 @@ export class TavernWebRTC {
           avgRtt > 540 ||
           avgLoss > 0.12 ||
           netInfoCritical ||
-          loopLagMs > 900 ||
-          (this.hayfaPcMode && (totalInboundFreezeDelta >= 2 || loopLagMs > 600))
+          loopLagMs > 1100 ||
+          (this.hayfaPcMode && (totalInboundFreezeDelta >= 5 || loopLagMs > 950))
         );
         const recoveredHealthy = (
           avgAudioLoss < 0.01 &&
@@ -6754,13 +6877,13 @@ export class TavernWebRTC {
         if (!this._autoAudioOnlyPaused) {
           if (criticalAudioThreat && hasRemoteVideoActive) {
             this._severeNetStrikes++;
-            const strikeLimit = this.hayfaPcMode ? 2 : 3;
+            const strikeLimit = this.hayfaPcMode ? 3 : 3;
             if (this._severeNetStrikes >= strikeLimit) {
               this._severeNetStrikes = 0;
               this._healthyNetStrikes = 0;
               this._autoAudioOnlyPaused = true;
               this.adaptiveMetrics.audioPriorityPausedVideo = true;
-              const reason = netInfoCritical ? 'rede-critica' : (avgAudioLoss > 0.04 ? 'perda-audio' : ((anyCpuLimited || loopLagMs > 600) ? 'pc-lento' : 'internet-lenta'));
+              const reason = netInfoCritical ? 'rede-critica' : (avgAudioLoss > 0.04 ? 'perda-audio' : ((anyCpuLimited || loopLagMs > 950) ? 'pc-lento' : 'internet-lenta'));
               console.warn(`[WebRTC][ÁudioPrioridade] Sobrecarga detectada (${reason}). Pausando vídeo recebido para proteger a voz.`);
               if (this.isSfuMode) {
                 this.scheduleSfuSubscriptionSync();
@@ -6813,6 +6936,86 @@ export class TavernWebRTC {
           }
         }
       }
+
+      // Alerta visual discreto de rede/ping alto para este participante (e sincronizado com os demais)
+      if (!this.isAdminMonitor) {
+        const roundedRtt = Math.round(avgRtt || 0);
+        const lossPct = +(avgLoss * 100).toFixed(1);
+        const audioLossPct = +(avgAudioLoss * 100).toFixed(1);
+        const reasons = [];
+        if (roundedRtt >= 180) reasons.push(`Ping alto: ${roundedRtt} ms`);
+        if (audioLossPct >= 1.5) reasons.push(`Perda de áudio: ${audioLossPct}%`);
+        if (lossPct >= 3.0) reasons.push(`Perda de pacotes: ${lossPct}%`);
+        if (minAvailOutBitrate > 0 && minAvailOutBitrate < 280000) reasons.push(`Internet lenta (${Math.round(minAvailOutBitrate / 1000)} kbps)`);
+        if (netInfoCritical || (netInfoSlow && roundedRtt >= 120)) reasons.push(`Rede instável (${effType || 'sinal fraco'})`);
+        if (this._autoAudioOnlyPaused) reasons.push('Áudio priorizado (rede/PC instável)');
+        else if (hasRealCpuLag) reasons.push('PC sobrecarregado');
+
+        const isCriticalAlert = (
+          roundedRtt >= 320 ||
+          audioLossPct >= 3.5 ||
+          lossPct >= 7.0 ||
+          netInfoCritical ||
+          !!this._autoAudioOnlyPaused
+        );
+        const hasIssueNow = reasons.length > 0;
+
+        if (hasIssueNow) {
+          this._netAlertGoodStrikes = 0;
+          if (isCriticalAlert || roundedRtt >= 220 || lossPct >= 4.0) {
+            this._netAlertBadStrikes = 2;
+          } else {
+            this._netAlertBadStrikes = Math.min(2, (this._netAlertBadStrikes || 0) + 1);
+          }
+        } else {
+          this._netAlertBadStrikes = 0;
+          this._netAlertGoodStrikes = Math.min(2, (this._netAlertGoodStrikes || 0) + 1);
+        }
+
+        let nextNetAlert = null;
+        if (this._netAlertBadStrikes >= 2 || (this.userInfo?.netAlert && this._netAlertGoodStrikes < 2)) {
+          let msgText = reasons.length > 0
+            ? reasons.join(' • ').slice(0, 140)
+            : (this.userInfo?.netAlert?.msg || 'Conexão instável');
+          if (roundedRtt > 0 && !/Ping/i.test(msgText)) {
+            msgText = `${msgText} • Ping atual: ${roundedRtt} ms`.slice(0, 140);
+          }
+          nextNetAlert = {
+            rtt: roundedRtt,
+            loss: lossPct,
+            aLoss: audioLossPct,
+            lv: isCriticalAlert ? 2 : 1,
+            msg: msgText
+          };
+        }
+
+        const prevNetAlert = this.userInfo?.netAlert || null;
+        const flippedState = !!nextNetAlert !== !!prevNetAlert;
+        const lvChanged = !!(nextNetAlert && prevNetAlert && nextNetAlert.lv !== prevNetAlert.lv);
+        const rttShifted = !!(nextNetAlert && prevNetAlert && Math.abs((nextNetAlert.rtt || 0) - (prevNetAlert.rtt || 0)) >= 45);
+        const msgChanged = !!(nextNetAlert && prevNetAlert && nextNetAlert.msg !== prevNetAlert.msg);
+
+        this.userInfo.netAlert = nextNetAlert;
+        try {
+          this.onLocalNetworkAlert(nextNetAlert);
+        } catch (e) {}
+
+        const nowAlertTs = Date.now();
+        const shouldSendDc = flippedState || lvChanged || ((rttShifted || msgChanged) && (nowAlertTs - (this._lastNetAlertBroadcastAt || 0) >= 6000));
+        const shouldWriteRtdb = (flippedState || lvChanged)
+          ? (nowAlertTs - (this._lastNetAlertWriteAt || 0) >= 12000)
+          : (!!nextNetAlert && (rttShifted || msgChanged) && (nowAlertTs - (this._lastNetAlertWriteAt || 0) >= 22000));
+
+        if (shouldSendDc || shouldWriteRtdb) {
+          this._lastNetAlertBroadcastAt = nowAlertTs;
+          if (shouldWriteRtdb) {
+            this._lastNetAlertWriteAt = nowAlertTs;
+            this.broadcastMetadata(false);
+          } else {
+            this.broadcastMetadata(false, { skipFirebase: true });
+          }
+        }
+      }
     }, 3500);
   }
 
@@ -6821,6 +7024,10 @@ export class TavernWebRTC {
       clearInterval(this.adaptiveInterval);
       this.adaptiveInterval = null;
     }
+    if (this.userInfo && this.userInfo.netAlert) {
+      this.userInfo.netAlert = null;
+    }
+    try { this.onLocalNetworkAlert(null); } catch (e) {}
   }
 
   applyQualityProfileToConnection(pc, profile = null) {
@@ -6951,6 +7158,43 @@ export class TavernWebRTC {
             params.encodings[0].maxFramerate = 24;
             params.encodings[0].scaleResolutionDownBy = 1.0;
           }
+        } else if (params.encodings.length >= 2) {
+          // Câmera publicada com Simulcast (camada 'h' normal + camada 'l' ultra-leve para Vivobook / salas cheias)
+          const highEnc = params.encodings.find((e) => e.rid === 'h') || params.encodings[0];
+          const lowEnc = params.encodings.find((e) => e.rid === 'l') || params.encodings[1];
+          const tier = this.getRoomVideoAudienceTier();
+
+          highEnc.active = true;
+          highEnc.priority = lowPriority;
+          highEnc.networkPriority = lowPriority;
+          if (profile === 'audio-priority') {
+            highEnc.maxBitrate = 95000;
+            highEnc.maxFramerate = 12;
+            highEnc.scaleResolutionDownBy = 2.0;
+          } else if (this.hayfaPcMode) {
+            highEnc.maxBitrate = 125000;
+            highEnc.maxFramerate = 12;
+            highEnc.scaleResolutionDownBy = 1.5;
+          } else if (tier.isLargeCrowd || profile === 'low') {
+            highEnc.maxBitrate = tier.isLargeCrowd ? 170000 : 190000;
+            highEnc.maxFramerate = 15;
+            highEnc.scaleResolutionDownBy = tier.isLargeCrowd ? 1.5 : 1.33;
+          } else if (tier.isMediumCrowd || profile !== 'high') {
+            highEnc.maxBitrate = tier.isMediumCrowd ? 300000 : 420000;
+            highEnc.maxFramerate = tier.isMediumCrowd ? 20 : 24;
+            highEnc.scaleResolutionDownBy = tier.isMediumCrowd ? 1.2 : 1.0;
+          } else {
+            highEnc.maxBitrate = 850000;
+            highEnc.maxFramerate = 30;
+            highEnc.scaleResolutionDownBy = 1.0;
+          }
+
+          lowEnc.active = !this.hayfaPcMode && profile !== 'audio-priority';
+          lowEnc.priority = 'very-low';
+          lowEnc.networkPriority = 'very-low';
+          lowEnc.maxBitrate = 90000;
+          lowEnc.maxFramerate = 12;
+          lowEnc.scaleResolutionDownBy = 2.0;
         } else {
           const tier = this.getRoomVideoAudienceTier();
           if (profile === 'audio-priority') {
@@ -6958,9 +7202,9 @@ export class TavernWebRTC {
             params.encodings[0].maxFramerate = 10;
             params.encodings[0].scaleResolutionDownBy = 2.5;
           } else if (this.hayfaPcMode) {
-            params.encodings[0].maxBitrate = 120000;
+            params.encodings[0].maxBitrate = 125000;
             params.encodings[0].maxFramerate = 12;
-            params.encodings[0].scaleResolutionDownBy = 2.0;
+            params.encodings[0].scaleResolutionDownBy = 1.5;
           } else if (tier.isLargeCrowd || profile === 'low') {
             params.encodings[0].maxBitrate = tier.isLargeCrowd ? 145000 : 170000;
             params.encodings[0].maxFramerate = 15;
@@ -6977,11 +7221,18 @@ export class TavernWebRTC {
         }
         params.degradationPreference = 'balanced';
       } else if (sender.track.kind === 'audio') {
-        params.encodings[0].priority = 'high';
-        params.encodings[0].networkPriority = 'high';
-        params.encodings[0].maxBitrate = (profile === 'audio-priority')
-          ? 36000
-          : ((profile === 'low' || this.hayfaPcMode) ? 48000 : 64000);
+        const targetBitrate = (profile === 'low' || profile === 'audio-priority' || this.hayfaPcMode) ? 48000 : 64000;
+        const enc = params.encodings[0];
+        if (
+          enc.priority === 'high' &&
+          enc.networkPriority === 'high' &&
+          enc.maxBitrate === targetBitrate
+        ) {
+          return;
+        }
+        enc.priority = 'high';
+        enc.networkPriority = 'high';
+        enc.maxBitrate = targetBitrate;
       }
 
       await sender.setParameters(params);
@@ -7148,6 +7399,9 @@ export class TavernWebRTC {
     for (const [k, entry] of Object.entries(this.sfuPublishedTracks || {})) {
       if (entry && entry.trackName) {
         activeTracks[entry.trackName] = k;
+        if (k === 'camera' && entry.hasSimulcast) {
+          activeTracks.cameraSimulcast = true;
+        }
       }
     }
     this.userInfo.sfuTracks = this.isSfuMode ? activeTracks : null;
@@ -7342,6 +7596,7 @@ export class TavernWebRTC {
       this.sfuSubscriptions.clear();
       this.sfuMidMap.clear();
       this._sfuStatsPrev = null;
+      this._sfuTracksUpdateUnsupported = false;
 
       await this.initSfuConnection();
 
@@ -7442,11 +7697,35 @@ export class TavernWebRTC {
       const added = [];
       for (const item of items) {
         if (!item || !item.track || item.track.readyState === 'ended') continue;
-        const tr = pc.addTransceiver(item.track, {
-          direction: 'sendonly',
-          streams: item.stream ? [item.stream] : []
-        });
-        added.push({ ...item, transceiver: tr });
+        const canPublishSimulcast = (
+          item.key === 'camera' &&
+          !this.hayfaPcMode &&
+          this.adaptiveProfile !== 'audio-priority'
+        );
+        let tr = null;
+        let hasSimulcast = false;
+        if (canPublishSimulcast) {
+          try {
+            tr = pc.addTransceiver(item.track, {
+              direction: 'sendonly',
+              streams: item.stream ? [item.stream] : [],
+              sendEncodings: [
+                { rid: 'h', scaleResolutionDownBy: 1.0, maxBitrate: 420000, maxFramerate: 24 },
+                { rid: 'l', scaleResolutionDownBy: 2.0, maxBitrate: 90000, maxFramerate: 12 }
+              ]
+            });
+            hasSimulcast = true;
+          } catch (simErr) {
+            tr = null;
+          }
+        }
+        if (!tr) {
+          tr = pc.addTransceiver(item.track, {
+            direction: 'sendonly',
+            streams: item.stream ? [item.stream] : []
+          });
+        }
+        added.push({ ...item, transceiver: tr, hasSimulcast });
       }
       if (added.length === 0) return { publishedKeys: [] };
 
@@ -7521,7 +7800,8 @@ export class TavernWebRTC {
             key: it.key,
             trackName: it.trackName,
             mid: String(it.transceiver.mid),
-            transceiver: it.transceiver
+            transceiver: it.transceiver,
+            hasSimulcast: !!it.hasSimulcast
           };
           publishedKeys.push(it.key);
           this.applySenderQualityParameters(it.transceiver.sender, this.adaptiveProfile || 'balanced');
@@ -7787,9 +8067,10 @@ export class TavernWebRTC {
       const cameraCandidates = [];
 
       for (const [peerId, peer] of this.peers.entries()) {
+        if (!peerId || peerId === this.myPeerId) continue;
         const info = peer?.peerInfo || {};
         const remoteSessionId = info.sfuSessionId;
-        if (!remoteSessionId || info.adminMonitor) continue;
+        if (!remoteSessionId || remoteSessionId === this.sfuSessionId || info.adminMonitor) continue;
         const tracks = info.sfuTracks || {};
 
         if (info.observer) {
@@ -7808,15 +8089,17 @@ export class TavernWebRTC {
           desired.set(`${peerId}:voice`, { subKey: `${peerId}:voice`, peerId, remoteSessionId, kindKey: 'voice', trackName: 'voice' });
         }
         if (tracks.camera && info.videoOff === false && !pauseRemoteVideo) {
+          const existingCamSub = this.sfuSubscriptions.get(`${peerId}:camera`);
           cameraCandidates.push({
             subKey: `${peerId}:camera`,
             peerId,
             remoteSessionId,
             kindKey: 'camera',
             trackName: 'camera',
+            hasSimulcast: !!tracks.cameraSimulcast,
             isStaged: this._stagedPeerId === peerId,
             isSharingScreen: info.isScreenSharing === true,
-            isSubscribed: this.sfuSubscriptions.has(`${peerId}:camera`),
+            isSubscribedHigh: existingCamSub ? existingCamSub.preferredRid === 'h' : false,
             lastSpokeAt: Number(peer.lastSpokeAt || 0)
           });
         }
@@ -7828,52 +8111,44 @@ export class TavernWebRTC {
         }
       }
 
-      // No modo Vivobook, limita decodificação simultânea a no máximo 3 câmeras (mantendo 100% das vozes e compartilhamento de tela)
-      const MAX_VIVOBOOK_REMOTE_CAMERAS = 3;
-      if (this.hayfaPcMode && cameraCandidates.length > MAX_VIVOBOOK_REMOTE_CAMERAS) {
+      // Todas as câmeras permanecem sempre visíveis (essencial para interpretação no RPG).
+      // No modo Vivobook, priorizamos até 3 câmeras em camada normal ('h': Palco, Tela e quem fala por último)
+      // e mantemos todas as demais visíveis em camada leve ('l', baixa resolução/FPS).
+      const MAX_VIVOBOOK_HIGH_RES_CAMERAS = 3;
+      const highQualityQuota = this.hayfaPcMode
+        ? MAX_VIVOBOOK_HIGH_RES_CAMERAS
+        : (cameraCandidates.length >= 8 ? 5 : cameraCandidates.length);
+
+      if (cameraCandidates.length > highQualityQuota) {
         const nowSwap = Date.now();
         const allowReorder = (nowSwap - (this._lastVivobookCamSwapAt || 0)) >= 6000;
         cameraCandidates.sort((a, b) => {
           if (a.isStaged !== b.isStaged) return a.isStaged ? -1 : 1;
           if (a.isSharingScreen !== b.isSharingScreen) return a.isSharingScreen ? -1 : 1;
-          if (!allowReorder && a.isSubscribed !== b.isSubscribed) return a.isSubscribed ? -1 : 1;
+          if (!allowReorder && a.isSubscribedHigh !== b.isSubscribedHigh) return a.isSubscribedHigh ? -1 : 1;
           if (b.lastSpokeAt !== a.lastSpokeAt) return b.lastSpokeAt - a.lastSpokeAt;
-          return a.isSubscribed === b.isSubscribed ? 0 : (a.isSubscribed ? -1 : 1);
+          return a.isSubscribedHigh === b.isSubscribedHigh ? 0 : (a.isSubscribedHigh ? -1 : 1);
         });
         if (allowReorder) this._lastVivobookCamSwapAt = nowSwap;
-        for (const cam of cameraCandidates.slice(0, MAX_VIVOBOOK_REMOTE_CAMERAS)) {
-          desired.set(cam.subKey, {
-            subKey: cam.subKey,
-            peerId: cam.peerId,
-            remoteSessionId: cam.remoteSessionId,
-            kindKey: 'camera',
-            trackName: 'camera'
-          });
-        }
-      } else {
-        for (const cam of cameraCandidates) {
-          desired.set(cam.subKey, {
-            subKey: cam.subKey,
-            peerId: cam.peerId,
-            remoteSessionId: cam.remoteSessionId,
-            kindKey: 'camera',
-            trackName: 'camera'
-          });
-        }
       }
+
+      cameraCandidates.forEach((cam, idx) => {
+        const preferredRid = idx < highQualityQuota ? 'h' : 'l';
+        desired.set(cam.subKey, {
+          subKey: cam.subKey,
+          peerId: cam.peerId,
+          remoteSessionId: cam.remoteSessionId,
+          kindKey: 'camera',
+          trackName: 'camera',
+          hasSimulcast: cam.hasSimulcast,
+          preferredRid
+        });
+      });
 
       for (const [peerId, peer] of this.peers.entries()) {
         if (!peer) continue;
-        const info = peer.peerInfo || {};
-        const nextVivobookPaused = !!(this.hayfaPcMode && !pauseRemoteVideo && info.videoOff === false && info.sfuTracks?.camera && !desired.has(`${peerId}:camera`));
-        if (!!peer.videoPausedByVivobook !== nextVivobookPaused) {
-          peer.videoPausedByVivobook = nextVivobookPaused;
-          if (nextVivobookPaused && peer.remoteStream) {
-            for (const vt of peer.remoteStream.getVideoTracks()) {
-              try { peer.remoteStream.removeTrack(vt); } catch (e) {}
-              try { vt.stop(); } catch (e) {}
-            }
-          }
+        if (peer.videoPausedByVivobook) {
+          peer.videoPausedByVivobook = false;
           try { this.onPeerInfoUpdated(peerId, peer.peerInfo); } catch (e) {}
         }
       }
@@ -7887,10 +8162,24 @@ export class TavernWebRTC {
       }
 
       const toPull = [];
+      const toUpdateRid = [];
       for (const [subKey, want] of desired.entries()) {
         const existing = this.sfuSubscriptions.get(subKey);
         if (!existing || existing.remoteSessionId !== want.remoteSessionId || existing.trackName !== want.trackName) {
           toPull.push(want);
+        } else if (
+          want.kindKey === 'camera' &&
+          want.hasSimulcast &&
+          want.preferredRid &&
+          existing.preferredRid !== want.preferredRid &&
+          existing.mid &&
+          !this._sfuTracksUpdateUnsupported
+        ) {
+          toUpdateRid.push({
+            subKey,
+            mid: existing.mid,
+            preferredRid: want.preferredRid
+          });
         }
       }
 
@@ -7900,6 +8189,9 @@ export class TavernWebRTC {
       if (toPull.length > 0) {
         await this.sfuSubscribeTracks(toPull);
       }
+      if (toUpdateRid.length > 0) {
+        await this.sfuUpdateSimulcastLayers(toUpdateRid);
+      }
     } finally {
       this._sfuSyncInFlight = false;
       if (this._sfuSyncPending && !this._leftRoom && this.isSfuMode) {
@@ -7907,6 +8199,47 @@ export class TavernWebRTC {
         this.scheduleSfuSubscriptionSync(80);
       }
     }
+  }
+
+  async sfuUpdateSimulcastLayers(updates) {
+    if (!Array.isArray(updates) || updates.length === 0 || this._sfuTracksUpdateUnsupported) return;
+    return this.enqueueSfuOp(async () => {
+      const pc = this.sfuPc;
+      const sessionId = this.sfuSessionId;
+      if (!pc || !sessionId || pc.connectionState === 'closed' || this._leftRoom || this._sfuTracksUpdateUnsupported) return;
+
+      const validUpdates = updates.filter((u) => {
+        const cur = this.sfuSubscriptions.get(u.subKey);
+        return cur && String(cur.mid) === String(u.mid) && cur.preferredRid !== u.preferredRid;
+      });
+      if (validUpdates.length === 0) return;
+
+      try {
+        await this.sfuApiFetchWith425Retry(
+          `/sessions/${encodeURIComponent(sessionId)}/tracks/update`,
+          'PUT',
+          {
+            tracks: validUpdates.map((u) => ({
+              mid: String(u.mid),
+              simulcast: {
+                preferredRid: u.preferredRid
+              }
+            }))
+          }
+        );
+        for (const u of validUpdates) {
+          const cur = this.sfuSubscriptions.get(u.subKey);
+          if (cur) cur.preferredRid = u.preferredRid;
+        }
+      } catch (err) {
+        const msg = String(err?.message || '');
+        if (msg.includes('HTTP 404') || msg.includes('HTTP 405')) {
+          this._sfuTracksUpdateUnsupported = true;
+        } else {
+          console.warn('[WebRTC][SFU] Falha ao ajustar camada simulcast:', msg);
+        }
+      }
+    });
   }
 
   async sfuSubscribeTracks(wantedList) {
@@ -7935,11 +8268,21 @@ export class TavernWebRTC {
         `/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
         'POST',
         {
-          tracks: filteredList.map(w => ({
-            location: 'remote',
-            sessionId: w.remoteSessionId,
-            trackName: w.trackName
-          }))
+          tracks: filteredList.map((w) => {
+            const item = {
+              location: 'remote',
+              sessionId: w.remoteSessionId,
+              trackName: w.trackName
+            };
+            if (w.kindKey === 'camera' && w.hasSimulcast && w.preferredRid) {
+              item.simulcast = {
+                preferredRid: w.preferredRid,
+                priorityOrdering: 'asciibetical',
+                ridNotAvailable: 'asciibetical'
+              };
+            }
+            return item;
+          })
         }
       );
 
@@ -7975,6 +8318,7 @@ export class TavernWebRTC {
           remoteSessionId: want.remoteSessionId,
           kindKey: want.kindKey,
           trackName: want.trackName,
+          preferredRid: want.hasSimulcast ? (want.preferredRid || 'h') : null,
           mid: midStr
         });
         committedKeys.push(want.subKey);
@@ -8165,8 +8509,8 @@ export class TavernWebRTC {
       if (!peerData.remoteStream) peerData.remoteStream = new MediaStream();
       if (!peerData.remoteAudioStream) peerData.remoteAudioStream = new MediaStream();
       try {
-        if (event.receiver && 'playoutDelayHint' in event.receiver) {
-          event.receiver.playoutDelayHint = 0;
+        if (event.receiver && 'playoutDelayHint' in event.receiver && event.receiver.playoutDelayHint !== null) {
+          event.receiver.playoutDelayHint = null;
         }
       } catch (e) {}
       replaceStreamTrackByKind(peerData.remoteStream, track);

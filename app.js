@@ -765,7 +765,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '2.1.2';
+export const APP_VERSION = '2.1.3';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -956,9 +956,35 @@ const state = {
 // EFEITOS SONOROS DE MICROFONE & PUSH TO TALK (Web Audio API Synthesizer)
 // ============================================================================
 let audioFeedbackCtx = null;
+let audioFeedbackSuspendTimer = null;
+
+function scheduleAudioFeedbackSuspend() {
+  if (audioFeedbackSuspendTimer) {
+    clearTimeout(audioFeedbackSuspendTimer);
+    audioFeedbackSuspendTimer = null;
+  }
+  if (!audioFeedbackCtx || audioFeedbackCtx.state === 'closed') return;
+  audioFeedbackSuspendTimer = setTimeout(() => {
+    audioFeedbackSuspendTimer = null;
+    if (audioFeedbackCtx && audioFeedbackCtx.state === 'running') {
+      audioFeedbackCtx.suspend().catch(() => {});
+    }
+  }, 4000);
+}
+
+function releaseAudioFeedbackContext() {
+  if (audioFeedbackSuspendTimer) {
+    clearTimeout(audioFeedbackSuspendTimer);
+    audioFeedbackSuspendTimer = null;
+  }
+  if (audioFeedbackCtx) {
+    try { audioFeedbackCtx.close().catch(() => {}); } catch (e) {}
+    audioFeedbackCtx = null;
+  }
+}
 
 function getAudioFeedbackContext() {
-  if (!audioFeedbackCtx) {
+  if (!audioFeedbackCtx || audioFeedbackCtx.state === 'closed') {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (AudioCtx) {
       audioFeedbackCtx = new AudioCtx();
@@ -967,6 +993,7 @@ function getAudioFeedbackContext() {
   if (audioFeedbackCtx && audioFeedbackCtx.state === 'suspended') {
     audioFeedbackCtx.resume().catch(() => {});
   }
+  scheduleAudioFeedbackSuspend();
   return audioFeedbackCtx;
 }
 
@@ -975,7 +1002,7 @@ function getAudioFeedbackContext() {
  * @param {'mute' | 'unmute' | 'ptt-start' | 'ptt-end'} type 
  */
 function playMicFeedbackSound(type) {
-  if (!state.soundFeedbackEnabled) return;
+  if (!state.soundFeedbackEnabled || state.isDeafened) return;
 
   try {
     const ctx = getAudioFeedbackContext();
@@ -1047,6 +1074,7 @@ function playMicFeedbackSound(type) {
 // EFEITOS SONOROS DE DADOS DE RPG (Web Audio API Synthesizer)
 // ============================================================================
 function playDiceSound(isCritical = false) {
+  if (state.isDeafened) return;
   try {
     const ctx = getAudioFeedbackContext();
     if (!ctx) return;
@@ -1100,6 +1128,7 @@ function playDiceSound(isCritical = false) {
 // EFEITOS SONOROS DE PRESENÇA (Entrada e Saída da Conversa)
 // ============================================================================
 function playPresenceSound(type = 'join') {
+  if (!state.soundFeedbackEnabled || state.isDeafened) return;
   try {
     const ctx = getAudioFeedbackContext();
     if (!ctx) return;
@@ -1343,6 +1372,10 @@ function setupHayfaPcMode() {
     state.hayfaPcMode = !!on;
     document.body.classList.toggle('hayfa-mode', !!on);
     try { videoEffects.updateConfig({ hayfaPcMode: !!on }); } catch (e) {}
+    if (on) {
+      try { spotlightEffects?.stop?.(); } catch (e) {}
+    }
+    try { applyFiltersAndAvatarVisuals(); } catch (e) {}
     if (state.webrtc && typeof state.webrtc.setHayfaPcMode === 'function') {
       state.webrtc.setHayfaPcMode(!!on);
     }
@@ -1462,7 +1495,9 @@ async function initApp() {
     { name: 'applyFiltersAndAvatarVisuals', fn: applyFiltersAndAvatarVisuals }
   ];
 
-  syncAdminDevToolsAccessWithDesktop(null).catch(() => {});
+  if (!isAdminStandaloneWindow()) {
+    syncAdminDevToolsAccessWithDesktop(null).catch(() => {});
+  }
 
   for (const mod of initModules) {
     try {
@@ -2271,7 +2306,9 @@ function setupAuthLifecycle() {
       adminUiState.hasUsageAlert = false;
       state.isAdmin = false;
       state.adminSource = null;
-      syncAdminDevToolsAccessWithDesktop(null).catch(() => {});
+      if (!isAdminStandaloneWindow()) {
+        syncAdminDevToolsAccessWithDesktop(null).catch(() => {});
+      }
       state.accountUsername = null;
       state.accountHandle = null;
       state.usernameLocked = false;
@@ -2302,6 +2339,7 @@ function setupAuthLifecycle() {
 }
 
 function showLoginScreen() {
+  if (!state.isInCall) stopLobbyPreview();
   setFriendsPanelOpen(false);
   document.getElementById('call-screen')?.classList.add('hidden');
   document.getElementById('user-home-screen')?.classList.add('hidden');
@@ -2395,6 +2433,7 @@ function syncUserHomeProfileHeader() {
 }
 
 function showUserHomeScreen() {
+  if (!state.isInCall) stopLobbyPreview();
   document.getElementById('call-screen')?.classList.add('hidden');
   document.getElementById('lobby-screen')?.classList.add('hidden');
   const userHome = document.getElementById('user-home-screen');
@@ -2600,7 +2639,11 @@ async function createPermanentRoomInFirebase(roomId, displayName, isPrivate) {
 async function deletePermanentRoomInFirebase(roomId) {
   if (!roomId) return false;
   const dbUrl = getFirebaseDbUrl();
-  const delRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}.json`, {
+  const idToken = state.authUser && typeof state.authUser.getIdToken === 'function'
+    ? await state.authUser.getIdToken().catch(() => null)
+    : null;
+  const authSuffix = idToken ? `?auth=${encodeURIComponent(idToken)}` : '';
+  const delRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(roomId)}.json${authSuffix}`, {
     method: 'DELETE'
   });
   if (!delRes.ok) {
@@ -3292,12 +3335,15 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
         const savedRoomIds = StorageService.hasActiveAccount()
           ? new Set(StorageService.getSavedRooms().map(r => r.id))
           : new Set();
+        const ownedRoomIds = StorageService.hasActiveAccount()
+          ? new Set(StorageService.getOwnedPermanentRooms().map(r => r.id))
+          : new Set();
 
         const peerPromises = roomIds.map(async (roomId) => {
           try {
             const cachedEmpty = emptyTempRoomCache.get(roomId);
             const hasFriendHere = friendRoomIds.has(roomId);
-            const isSavedHere = savedRoomIds.has(roomId);
+            const isSavedHere = savedRoomIds.has(roomId) || ownedRoomIds.has(roomId);
             if (
               !force &&
               cachedEmpty &&
@@ -3328,6 +3374,8 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
             clearTimeout(pTimeout);
 
             let metaData = hasFreshMeta ? cachedMetaEntry.metaData : null;
+            const metaFetchOk = hasFreshMeta || !!(mRes && mRes.ok);
+            const peersFetchOk = !!(pRes && pRes.ok);
             if (!hasFreshMeta && mRes && mRes.ok) {
               const mRaw = await mRes.text().catch(() => '');
               trackRtdbTraffic({ path: `rooms/${roomId}/meta`, downloadBytes: mRaw.length, reads: 1, category: 'rooms' });
@@ -3386,7 +3434,7 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
               }
             }
 
-            if (!metaPermanent && peerList.length === 0 && observerCount === 0 && !hasLiveAdminMonitor) {
+            if (metaFetchOk && peersFetchOk && !metaPermanent && !ownedRoomIds.has(roomId) && peerList.length === 0 && observerCount === 0 && !hasLiveAdminMonitor) {
               const nowTs = Date.now();
               const prevEmpty = emptyTempRoomCache.get(roomId);
               const emptyAt = prevEmpty?.emptyAt || nowTs;
@@ -3468,10 +3516,82 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
           }
         }
 
-        // Sincroniza salas permanentes salvas/próprias (se o dono apagou no Firebase, remove das listas)
+        // Sincroniza salas permanentes salvas/próprias e restaura automaticamente salas próprias
+        // caso um cliente antigo tenha apagado ou sobrescrito o meta ao sair da chamada
         const savedPermRooms = StorageService.getSavedRooms().filter(r => r.isPermanent);
         const ownedPermRooms = StorageService.getOwnedPermanentRooms();
+        const ownedPermMap = new Map(ownedPermRooms.map(r => [r.id, r]));
+        const savedPermMap = new Map(savedPermRooms.map(r => [r.id, r]));
         const permIdsToVerify = [...new Set([...savedPermRooms.map(r => r.id), ...ownedPermRooms.map(r => r.id)])];
+
+        let remoteOwnedCheckLoaded = false;
+        let remoteOwnedIdSet = null;
+        const verifyStillOwnedRemotely = async (targetRoomId) => {
+          if (!state.authUser) return true;
+          if (!remoteOwnedCheckLoaded) {
+            remoteOwnedCheckLoaded = true;
+            const accRes = await loadUserAccountDataFromRtdb(state.authUser).catch(() => ({ ok: false, data: null }));
+            if (accRes && accRes.ok) {
+              const list = Array.isArray(accRes.data?.ownedPermanentRooms) ? accRes.data.ownedPermanentRooms : [];
+              remoteOwnedIdSet = new Set(list.map(r => r && r.id).filter(Boolean));
+            }
+          }
+          if (!remoteOwnedIdSet) return true; // Em dúvida de rede, nunca apaga sala própria
+          return remoteOwnedIdSet.has(targetRoomId);
+        };
+
+        const restoreOwnedPermanentRoomMeta = async (pid) => {
+          const ownedEntry = ownedPermMap.get(pid) || savedPermMap.get(pid);
+          if (!ownedEntry) return false;
+          const nowTs = Date.now();
+          const restoredMeta = {
+            name: (ownedEntry.name && String(ownedEntry.name).trim()) || pid.replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
+            isPermanent: true,
+            isPrivate: !!ownedEntry.isPrivate,
+            ownerClientId: ownedEntry.ownerClientId || StorageService.getClientOwnerId(),
+            ownerUid: state.authUser?.uid || null,
+            ownerHandle: state.accountHandle || null,
+            ownerUsername: state.accountUsername || null,
+            ownerName: state.userName || 'Aventureiro',
+            createdAt: ownedEntry.createdAt || nowTs,
+            updatedAt: nowTs
+          };
+          try {
+            const idToken = state.authUser && typeof state.authUser.getIdToken === 'function'
+              ? await state.authUser.getIdToken().catch(() => null)
+              : null;
+            const authSuffix = idToken ? `?auth=${encodeURIComponent(idToken)}` : '';
+            const resPatch = await fetch(`${dbUrl}/rooms/${encodeURIComponent(pid)}/meta.json${authSuffix}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(restoredMeta)
+            });
+            if (resPatch.ok) {
+              roomMetaCache.set(pid, { metaData: restoredMeta, fetchedAt: Date.now() });
+              if (!restoredMeta.isPrivate) {
+                const summary = {
+                  id: pid,
+                  name: restoredMeta.name,
+                  peerCount: 0,
+                  observerCount: 0,
+                  versions: [],
+                  peers: [],
+                  isPrivate: false,
+                  isPermanent: true,
+                  ownerClientId: restoredMeta.ownerClientId,
+                  ownerUid: restoredMeta.ownerUid,
+                  latestActivity: nowTs
+                };
+                inspectedRooms.set(pid, summary);
+                if (!foundRooms.some(r => r && r.id === pid)) {
+                  foundRooms.push(summary);
+                }
+              }
+              return true;
+            }
+          } catch (e) {}
+          return false;
+        };
 
         let removedAnyPerm = false;
         for (const pid of permIdsToVerify) {
@@ -3485,6 +3605,8 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
                 ownerClientId: liveInfo.ownerClientId,
                 skipRemoteSync: true
               });
+            } else if (ownedPermMap.has(pid) && await verifyStillOwnedRemotely(pid)) {
+              await restoreOwnedPermanentRoomMeta(pid);
             } else {
               StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
               StorageService.deleteRoom(pid, { skipRemoteSync: true });
@@ -3493,16 +3615,24 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
           } else if (fullRootScanOk) {
             const existsInRoot = !!(roomKeysObj && Object.prototype.hasOwnProperty.call(roomKeysObj, pid));
             if (!existsInRoot) {
-              StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
-              StorageService.deleteRoom(pid, { skipRemoteSync: true });
-              removedAnyPerm = true;
+              if (ownedPermMap.has(pid) && await verifyStillOwnedRemotely(pid)) {
+                await restoreOwnedPermanentRoomMeta(pid);
+              } else {
+                StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+                StorageService.deleteRoom(pid, { skipRemoteSync: true });
+                removedAnyPerm = true;
+              }
             } else {
               const cachedMeta = roomMetaCache.get(pid)?.metaData;
               if (cachedMeta !== undefined) {
                 if (!cachedMeta || cachedMeta.isPermanent !== true) {
-                  StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
-                  StorageService.deleteRoom(pid, { skipRemoteSync: true });
-                  removedAnyPerm = true;
+                  if (ownedPermMap.has(pid) && await verifyStillOwnedRemotely(pid)) {
+                    await restoreOwnedPermanentRoomMeta(pid);
+                  } else {
+                    StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+                    StorageService.deleteRoom(pid, { skipRemoteSync: true });
+                    removedAnyPerm = true;
+                  }
                 }
               } else {
                 try {
@@ -3514,9 +3644,13 @@ async function fetchActiveRoomsFromFirebase({ force = false } = {}) {
                     try { verifyMeta = verifyRaw ? JSON.parse(verifyRaw) : null; } catch (e) {}
                     roomMetaCache.set(pid, { metaData: verifyMeta, fetchedAt: Date.now() });
                     if (!verifyMeta || verifyMeta.isPermanent !== true) {
-                      StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
-                      StorageService.deleteRoom(pid, { skipRemoteSync: true });
-                      removedAnyPerm = true;
+                      if (ownedPermMap.has(pid) && await verifyStillOwnedRemotely(pid)) {
+                        await restoreOwnedPermanentRoomMeta(pid);
+                      } else {
+                        StorageService.removeOwnedPermanentRoom(pid, { skipRemoteSync: true });
+                        StorageService.deleteRoom(pid, { skipRemoteSync: true });
+                        removedAnyPerm = true;
+                      }
                     }
                   }
                 } catch (e) {}
@@ -4684,6 +4818,13 @@ function watchMicPermissionRecovery() {
     if (state.isInCall && state.webrtc && !state.webrtc.hasAudioDevice) {
       await grantCallMicrophoneAccess(false);
     } else if (!state.isInCall) {
+      const settingsModal = document.getElementById('settings-modal');
+      const isDevicesTabOpen = !!(
+        settingsModal &&
+        !settingsModal.classList.contains('hidden') &&
+        document.getElementById('tab-devices')?.classList.contains('active')
+      );
+      if (!isDevicesTabOpen) return;
       const hasLiveAudio = !!(lobbyStream && lobbyStream.getAudioTracks().some(t => t.readyState === 'live'));
       const overlay = document.getElementById('lobby-permission-prompt');
       if (!hasLiveAudio || (overlay && !overlay.classList.contains('hidden'))) {
@@ -5010,11 +5151,51 @@ async function initLobbyPreview(fromUserGesture = false) {
   applyFiltersAndAvatarVisuals();
 }
 
+function stopLobbyPreview() {
+  videoEffects.stopPipeline('lobby');
+  if (lobbyStream) {
+    try { lobbyStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    lobbyStream = null;
+  }
+  const lobbyVideo = document.getElementById('lobby-preview-video');
+  if (lobbyVideo) {
+    try { lobbyVideo.pause(); } catch (e) {}
+    lobbyVideo.srcObject = null;
+  }
+  lobbyRnnoiseAttachToken++;
+  if (lobbyAudioInterval) {
+    clearInterval(lobbyAudioInterval);
+    lobbyAudioInterval = null;
+  }
+  if (lobbyRnnoiseProcessor) {
+    try { lobbyRnnoiseProcessor.destroy(); } catch (e) {}
+    lobbyRnnoiseProcessor = null;
+  }
+  if (lobbyAudioCtx) {
+    try { lobbyAudioCtx.close().catch(() => {}); } catch (e) {}
+    lobbyAudioCtx = null;
+  }
+  lobbyAudioSource = null;
+  lobbyHighpassFilter = null;
+  lobbyAudioGain = null;
+  lobbyAudioAnalyser = null;
+
+  const fillEl = document.getElementById('lobby-audio-meter-fill');
+  const settingsFillEl = document.getElementById('settings-audio-meter-fill');
+  if (fillEl) fillEl.style.width = '0%';
+  if (settingsFillEl && !state.isInCall) settingsFillEl.style.width = '0%';
+}
+
 // ============================================================================
 // ENUMERAÇÃO DE DISPOSITIVOS (Microfones e Câmeras / OBS)
 // ============================================================================
 let cachedAudioInputs = [];
 let cachedVideoInputs = [];
+
+function isSettingsDevicesPreviewVisible() {
+  const modal = document.getElementById('settings-modal');
+  return !!(modal && !modal.classList.contains('hidden') && document.getElementById('tab-devices')?.classList.contains('active'));
+}
 
 async function switchSelectedAudioDevice(deviceId) {
   state.selectedAudioDeviceId = deviceId;
@@ -5025,7 +5206,7 @@ async function switchSelectedAudioDevice(deviceId) {
   if (selectSettingsMic) selectSettingsMic.value = deviceId;
   if (state.isInCall && state.webrtc) {
     await state.webrtc.switchAudioDevice(deviceId);
-  } else {
+  } else if (lobbyStream || isSettingsDevicesPreviewVisible()) {
     await initLobbyPreview();
   }
 }
@@ -5040,7 +5221,7 @@ async function switchSelectedVideoDevice(deviceId) {
   try {
     if (state.isInCall && state.webrtc) {
       await state.webrtc.switchVideoDevice(deviceId);
-    } else {
+    } else if (lobbyStream || isSettingsDevicesPreviewVisible()) {
       await initLobbyPreview();
     }
     if (typeof window.__isSettingsCamPreviewActive === 'function' && window.__isSettingsCamPreviewActive()) {
@@ -5520,31 +5701,7 @@ async function startCall(roomId, options = {}) {
   }
 
   // Encerra pipeline e stream prévia do lobby para liberar o hardware e modelos
-  videoEffects.stopPipeline('lobby');
-  if (lobbyStream) {
-    lobbyStream.getTracks().forEach(t => t.stop());
-    lobbyStream = null;
-  }
-  const lobbyVideo = document.getElementById('lobby-preview-video');
-  if (lobbyVideo) {
-    lobbyVideo.srcObject = null;
-  }
-  lobbyRnnoiseAttachToken++;
-  if (lobbyAudioInterval) {
-    clearInterval(lobbyAudioInterval);
-    lobbyAudioInterval = null;
-  }
-  if (lobbyRnnoiseProcessor) {
-    lobbyRnnoiseProcessor.destroy();
-    lobbyRnnoiseProcessor = null;
-  }
-  if (lobbyAudioCtx) {
-    lobbyAudioCtx.close().catch(() => {});
-    lobbyAudioCtx = null;
-  }
-  lobbyAudioSource = null;
-  lobbyHighpassFilter = null;
-  lobbyAudioGain = null;
+  stopLobbyPreview();
 
   // Transiciona telas
   setFriendsPanelOpen(false);
@@ -5560,26 +5717,30 @@ async function startCall(roomId, options = {}) {
   // (antes de qualquer await) para o Android/Samsung liberar reprodução em segundo plano
   startBackgroundAudioKeepAlive(roomId);
 
-  // Garante que o AudioContext do navegador não esteja em estado suspenso (e fecha o contexto temporário para não vazar)
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (AudioCtx) {
-      const dummyCtx = new AudioCtx();
-      const closeDummy = () => dummyCtx.close().catch(() => {});
-      if (dummyCtx.state === 'suspended') {
-        dummyCtx.resume().catch(() => {}).finally(closeDummy);
-      } else {
-        closeDummy();
+  // No celular/PWA, desbloqueia contexto de áudio no gesto de entrada; no Desktop, cria só sob demanda (>100% vol)
+  if (isMobileTouchOrPwa()) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        const dummyCtx = new AudioCtx();
+        const closeDummy = () => dummyCtx.close().catch(() => {});
+        if (dummyCtx.state === 'suspended') {
+          dummyCtx.resume().catch(() => {}).finally(closeDummy);
+        } else {
+          closeDummy();
+        }
       }
-    }
-  } catch (e) {}
+    } catch (e) {}
+  }
 
   // Por padrão, ao entrar na chamada NÃO liga a câmera automaticamente
   state.isVideoOff = true;
   updateCamUI();
 
   // Instancia controlador WebRTC Mesh
-  getRemotePlaybackContext(true);
+  if (isMobileTouchOrPwa()) {
+    getRemotePlaybackContext(true);
+  }
   state.webrtc = new TavernWebRTC({
     name: state.userName,
     role: state.userRole,
@@ -5664,15 +5825,33 @@ async function startCall(roomId, options = {}) {
 
     onRoomMetaLoaded: (metaVal) => {
       if (!metaVal || typeof metaVal !== 'object') return;
-      handleRoomMetaSnapshot(roomId, metaVal);
+      const isOwnedPermByMe = !!(StorageService.hasActiveAccount() && StorageService.getOwnedPermanentRooms().some(r => r.id === roomId));
+      const patchedMeta = (isOwnedPermByMe && metaVal.isPermanent !== true)
+        ? { ...metaVal, isPermanent: true, ownerUid: metaVal.ownerUid || state.authUser?.uid || null }
+        : metaVal;
+      handleRoomMetaSnapshot(roomId, patchedMeta);
       if (!state.isAdminMonitor) {
-        if (metaVal.isPermanent === true) {
+        if (patchedMeta.isPermanent === true) {
           StorageService.saveRoom(roomId, {
-            name: metaVal.name || undefined,
-            isPrivate: typeof metaVal.isPrivate === 'boolean' ? metaVal.isPrivate : !!state.currentRoomIsPrivate,
+            name: patchedMeta.name || undefined,
+            isPrivate: typeof patchedMeta.isPrivate === 'boolean' ? patchedMeta.isPrivate : !!state.currentRoomIsPrivate,
             isPermanent: true,
-            ownerClientId: metaVal.ownerClientId || undefined
+            ownerClientId: patchedMeta.ownerClientId || undefined
           });
+          if (isOwnedPermByMe && metaVal.isPermanent !== true && state.webrtc) {
+            state.webrtc.isPermanent = true;
+            state.authUser?.getIdToken?.().then((idToken) => {
+              return fetch(`${getFirebaseDbUrl()}/rooms/${encodeURIComponent(roomId)}/meta.json?auth=${encodeURIComponent(idToken)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  isPermanent: true,
+                  ownerUid: state.authUser?.uid || null,
+                  ownerClientId: StorageService.getClientOwnerId()
+                })
+              });
+            }).catch(() => {});
+          }
         } else {
           StorageService.deleteRoom(roomId);
         }
@@ -5803,16 +5982,24 @@ async function startCall(roomId, options = {}) {
       updatePeerMetadata(peerId, peerInfo);
     },
 
+    onLocalNetworkAlert: (netAlert) => {
+      updatePeerNetworkAlertUI('local', netAlert);
+    },
+
     appVersion: APP_VERSION,
 
     onVersionMismatch: (data) => {
-      // Se o problema é OUTRO participante com versão diferente e há gente compatível (ou ainda checando),
-      // não derruba quem está na sala. Só abre o modal bloqueante se TODOS na sala forem incompatíveis.
-      if (data && data.peerId && !data.allIncompatible) {
-        showLayoutNotification(`⚠️ ${data.peerName || 'Participante'} está com a versão v${data.peerVersion} (a sua é v${data.yourVersion}) e não será conectado.`, 6000);
+      // Se o problema é OUTRO participante com versão diferente (ou versão mais antiga que a minha),
+      // nunca derruba quem está na sala. Só abre o modal bloqueante se houver versão estritamente mais nova exigida.
+      const reqVer = data?.requiredVersion || data?.peerVersion || '';
+      const isStrictlyNewerRequired = !!(reqVer && reqVer !== 'Outra Versão' && reqVer !== 'antiga (sem verificação)' && compareVersions(reqVer, APP_VERSION) > 0);
+      if ((data && data.peerId && !data.allIncompatible) || !isStrictlyNewerRequired) {
+        if (data?.peerId) {
+          showLayoutNotification(`⚠️ ${data.peerName || 'Participante'} está com a versão v${data.peerVersion} (a sua é v${data.yourVersion}) e não será conectado.`, 6000);
+        }
         return;
       }
-      showVersionMismatchModal(data.yourVersion || APP_VERSION, data.requiredVersion || data.peerVersion || 'Outra Versão');
+      showVersionMismatchModal(data.yourVersion || APP_VERSION, reqVer || 'Outra Versão');
       leaveCall();
     },
 
@@ -6029,8 +6216,14 @@ function leaveCall(options = {}) {
     }
     state.webrtc = null;
   }
+  updatePeerNetworkAlertUI('local', null);
   syncCurrentUserUsage({ force: true }).catch(() => {});
   cleanupAllRemoteAudioGains();
+  if (remotePlaybackCtx) {
+    try { remotePlaybackCtx.close().catch(() => {}); } catch (e) {}
+    remotePlaybackCtx = null;
+  }
+  releaseAudioFeedbackContext();
   locallyClosedScreens.clear();
   updatePeerScreenReopenUI('local');
 
@@ -6168,6 +6361,13 @@ function setupWhisperButton() {
     <div class="whisper-pop-hint">Só os marcados ouvem você. Desmarque todos para parar.</div>`;
   document.body.appendChild(pop);
 
+  let whisperPopTimer = null;
+  const stopWhisperTimer = () => {
+    if (whisperPopTimer) {
+      clearInterval(whisperPopTimer);
+      whisperPopTimer = null;
+    }
+  };
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     const isOpen = pop.classList.toggle('hidden') === false;
@@ -6178,11 +6378,18 @@ function setupWhisperButton() {
       pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 300)) + 'px';
       pop.style.bottom = 'auto';
       renderWhisperPopover(true);
+      stopWhisperTimer();
+      whisperPopTimer = setInterval(() => {
+        if (pop.classList.contains('hidden') || !state.isInCall) {
+          stopWhisperTimer();
+          return;
+        }
+        renderWhisperPopover(false);
+      }, 1500);
+    } else {
+      stopWhisperTimer();
     }
   });
-  setInterval(() => {
-    if (!pop.classList.contains('hidden')) renderWhisperPopover(false);
-  }, 1500);
 }
 
 let whisperPopKey = null;
@@ -6371,10 +6578,13 @@ function applyRemoteAudioGain(key, stream, mediaElements, volumePercent, isMuted
   }
 
   const targetGain = safePercent / 100;
-  try {
-    entry.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
-  } catch (e) {
-    entry.gainNode.gain.value = targetGain;
+  if (entry.lastTargetGain !== targetGain) {
+    entry.lastTargetGain = targetGain;
+    try {
+      entry.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
+    } catch (e) {
+      entry.gainNode.gain.value = targetGain;
+    }
   }
 
   if (ctx.state === 'running') {
@@ -6591,6 +6801,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       <div class="tile-overlay">
         <div class="tile-participant-info">
           <span class="participant-name" id="name-${peerId}">${escapeHtml(peerInfo.name || 'Aventureiro')}</span>
+          <span class="tile-net-alert hidden" id="net-alert-${peerId}" title="" aria-label="Alerta de conexão">!</span>
           <span class="badge-role ${peerInfo.role === 'mestre' ? 'mestre' : 'jogador'}">${peerInfo.role === 'mestre' ? 'Mestre' : 'Jogador'}</span>
           <span class="tile-mod-badge hidden" id="badge-mod-${peerId}"></span>
           <span class="tile-live-badge ${peerInfo.isScreenSharing ? '' : 'hidden'}" id="badge-live-${peerId}">AO VIVO</span>
@@ -6668,6 +6879,7 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       });
     }
     updatePeerModerationBadge(peerId, peerInfo);
+    updatePeerNetworkAlertUI(peerId, peerInfo.netAlert || null);
 
     // Clique duplo para tela cheia
     tile.ondblclick = (e) => {
@@ -6790,8 +7002,6 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
         });
       }
     }
-    const isMuted = (currentVol === 0);
-    applyRemoteAudioGain(`peer-${peerId}`, audioStream, [audio], currentVol, isMuted);
     if (streamChanged || audio.paused) {
       const p = audio.play();
       if (p !== undefined) {
@@ -8439,6 +8649,7 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
       <div class="screen-tile-overlay">
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
           <span class="participant-name">🖥️ ${escapeHtml(titleName)}</span>
+          <span class="tile-net-alert hidden" id="net-alert-screen-${peerId}" title="" aria-label="Alerta de conexão">!</span>
           <span class="screen-audio-badge" id="badge-audio-screen-${peerId}"></span>
           ${peerId !== 'local' ? `<span class="tile-stream-muted-badge ${state.localStreamMutes[peerId] ? '' : 'hidden'}" id="badge-stream-muted-${peerId}" title="Áudio da transmissão mutado apenas para você">🔇 Transmissão Mutada</span>` : ''}
           ${peerId === 'local' ? '<span id="screen-viewers-badge" style="font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; background: rgba(0,0,0,0.45); cursor: default;" title="Ninguém assistindo no momento">👁 0</span>' : ''}
@@ -8650,6 +8861,10 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
   if (screenTitleEl) {
     screenTitleEl.textContent = `🖥️ ${titleName}`;
   }
+  const activeScreenNetAlert = peerId === 'local'
+    ? (state.webrtc?.userInfo?.netAlert || null)
+    : (peerInfo?.netAlert || state.webrtc?.peers?.get(peerId)?.peerInfo?.netAlert || null);
+  applyNetAlertBadge(document.getElementById(`net-alert-screen-${peerId}`), activeScreenNetAlert);
 
   updateScreenShareStageLayout();
   updateParticipantCount();
@@ -8738,9 +8953,43 @@ function scheduleGridLayoutUpdate() {
   });
 }
 
+function formatNetAlertTooltip(netAlert) {
+  if (!netAlert || typeof netAlert !== 'object') return '';
+  const msg = String(netAlert.msg || '').trim();
+  const rtt = Number(netAlert.rtt) || 0;
+  if (msg) {
+    return (rtt > 0 && !/Ping/i.test(msg)) ? `${msg} • Ping atual: ${rtt} ms` : msg;
+  }
+  return rtt > 0 ? `Ping atual: ${rtt} ms` : 'Conexão instável';
+}
+
+function applyNetAlertBadge(el, netAlert) {
+  if (!el) return;
+  if (!netAlert || typeof netAlert !== 'object') {
+    el.classList.add('hidden');
+    el.classList.remove('is-critical');
+    el.removeAttribute('title');
+    return;
+  }
+  const tip = formatNetAlertTooltip(netAlert);
+  el.classList.remove('hidden');
+  el.classList.toggle('is-critical', Number(netAlert.lv) >= 2);
+  el.title = tip;
+  el.setAttribute('aria-label', tip);
+}
+
+function updatePeerNetworkAlertUI(peerId, netAlert) {
+  const targetId = peerId === 'local' ? 'local' : peerId;
+  applyNetAlertBadge(document.getElementById(`net-alert-${targetId}`), netAlert);
+  applyNetAlertBadge(document.getElementById(`net-alert-screen-${targetId}`), netAlert);
+}
+
 function updatePeerMetadata(peerId, peerInfo) {
   if (!peerInfo) return;
 
+  const netAlertKey = peerInfo.netAlert
+    ? `${peerInfo.netAlert.lv || 1}|${peerInfo.netAlert.rtt || 0}|${peerInfo.netAlert.msg || ''}`
+    : '';
   const cached = peerTileCache.get(peerId);
   // Memoização: se nenhum estado relevante mudou, evita tocar no DOM
   if (cached &&
@@ -8752,7 +9001,8 @@ function updatePeerMetadata(peerId, peerInfo) {
       cached.customAvatar === peerInfo.customAvatar &&
       cached.isAdmin === peerInfo.isAdmin &&
       cached.accountUid === peerInfo.accountUid &&
-      cached.clientOwnerId === peerInfo.clientOwnerId) {
+      cached.clientOwnerId === peerInfo.clientOwnerId &&
+      cached.netAlertKey === netAlertKey) {
     return;
   }
 
@@ -8766,9 +9016,13 @@ function updatePeerMetadata(peerId, peerInfo) {
     customAvatar: peerInfo.customAvatar,
     isAdmin: !!peerInfo.isAdmin,
     accountUid: peerInfo.accountUid || null,
-    clientOwnerId: peerInfo.clientOwnerId || null
+    clientOwnerId: peerInfo.clientOwnerId || null,
+    netAlertKey
   });
   updatePeerModerationBadge(peerId, peerInfo);
+  if (!cached || cached.netAlertKey !== netAlertKey) {
+    updatePeerNetworkAlertUI(peerId, peerInfo.netAlert || null);
+  }
 
   const nameEl = document.getElementById(`name-${peerId}`);
   const audioIcon = document.getElementById(`icon-audio-${peerId}`);
@@ -9824,12 +10078,20 @@ function triggerSpeechVisuals(isSpeaking) {
 
 function applyFiltersAndAvatarVisuals() {
   const customImg = state.customAvatar;
+  const isLowCpuMode = !!state.hayfaPcMode;
 
-  // Só usa fundo/acessório personalizado se o efeito correspondente estiver realmente ativo
-  const bgActive = state.bgPreset && state.bgPreset !== 'none';
-  const accActive = state.selectedAccessory && state.selectedAccessory !== 'none';
-  const customBgUrl = !bgActive ? null : (customBackgroundsMap.get(state.bgPreset)?.url || (state.bgPreset === 'custom' ? state.customBg : null) || null);
-  const customAccUrl = !accActive ? null : (customAccessoriesMap.get(state.selectedAccessory)?.url || (state.selectedAccessory === 'custom' ? state.customAccessory : null) || null);
+  // Só usa fundo/acessório personalizado se o efeito correspondente estiver realmente ativo e não em modo Vivobook
+  const bgActive = !isLowCpuMode && state.bgPreset && state.bgPreset !== 'none';
+  const accActive = !isLowCpuMode && state.selectedAccessory && state.selectedAccessory !== 'none';
+  const customBgUrl = !bgActive ? null : (customBackgroundsMap.get(state.bgPreset)?.url || state.customBg || null);
+  const customAccUrl = !accActive ? null : (customAccessoriesMap.get(state.selectedAccessory)?.url || state.customAccessory || null);
+
+  if (customBgUrl && state.bgPreset) {
+    videoEffects.registerBackground(state.bgPreset, customBgUrl);
+  }
+  if (customAccUrl && state.selectedAccessory) {
+    videoEffects.registerAccessory(state.selectedAccessory, customAccUrl);
+  }
 
   // 1. Atualiza configuração no processador de vídeo com IA
   videoEffects.updateConfig({
@@ -9841,7 +10103,7 @@ function applyFiltersAndAvatarVisuals() {
     colorFilter: state.colorFilter,
     isVideoOff: state.isVideoOff,
     rpgGestureMode: state.rpgGestureMode !== false,
-    hayfaPcMode: !!state.hayfaPcMode
+    hayfaPcMode: isLowCpuMode
   });
 
   // Sincroniza faixa de vídeo com efeitos/desfoque para outros participantes da chamada WebRTC
@@ -10071,7 +10333,7 @@ function applyFiltersAndAvatarVisuals() {
     }
   });
 
-  // 5. Camadas Atmosféricas de Iluminação e Clima (Sem alterar o tom natural da pele)
+  // 5. Camadas Atmosféricas de Iluminação e Clima (Desativadas no modo Vivobook)
   const atmoOverlays = [
     document.getElementById('lobby-atmosphere-overlay'),
     document.getElementById('local-atmosphere-overlay')
@@ -10079,7 +10341,7 @@ function applyFiltersAndAvatarVisuals() {
   atmoOverlays.forEach(ao => {
     if (!ao) return;
     ao.className = 'atmosphere-overlay';
-    if (state.colorFilter && state.colorFilter !== 'none') {
+    if (!isLowCpuMode && state.colorFilter && state.colorFilter !== 'none') {
       ao.classList.add(`filter-${state.colorFilter}`);
       ao.classList.remove('hidden');
     } else {
@@ -10094,7 +10356,7 @@ function applyFiltersAndAvatarVisuals() {
   [lobbyVideo, localVideo].forEach(v => {
     if (!v) return;
     filterClasses.forEach(c => v.classList.remove(c));
-    if (state.colorFilter && state.colorFilter !== 'none') {
+    if (!isLowCpuMode && state.colorFilter && state.colorFilter !== 'none') {
       v.classList.add(`filter-${state.colorFilter}`);
     }
   });
@@ -12188,26 +12450,67 @@ function hasVerifiedAdminAccess() {
   return !!(state.isAdmin && state.authUser && state.authUser.uid);
 }
 
-async function syncAdminDevToolsAccessWithDesktop(user = null) {
+let adminDevToolsRetryTimer = null;
+
+async function syncAdminDevToolsAccessWithDesktop(user = null, { forceRefresh = false, retryOnFail = true } = {}) {
   const api = window.electronAPI;
-  if (!api || typeof api.syncAdminDevToolsAccess !== 'function') return;
+  if (!api || typeof api.syncAdminDevToolsAccess !== 'function') return { allowed: false };
+  if (adminDevToolsRetryTimer) {
+    clearTimeout(adminDevToolsRetryTimer);
+    adminDevToolsRetryTimer = null;
+  }
   try {
     if (!user || !user.uid || !state.isAdmin) {
-      await api.syncAdminDevToolsAccess({ idToken: null, uid: null, dbUrl: getFirebaseDbUrl() });
-      return;
+      return await api.syncAdminDevToolsAccess({ idToken: null, uid: null, dbUrl: getFirebaseDbUrl() });
     }
-    const idToken = await user.getIdToken();
-    await api.syncAdminDevToolsAccess({
+    const idToken = forceRefresh
+      ? await user.getIdToken(true).catch(() => user.getIdToken())
+      : await user.getIdToken();
+    const res = await api.syncAdminDevToolsAccess({
       idToken,
       uid: user.uid,
       dbUrl: getFirebaseDbUrl()
     });
-  } catch (e) {}
+    if (!res?.allowed && retryOnFail && state.authUser?.uid === user.uid && state.isAdmin) {
+      adminDevToolsRetryTimer = setTimeout(() => {
+        adminDevToolsRetryTimer = null;
+        if (state.authUser?.uid === user.uid && state.isAdmin) {
+          syncAdminDevToolsAccessWithDesktop(state.authUser, { forceRefresh: true, retryOnFail: false }).catch(() => {});
+        }
+      }, 2000);
+    }
+    return res || { allowed: false };
+  } catch (e) {
+    return { allowed: false };
+  }
 }
 
 function setupBrowserConsoleLockdown() {
   if (window.__browserConsoleLockdownBound) return;
   window.__browserConsoleLockdownBound = true;
+
+  if (window.electronAPI && typeof window.electronAPI.onAdminDevToolsShortcutRequested === 'function') {
+    window.electronAPI.onAdminDevToolsShortcutRequested(async () => {
+      if (!hasVerifiedAdminAccess()) return;
+      try {
+        const user = state.authUser;
+        const idToken = await user.getIdToken(true).catch(() => user.getIdToken());
+        if (typeof window.electronAPI.toggleAdminDevTools === 'function') {
+          await window.electronAPI.toggleAdminDevTools({
+            idToken,
+            uid: user.uid,
+            dbUrl: getFirebaseDbUrl()
+          });
+        } else if (typeof window.electronAPI.syncAdminDevToolsAccess === 'function') {
+          await window.electronAPI.syncAdminDevToolsAccess({
+            idToken,
+            uid: user.uid,
+            dbUrl: getFirebaseDbUrl()
+          });
+        }
+      } catch (e) {}
+    });
+  }
 
   // Bloqueia console, DevTools, inspetor e menus do navegador para usuários comuns e visitantes
   window.addEventListener('keydown', (e) => {
@@ -12226,8 +12529,8 @@ function setupBrowserConsoleLockdown() {
     const isBlockedShortcut =
       key === 'f12' ||
       code === 'f12' ||
-      (ctrlOrMeta && shift && ['i', 'j', 'c', 'k', 'e', 's', 'p'].includes(key)) ||
-      (ctrlOrMeta && alt && ['i', 'j', 'c', 'k', 'u'].includes(key)) ||
+      (ctrlOrMeta && shift && (['i', 'j', 'c', 'k', 'e', 's', 'p'].includes(key) || ['keyi', 'keyj', 'keyc', 'keyk', 'keye', 'keys', 'keyp'].includes(code))) ||
+      (ctrlOrMeta && alt && (['i', 'j', 'c', 'k', 'u'].includes(key) || ['keyi', 'keyj', 'keyc', 'keyk', 'keyu'].includes(code))) ||
       (ctrlOrMeta && !shift && !alt && ['u', 's', 'p', 'h', 'j', 'd', 'o'].includes(key));
 
     if (isBlockedShortcut) {
@@ -12376,9 +12679,16 @@ function setupSettingsModal() {
       nav.classList.add('active');
       document.getElementById(tabId).classList.add('active');
 
+      if (tabId !== 'tab-devices' && !state.isInCall) {
+        stopLobbyPreview();
+      } else if (tabId === 'tab-devices' && !state.isInCall && !lobbyStream) {
+        initLobbyPreview(false).then(() => enumerateDevices()).catch(() => {});
+      }
+
       if (tabId !== 'tab-filters' && typeof window.__stopSettingsCamPreview === 'function') {
         window.__stopSettingsCamPreview();
       } else if (tabId === 'tab-filters') {
+        window.__ensureCustomAssetsLoaded?.();
         const hasActiveCam = (lobbyStream && lobbyStream.getVideoTracks().some(t => t.readyState === 'live')) ||
                              (state.webrtc && !state.isVideoOff);
         if (hasActiveCam && typeof window.__startSettingsCamPreview === 'function') {
@@ -13055,7 +13365,12 @@ function setupFilterAndAvatarSettings(modal) {
     }
   };
 
+  let customAssetsLoadedOnce = false;
+  let customAssetsLoadingPromise = null;
+
   async function loadCustomAssets(showToast = false) {
+    if (customAssetsLoadingPromise) return customAssetsLoadingPromise;
+    customAssetsLoadingPromise = (async () => {
     try {
       // 1. Carrega do IndexedDB permanente local (seguro contra resets e atualizações)
       const vaultBgs = await RPGAssetVault.getAll('backgrounds');
@@ -13109,14 +13424,24 @@ function setupFilterAndAvatarSettings(modal) {
 
       // 4. Renderiza o Grid de Acessórios
       renderAccessoryCards();
+      customAssetsLoadedOnce = true;
 
       if (showToast) {
         showLayoutNotification('🔄 Pastas de cenários e acessórios sincronizadas com sucesso!');
       }
     } catch (err) {
       console.error('[Assets] Falha ao carregar mídias customizadas:', err);
+    } finally {
+      customAssetsLoadingPromise = null;
     }
+    })();
+    return customAssetsLoadingPromise;
   }
+
+  window.__ensureCustomAssetsLoaded = () => {
+    if (customAssetsLoadedOnce) return Promise.resolve();
+    return loadCustomAssets(false);
+  };
 
   function renderBackgroundCards() {
     if (!bgGrid) return;
@@ -13500,9 +13825,8 @@ function setupFilterAndAvatarSettings(modal) {
     };
   }
 
-  // Carrega e sincroniza o cofre e as pastas
-  loadCustomAssets();
-
+  // Mídias customizadas de cenários/acessórios carregam sob demanda apenas quando a aba de filtros for aberta
+  updateBgCardSelection();
   updateAccCardSelection();
   updateAccSlidersUi();
 
@@ -14890,8 +15214,8 @@ function syncSettingsDeviceContext(electronInfo = null) {
 
   if (hayfaDesc) {
     hayfaDesc.textContent = info.isMobile
-      ? 'Modo econômico para celular e conexões móveis. Limita a câmera para 360p / 15 FPS, exibe no máximo 3 câmeras simultâneas em salas cheias, desliga animações pesadas e segmentação de IA para poupar bateria, aquecimento e dados.'
-      : 'Otimização extrema para computadores modestos e notebooks (Vivobook). Reduz a captura da câmera para 360p / 15 FPS, limita a 3 câmeras simultâneas mantendo todas as vozes e telas, e desliga animações e segmentação de IA para manter o computador rápido, frio e sem travamentos.';
+      ? 'Modo econômico para celular e conexões móveis. Limita a câmera para 360p / 15 FPS, mantém todas as câmeras visíveis priorizando qualidade nas 3 principais e baixa resolução nas demais, e desliga animações e segmentação de IA para poupar bateria, aquecimento e dados.'
+      : 'Otimização para notebooks e PCs modestos (Vivobook). Reduz a captura da câmera para 360p / 15 FPS, mantém todas as câmeras visíveis priorizando qualidade nas 3 principais (palco, tela e quem fala) e baixa resolução nas demais, e desliga animações/IA para manter o app leve e o áudio em 1º lugar.';
   }
 
   if (platNameEl) {
@@ -14959,6 +15283,8 @@ function openSettingsModal(targetTabId = null) {
 
   if (!state.isInCall && !lobbyStream && (!targetTabId || targetTabId === 'tab-devices')) {
     initLobbyPreview(false).then(() => enumerateDevices()).catch(() => {});
+  } else if (!state.isInCall && targetTabId && targetTabId !== 'tab-devices') {
+    stopLobbyPreview();
   }
 
   if (targetTabId) {
@@ -14980,6 +15306,7 @@ function openSettingsModal(targetTabId = null) {
     });
 
     if (targetTabId === 'tab-filters') {
+      window.__ensureCustomAssetsLoaded?.();
       const hasActiveCam = (lobbyStream && lobbyStream.getVideoTracks().some(t => t.readyState === 'live')) ||
                            (state.webrtc && !state.isVideoOff);
       if (hasActiveCam && typeof window.__startSettingsCamPreview === 'function') {
@@ -14995,6 +15322,9 @@ function closeSettingsModal() {
   document.getElementById('settings-modal').classList.add('hidden');
   if (typeof window.__stopSettingsCamPreview === 'function') {
     window.__stopSettingsCamPreview();
+  }
+  if (!state.isInCall) {
+    stopLobbyPreview();
   }
 }
 
@@ -15606,8 +15936,11 @@ function getSilentWavBlobUrl() {
  */
 function startBackgroundAudioKeepAlive(roomId) {
   try {
+    const isMobileEnv = isMobileTouchOrPwa();
     const audioEl = document.getElementById('bg-keepalive-audio');
-    if (audioEl) {
+
+    // Silent WAV + loop de 3s só é necessário no celular/PWA (Android/Samsung One UI suspende áudio em segundo plano)
+    if (isMobileEnv && audioEl) {
       const targetSrc = getSilentWavBlobUrl();
       if (audioEl.src !== targetSrc) {
         audioEl.src = targetSrc;
@@ -15619,9 +15952,9 @@ function startBackgroundAudioKeepAlive(roomId) {
       if (!audioEl.dataset.keepAlivePauseBound) {
         audioEl.dataset.keepAlivePauseBound = 'true';
         audioEl.addEventListener('pause', () => {
-          if (state.isInCall) {
+          if (state.isInCall && isMobileTouchOrPwa()) {
             setTimeout(() => {
-              if (state.isInCall && audioEl.paused) {
+              if (state.isInCall && audioEl.paused && audioEl.src) {
                 audioEl.play().catch(() => {});
               }
             }, 150);
@@ -15648,12 +15981,11 @@ function startBackgroundAudioKeepAlive(roomId) {
 
       try {
         navigator.mediaSession.setActionHandler('play', () => {
-          audioEl?.play().catch(() => {});
+          if (isMobileEnv) audioEl?.play().catch(() => {});
           resumeAllCallAudioContexts();
         });
         navigator.mediaSession.setActionHandler('pause', () => {
-          // Mantém tocando para não derrubar a chamada em segundo plano
-          audioEl?.play().catch(() => {});
+          if (isMobileEnv) audioEl?.play().catch(() => {});
           resumeAllCallAudioContexts();
         });
         navigator.mediaSession.setActionHandler('hangup', () => {
@@ -15662,11 +15994,16 @@ function startBackgroundAudioKeepAlive(roomId) {
       } catch (e) {}
     }
 
-    if (bgKeepAliveInterval) clearInterval(bgKeepAliveInterval);
-    bgKeepAliveInterval = setInterval(() => {
-      if (!state.isInCall) return;
-      resumeAllCallAudioContexts();
-    }, 3000);
+    if (bgKeepAliveInterval) {
+      clearInterval(bgKeepAliveInterval);
+      bgKeepAliveInterval = null;
+    }
+    if (isMobileEnv) {
+      bgKeepAliveInterval = setInterval(() => {
+        if (!state.isInCall) return;
+        resumeAllCallAudioContexts();
+      }, 3000);
+    }
   } catch (err) {
     console.debug('[BackgroundAudio] MediaSession aviso:', err);
   }
@@ -15681,6 +16018,7 @@ function stopBackgroundAudioKeepAlive() {
     const audioEl = document.getElementById('bg-keepalive-audio');
     if (audioEl) {
       audioEl.pause();
+      audioEl.removeAttribute('src');
     }
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'none';
@@ -16841,6 +17179,11 @@ function syncAdminStandaloneView() {
   modal.classList.remove('hidden');
   const subtitle = document.getElementById('admin-panel-subtitle');
   if (!state.authUser) {
+    if (!state.authReady) {
+      if (subtitle) subtitle.textContent = 'Conectando sessão administrativa...';
+      setAdminFeedback('Carregando sessão autenticada...', false);
+      return;
+    }
     if (subtitle) subtitle.textContent = 'Sessão não conectada';
     setAdminFeedback('Faça login com uma conta de Administrador na janela principal para carregar este painel.', true);
     return;
@@ -16851,6 +17194,7 @@ function syncAdminStandaloneView() {
     return;
   }
   if (subtitle) subtitle.textContent = 'Janela separada • Gestão de contas, salas e últimos 20 logs por usuário';
+  syncAdminDevToolsAccessWithDesktop(state.authUser).catch(() => {});
   openAdminPanelModal(getAdminStandaloneInitialTab());
 }
 
@@ -17800,6 +18144,7 @@ async function openAdminPanelModal(initialTab = null) {
     showLayoutNotification('❌ Acesso restrito a contas registradas como Administrador.');
     return;
   }
+  syncAdminDevToolsAccessWithDesktop(state.authUser).catch(() => {});
   const targetTab = (typeof initialTab === 'string' && initialTab) ? initialTab : (adminUiState.activeTab || 'users');
   if (!isAdminStandaloneWindow() && window.electronAPI && typeof window.electronAPI.openAdminWindow === 'function') {
     try {

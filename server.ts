@@ -272,7 +272,7 @@ async function startServer() {
         if (data && data.version) return String(data.version).trim();
       }
     } catch (e) {}
-    return "2.1.2";
+    return "2.1.3";
   }
 
   // API de Saúde e Versão (Usada pelo Auto-Updater do PWA)
@@ -414,6 +414,23 @@ async function startServer() {
       return res.status(out.status).json(out.data);
     } catch (err: any) {
       return res.status(502).json({ error: "Falha ao fechar faixas SFU.", detail: err?.message || "network" });
+    }
+  });
+
+  app.put("/api/cloudflare/sfu/sessions/:sessionId/tracks/update", async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || "").trim();
+    if (!SAFE_CF_SESSION_ID_RE.test(sessionId)) {
+      return res.status(400).json({ error: "sessionId inválido." });
+    }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    if (Array.isArray(body.tracks) && body.tracks.length > 64) {
+      return res.status(400).json({ error: "Limite de faixas excedido." });
+    }
+    try {
+      const out = await forwardCfCalls(`sessions/${encodeURIComponent(sessionId)}/tracks/update`, "PUT", body);
+      return res.status(out.status).json(out.data);
+    } catch (err: any) {
+      return res.status(502).json({ error: "Falha ao atualizar camada simulcast SFU.", detail: err?.message || "network" });
     }
   });
 

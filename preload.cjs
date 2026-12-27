@@ -137,6 +137,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   showPresenceOverlay: (payload) => ipcRenderer.send('show-presence-overlay', payload),
   clearPresenceOverlay: () => ipcRenderer.send('clear-presence-overlay'),
   syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload),
+  toggleAdminDevTools: (payload) => ipcRenderer.invoke('toggle-admin-devtools', payload),
+  onAdminDevToolsShortcutRequested: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('admin-devtools-shortcut-requested', handler);
+    return () => ipcRenderer.removeListener('admin-devtools-shortcut-requested', handler);
+  },
   openAdminWindow: (payload) => ipcRenderer.invoke('open-admin-window', payload),
   onAdminWindowFocus: (callback) => {
     const handler = (_event, data) => callback(data);

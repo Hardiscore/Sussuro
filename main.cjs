@@ -6,7 +6,7 @@
  * comunicação IPC e Atalhos Globais de Sistema (Push to Talk e Mudo em segundo plano).
  */
 
-const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage, powerSaveBlocker, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, globalShortcut, Tray, Menu, nativeImage, powerSaveBlocker, screen, net: electronNet } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
@@ -126,22 +126,69 @@ function resolveSafeFirebaseDbUrl(rawUrl) {
   return fallback;
 }
 
-function verifyFirebaseAdminToken(idToken, dbUrl) {
+function verifyFirebaseAdminToken(idToken, uid, dbUrl) {
   return new Promise((resolve) => {
     if (!idToken || typeof idToken !== 'string' || idToken.length > 8192) {
-      return resolve(false);
+      return resolve({ allowed: false, revoked: true });
     }
     const safeBase = resolveSafeFirebaseDbUrl(dbUrl);
-    const targetUrl = `${safeBase}/admins.json?shallow=true&auth=${encodeURIComponent(idToken)}`;
-    const req = https.get(targetUrl, { timeout: 6000 }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 200);
-    });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => {
-      try { req.destroy(); } catch (e) {}
-      resolve(false);
-    });
+    const checkEndpoint = async (pathSuffix) => {
+      const targetUrl = `${safeBase}${pathSuffix}`;
+      if (electronNet && typeof electronNet.fetch === 'function') {
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+          try { controller.abort(); } catch (e) {}
+        }, 6000);
+        try {
+          const res = await electronNet.fetch(targetUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal
+          });
+          const raw = (await res.text().catch(() => '')).trim();
+          return { statusCode: res.status || 0, body: raw };
+        } catch (e) {
+          // Fallback abaixo para https.get em caso de erro de fetch
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      return new Promise((innerResolve) => {
+        const req = https.get(targetUrl, { timeout: 6000 }, (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8').trim();
+            innerResolve({ statusCode: res.statusCode || 0, body: raw });
+          });
+        });
+        req.on('error', () => innerResolve({ statusCode: 0, body: '' }));
+        req.on('timeout', () => {
+          try { req.destroy(); } catch (e) {}
+          innerResolve({ statusCode: 0, body: '' });
+        });
+      });
+    };
+
+    (async () => {
+      if (uid && typeof uid === 'string') {
+        const uidRes = await checkEndpoint(`/admins/${encodeURIComponent(uid)}.json?auth=${encodeURIComponent(idToken)}`);
+        if (uidRes.statusCode === 200) {
+          try {
+            const val = JSON.parse(uidRes.body || 'null');
+            if (val === true || (val && typeof val === 'object' && val.active !== false && val.role !== 'revoked')) {
+              return resolve({ allowed: true, revoked: false });
+            }
+          } catch (e) {}
+        }
+      }
+      const listRes = await checkEndpoint(`/admins.json?shallow=true&auth=${encodeURIComponent(idToken)}`);
+      if (listRes.statusCode === 200) {
+        return resolve({ allowed: true, revoked: false });
+      }
+      const explicitlyDenied = listRes.statusCode === 401 || listRes.statusCode === 403;
+      resolve({ allowed: false, revoked: explicitlyDenied });
+    })().catch(() => resolve({ allowed: false, revoked: false }));
   });
 }
 
@@ -152,6 +199,60 @@ function enforceDevToolsPolicyOnWindow(win) {
       win.webContents.closeDevTools();
     }
   } catch (e) {}
+}
+
+function isAdminDevToolsToggleShortcut(input) {
+  if (!input || input.type !== 'keyDown') return false;
+  const key = String(input.key || '').toLowerCase();
+  const code = String(input.code || '').toLowerCase();
+  const ctrlOrMeta = !!(input.control || input.meta);
+  const shift = !!input.shift;
+  const alt = !!input.alt;
+
+  if (key === 'f12' || code === 'f12') return true;
+  if (ctrlOrMeta && shift && !alt && (key === 'i' || code === 'keyi' || key === 'j' || code === 'keyj')) return true;
+  if (ctrlOrMeta && alt && !shift && (key === 'i' || code === 'keyi' || key === 'j' || code === 'keyj')) return true;
+  return false;
+}
+
+function toggleWindowDevTools(win) {
+  if (!win || win.isDestroyed() || !win.webContents) return false;
+  try {
+    if (win.webContents.isDevToolsOpened()) {
+      win.webContents.closeDevTools();
+    } else {
+      win.webContents.openDevTools();
+    }
+    return true;
+  } catch (e) {
+    try {
+      win.webContents.toggleDevTools();
+      return true;
+    } catch (e2) {}
+  }
+  return false;
+}
+
+function handleAdminDevToolsBeforeInput(win, event, input) {
+  if (!win || win.isDestroyed()) return;
+  const isToggleShortcut = !input?.isAutoRepeat && isAdminDevToolsToggleShortcut(input);
+  if (!isAdminDevToolsAllowed) {
+    if (isToggleShortcut) {
+      event.preventDefault();
+      try {
+        win.webContents.send('admin-devtools-shortcut-requested');
+      } catch (e) {}
+      return;
+    }
+    if (isBlockedBrowserOrDevToolsShortcut(input)) {
+      event.preventDefault();
+    }
+    return;
+  }
+  if (isToggleShortcut) {
+    toggleWindowDevTools(win);
+    event.preventDefault();
+  }
 }
 
 function isBlockedBrowserOrDevToolsShortcut(input) {
@@ -166,8 +267,8 @@ function isBlockedBrowserOrDevToolsShortcut(input) {
   // Mantém Ctrl+Shift+M livre para o papel Mestre (GM)
   if (ctrlOrMeta && shift && (key === 'm' || code === 'keym')) return false;
 
-  if (ctrlOrMeta && shift && ['i', 'j', 'c', 'k', 'e', 's', 'p', 'del'].includes(key)) return true;
-  if (ctrlOrMeta && alt && ['i', 'j', 'c', 'k', 'u'].includes(key)) return true;
+  if (ctrlOrMeta && shift && (['i', 'j', 'c', 'k', 'e', 's', 'p', 'del'].includes(key) || ['keyi', 'keyj', 'keyc', 'keyk', 'keye', 'keys', 'keyp'].includes(code))) return true;
+  if (ctrlOrMeta && alt && (['i', 'j', 'c', 'k', 'u'].includes(key) || ['keyi', 'keyj', 'keyc', 'keyk', 'keyu'].includes(code))) return true;
   if (ctrlOrMeta && !shift && !alt && ['u', 's', 'p', 'h', 'j', 'd', 'o'].includes(key)) return true;
 
   return false;
@@ -432,8 +533,8 @@ function createWindow() {
         }
         if (chosen) {
           const result = { video: chosen };
-          if (request.audioRequested) {
-            // Áudio do sistema (loopback) também para janelas: o Windows não isola o som por aplicativo
+          if (request.audioRequested && process.platform !== 'win32') {
+            // No Windows o áudio de tela é capturado via app-audio-start (excluindo o próprio Sussurro)
             result.audio = 'loopback';
           }
           done(result);
@@ -476,18 +577,9 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  // Atalho F12 ou Ctrl+Shift+I liberado apenas para administradores verificados; demais atalhos de DevTools/navegador são bloqueados
+  // Atalhos de Console/DevTools (F12, Ctrl+Shift+I, Ctrl+Shift+J, Cmd/Ctrl+Alt+I/J) liberados apenas para administradores verificados
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (!isAdminDevToolsAllowed) {
-      if (isBlockedBrowserOrDevToolsShortcut(input)) {
-        event.preventDefault();
-      }
-      return;
-    }
-    if (input.type === 'keyDown' && (input.key === 'F12' || ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i'))) {
-      mainWindow.webContents.toggleDevTools();
-      event.preventDefault();
-    }
+    handleAdminDevToolsBeforeInput(mainWindow, event, input);
   });
 
   mainWindow.webContents.on('devtools-opened', () => {
@@ -658,16 +750,7 @@ function createOrFocusAdminWindow({ initialTab = 'users' } = {}) {
   });
 
   adminWindow.webContents.on('before-input-event', (event, input) => {
-    if (!isAdminDevToolsAllowed) {
-      if (isBlockedBrowserOrDevToolsShortcut(input)) {
-        event.preventDefault();
-      }
-      return;
-    }
-    if (input.type === 'keyDown' && (input.key === 'F12' || ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i'))) {
-      adminWindow.webContents.toggleDevTools();
-      event.preventDefault();
-    }
+    handleAdminDevToolsBeforeInput(adminWindow, event, input);
   });
 
   adminWindow.webContents.on('devtools-opened', () => {
@@ -2243,11 +2326,17 @@ ipcMain.handle('get-always-on-top', () => {
   return { pinned: !!(isCallAlwaysOnTop && mainWindow && !mainWindow.isDestroyed() && mainWindow.isAlwaysOnTop()) };
 });
 
-ipcMain.handle('sync-admin-devtools-access', async (_event, payload = {}) => {
-  const reqSeq = ++adminAccessSyncSeq;
+ipcMain.handle('sync-admin-devtools-access', async (event, payload = {}) => {
   const idToken = payload && typeof payload.idToken === 'string' ? payload.idToken : '';
   const uid = payload && typeof payload.uid === 'string' ? payload.uid.trim() : '';
+  const isFromAdminWindow = !!(adminWindow && !adminWindow.isDestroyed() && event.sender === adminWindow.webContents);
+
   if (!idToken || !uid) {
+    // Janela separada do Admin em boot antes do Firebase Auth restaurar sessão nunca deve revogar acesso nem invalidar verificação em curso
+    if (isFromAdminWindow) {
+      return { allowed: isAdminDevToolsAllowed };
+    }
+    ++adminAccessSyncSeq;
     isAdminDevToolsAllowed = false;
     enforceDevToolsPolicyOnWindow(mainWindow);
     if (adminWindow && !adminWindow.isDestroyed()) {
@@ -2255,19 +2344,45 @@ ipcMain.handle('sync-admin-devtools-access', async (_event, payload = {}) => {
     }
     return { allowed: false };
   }
-  const verified = await verifyFirebaseAdminToken(idToken, payload.dbUrl);
+  const reqSeq = ++adminAccessSyncSeq;
+  const verifyRes = await verifyFirebaseAdminToken(idToken, uid, payload.dbUrl);
   if (reqSeq !== adminAccessSyncSeq) {
     return { allowed: isAdminDevToolsAllowed };
   }
-  isAdminDevToolsAllowed = !!verified;
+  isAdminDevToolsAllowed = !!verifyRes.allowed;
   enforceDevToolsPolicyOnWindow(mainWindow);
   if (adminWindow && !adminWindow.isDestroyed()) {
     enforceDevToolsPolicyOnWindow(adminWindow);
-    if (!isAdminDevToolsAllowed) {
+    if (!isAdminDevToolsAllowed && verifyRes.revoked) {
       try { adminWindow.close(); } catch (e) {}
     }
   }
   return { allowed: isAdminDevToolsAllowed };
+});
+
+ipcMain.handle('toggle-admin-devtools', async (event, payload = {}) => {
+  const targetWin = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  if (!isAdminDevToolsAllowed) {
+    const idToken = payload && typeof payload.idToken === 'string' ? payload.idToken : '';
+    const uid = payload && typeof payload.uid === 'string' ? payload.uid.trim() : '';
+    if (!idToken || !uid) {
+      return { allowed: false, toggled: false };
+    }
+    const reqSeq = ++adminAccessSyncSeq;
+    const verifyRes = await verifyFirebaseAdminToken(idToken, uid, payload.dbUrl);
+    if (reqSeq === adminAccessSyncSeq) {
+      isAdminDevToolsAllowed = !!verifyRes.allowed;
+      enforceDevToolsPolicyOnWindow(mainWindow);
+      if (adminWindow && !adminWindow.isDestroyed()) {
+        enforceDevToolsPolicyOnWindow(adminWindow);
+      }
+    }
+  }
+  if (!isAdminDevToolsAllowed) {
+    return { allowed: false, toggled: false };
+  }
+  const toggled = toggleWindowDevTools(targetWin);
+  return { allowed: true, toggled };
 });
 
 ipcMain.on('open-external', (event, url) => {
@@ -2396,15 +2511,69 @@ let currentSelectedSourceId = null;
 // o renderer cai automaticamente para o áudio do sistema inteiro.
 // ============================================================================
 let appAudioCapture = null;
+let appAudioStartSeq = 0;
+let cachedLoopbackModule = null;
+
+function loadLoopbackCaptureModule() {
+  if (cachedLoopbackModule) return cachedLoopbackModule;
+  try {
+    const mod = require('loopback-capture');
+    const Cap = (mod && mod.default && mod.default.LoopbackCapture) || mod?.LoopbackCapture;
+    if (Cap) {
+      cachedLoopbackModule = mod;
+      return cachedLoopbackModule;
+    }
+  } catch (err) {
+    console.warn('[AppAudio] require("loopback-capture") falhou, tentando carregar binário nativo direto:', err.message);
+  }
+
+  // Fallback direto ao binário nativo desempacotado caso "bindings" não resolva no app.asar
+  const relPrebuild = path.join('node_modules', 'loopback-capture', 'prebuilds', `${process.platform}-${process.arch}`, 'loopback_capture_addon.node');
+  const candidates = [
+    path.join(__dirname, relPrebuild),
+    path.join(__dirname.replace(/app\.asar([\\/]?)/i, 'app.asar.unpacked$1'), relPrebuild),
+    process.resourcesPath ? path.join(process.resourcesPath, 'app.asar.unpacked', relPrebuild) : '',
+    process.resourcesPath ? path.join(process.resourcesPath, relPrebuild) : ''
+  ].filter(Boolean);
+
+  for (const addonPath of candidates) {
+    try {
+      if (fs.existsSync(addonPath)) {
+        const nativeAddon = require(addonPath);
+        const Cap = (nativeAddon && nativeAddon.default && nativeAddon.default.LoopbackCapture) || nativeAddon?.LoopbackCapture;
+        if (Cap) {
+          cachedLoopbackModule = nativeAddon;
+          return cachedLoopbackModule;
+        }
+      }
+    } catch (directErr) {
+      console.warn('[AppAudio] Falha ao carregar binário nativo em', addonPath, directErr.message);
+    }
+  }
+  return null;
+}
+
+function getOwnElectronPids() {
+  const pids = new Set([process.pid]);
+  try {
+    if (typeof app.getAppMetrics === 'function') {
+      for (const m of app.getAppMetrics()) {
+        if (m && typeof m.pid === 'number' && m.pid > 0) {
+          pids.add(m.pid);
+        }
+      }
+    }
+  } catch (e) {}
+  return pids;
+}
 
 function getWindowPidFromSourceId(sourceId) {
   return new Promise((resolve) => {
     const match = /^window:(\d+):/.exec(String(sourceId || ''));
     if (!match || process.platform !== 'win32') return resolve(null);
     const hwnd = match[1];
-    const { execFile } = require('child_process');
     const script = `(Get-Process | Where-Object { [int64]$_.MainWindowHandle -eq ${hwnd} } | Select-Object -First 1).Id`;
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 1200, windowsHide: true }, (err, stdout) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 2200, windowsHide: true }, (err, stdout) => {
       const pid = parseInt(String(stdout || '').trim(), 10);
       resolve(!err && pid > 0 ? pid : null);
     });
@@ -2412,6 +2581,7 @@ function getWindowPidFromSourceId(sourceId) {
 }
 
 function stopAppAudioCapture() {
+  appAudioStartSeq++;
   if (appAudioCapture) {
     try { appAudioCapture.stop(); } catch (e) {}
     appAudioCapture = null;
@@ -2420,22 +2590,32 @@ function stopAppAudioCapture() {
 
 ipcMain.handle('app-audio-start', async (event, sourceId) => {
   stopAppAudioCapture();
+  const startSeq = appAudioStartSeq;
   if (process.platform !== 'win32') return { ok: false, reason: 'platform' };
-  let loopback;
-  try {
-    loopback = require('loopback-capture');
-  } catch (err) {
-    console.warn('[AppAudio] loopback-capture não carregou:', err.message);
+
+  const loopback = loadLoopbackCaptureModule();
+  if (!loopback) {
+    console.warn('[AppAudio] loopback-capture indisponível no ambiente atual.');
     return { ok: false, reason: 'module' };
   }
 
   const Cap = (loopback.default && loopback.default.LoopbackCapture) || loopback.LoopbackCapture;
+  if (typeof Cap !== 'function') {
+    return { ok: false, reason: 'module' };
+  }
+
   const target = event.sender;
   const isWindowSource = String(sourceId || '').startsWith('window:');
   const windowPid = isWindowSource ? await getWindowPidFromSourceId(sourceId) : null;
 
-  // 1. Janela específica encontrada (que não seja o próprio Sussurro): captura SOMENTE o áudio dela
-  if (windowPid && windowPid !== process.pid) {
+  if (startSeq !== appAudioStartSeq || (target && target.isDestroyed())) {
+    return { ok: false, reason: 'cancelled' };
+  }
+
+  const ownPids = getOwnElectronPids();
+
+  // 1. Janela específica encontrada (que não seja nenhum processo do próprio Sussurro): captura SOMENTE o áudio dela
+  if (windowPid && !ownPids.has(windowPid)) {
     try {
       appAudioCapture = new Cap();
       appAudioCapture.start(windowPid, true, (chunk) => {
@@ -2445,11 +2625,14 @@ ipcMain.handle('app-audio-start', async (event, sourceId) => {
       return { ok: true, pid: windowPid, mode: 'include-app' };
     } catch (err) {
       console.warn('[AppAudio] Falha ao capturar processo da janela, tentando excluir só o Sussurro:', err);
-      stopAppAudioCapture();
+      if (appAudioCapture) {
+        try { appAudioCapture.stop(); } catch (e) {}
+        appAudioCapture = null;
+      }
     }
   }
 
-  // 2. Tela inteira ou janela sem PID isolado: captura todo o áudio do Windows EXCLUINDO o Sussurro
+  // 2. Tela inteira ou janela sem PID isolado: captura todo o áudio do Windows EXCLUINDO a árvore de processos do Sussurro
   try {
     appAudioCapture = new Cap();
     appAudioCapture.start(process.pid, false, (chunk) => {

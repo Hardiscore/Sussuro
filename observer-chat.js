@@ -114,9 +114,6 @@ export class ObserverChat {
       input.value = '';
     });
 
-    // Lista de jogadores para sussurrar: atualiza quando alguém entra ou sai
-    this.whisperTimer = setInterval(() => this.refreshWhisperOptions(), 2000);
-
     // Bolinha no botão do chat quando chega mensagem dos observadores
     const chatBtn = document.getElementById('chat-toggle-btn');
     if (chatBtn) {
@@ -124,7 +121,12 @@ export class ObserverChat {
       dot.id = 'observer-chat-dot';
       dot.className = 'hidden';
       chatBtn.appendChild(dot);
-      chatBtn.addEventListener('click', () => { if (this.isVisible()) this.clearUnread(); });
+      chatBtn.addEventListener('click', () => {
+        if (this.isVisible()) {
+          this.clearUnread();
+          this.refreshWhisperOptions();
+        }
+      });
     }
   }
 
@@ -141,6 +143,7 @@ export class ObserverChat {
     });
     if (obs) {
       this.clearUnread();
+      this.refreshWhisperOptions();
       document.getElementById('observer-chat-input')?.focus();
       const l = this.list;
       if (l) l.scrollTop = l.scrollHeight;
@@ -229,6 +232,11 @@ export class ObserverChat {
     this.roomId = roomId;
     this.attachedAt = Date.now();
     this.seen.clear();
+    if (!this.whisperTimer && document.documentElement.classList.contains('observer-mode')) {
+      this.whisperTimer = setInterval(() => {
+        if (this.isVisible()) this.refreshWhisperOptions();
+      }, 2000);
+    }
     this.unsub = onChildAdded(queryLast(ref(db, `rooms/${roomId}/observerChat`), 80), (snap) => {
       const e = snap.val();
       if (!e || this.seen.has(snap.key) || typeof e.text !== 'string') return;
@@ -240,6 +248,10 @@ export class ObserverChat {
   }
 
   detach() {
+    if (this.whisperTimer) {
+      clearInterval(this.whisperTimer);
+      this.whisperTimer = null;
+    }
     if (typeof this.unsub === 'function') { try { this.unsub(); } catch (e) {} }
     this.unsub = null;
     this.db = null;

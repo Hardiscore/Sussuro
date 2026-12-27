@@ -1,7 +1,7 @@
 {
   "name": "sussurro-rpg",
   "private": true,
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "Sussurro - Aplicativo de chamadas de voz e vídeo em grupo",
   "author": "Hardiscore",
   "repository": {
@@ -88,6 +88,8 @@
       "node_modules/loopback-capture/**/*",
       "!node_modules/loopback-capture/prebuilds/linux-*/**",
       "!node_modules/loopback-capture/src/**",
+      "node_modules/bindings/**/*",
+      "node_modules/file-uri-to-path/**/*",
       "node_modules/@shiguredo/**/*",
       "!public/assets/aistudio/**"
     ],

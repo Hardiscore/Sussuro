@@ -112,6 +112,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setMinimizeToTray: (enabled) => ipcRenderer.send('set-minimize-to-tray', enabled),
   setOpenAtLogin: (enabled) => ipcRenderer.invoke('set-open-at-login', enabled),
   getCustomAssets: () => ipcRenderer.invoke('get-custom-assets'),
-  syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload)
+  syncAdminDevToolsAccess: (payload) => ipcRenderer.invoke('sync-admin-devtools-access', payload),
+  toggleAdminDevTools: (payload) => ipcRenderer.invoke('toggle-admin-devtools', payload),
+  onAdminDevToolsShortcutRequested: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('admin-devtools-shortcut-requested', handler);
+    return () => ipcRenderer.removeListener('admin-devtools-shortcut-requested', handler);
+  }
 });
 

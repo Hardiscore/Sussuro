@@ -338,7 +338,11 @@ export class LobbyChat {
     };
     window.addEventListener('focus', reset);
     document.addEventListener('visibilitychange', reset);
-    setInterval(reset, 2000); // cobre a volta da tela de chamada para o lobby
+    const callScreen = document.getElementById('call-screen');
+    if (callScreen && typeof MutationObserver === 'function') {
+      const obs = new MutationObserver(reset);
+      obs.observe(callScreen, { attributes: true, attributeFilter: ['class'] });
+    }
   }
 
   makeBadgeImage(count) {
@@ -369,10 +373,11 @@ export class LobbyChat {
   }
 
   playSound() {
+    if (!this.notifySound) return;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
-      if (!this.audioCtx) this.audioCtx = new Ctx();
+      if (!this.audioCtx || this.audioCtx.state === 'closed') this.audioCtx = new Ctx();
       const ctx = this.audioCtx;
       if (ctx.state === 'suspended') ctx.resume().catch(() => {});
       const now = ctx.currentTime;
@@ -388,6 +393,13 @@ export class LobbyChat {
         o.start(now + delay);
         o.stop(now + delay + 0.4);
       });
+      if (this._soundSuspendTimer) clearTimeout(this._soundSuspendTimer);
+      this._soundSuspendTimer = setTimeout(() => {
+        this._soundSuspendTimer = null;
+        if (this.audioCtx && this.audioCtx.state === 'running') {
+          this.audioCtx.suspend().catch(() => {});
+        }
+      }, 2500);
     } catch (e) {}
   }
 
