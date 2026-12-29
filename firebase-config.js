@@ -524,6 +524,8 @@ export async function getFirebaseAuthModule() {
   }
 }
 
+let authInitInFlight = null;
+
 export async function getInitializedFirebaseAuth() {
   const initRes = await initFirebase();
   const authMod = await getFirebaseAuthModule();
@@ -531,11 +533,32 @@ export async function getInitializedFirebaseAuth() {
     return { auth: null, authMod: null, dbUrl: getActiveDbUrl(), configured: false };
   }
   if (!currentAuthInstance) {
-    currentAuthInstance = authMod.getAuth(currentApp);
-    currentAuthInstance.languageCode = 'pt-BR';
-    if (typeof authMod.setPersistence === 'function' && authMod.browserLocalPersistence) {
-      authMod.setPersistence(currentAuthInstance, authMod.browserLocalPersistence).catch(() => {});
+    if (!authInitInFlight) {
+      authInitInFlight = (async () => {
+        if (typeof authMod.initializeAuth === 'function' && authMod.browserLocalPersistence) {
+          const persistenceList = [
+            authMod.browserLocalPersistence,
+            authMod.indexedDBLocalPersistence
+          ].filter(Boolean);
+          const initDeps = { persistence: persistenceList };
+          if (authMod.browserPopupRedirectResolver) {
+            initDeps.popupRedirectResolver = authMod.browserPopupRedirectResolver;
+          }
+          try {
+            currentAuthInstance = authMod.initializeAuth(currentApp, initDeps);
+          } catch (initErr) {
+            currentAuthInstance = authMod.getAuth(currentApp);
+          }
+        } else {
+          currentAuthInstance = authMod.getAuth(currentApp);
+        }
+        currentAuthInstance.languageCode = 'pt-BR';
+        return currentAuthInstance;
+      })().finally(() => {
+        authInitInFlight = null;
+      });
     }
+    await authInitInFlight;
   }
   return {
     auth: currentAuthInstance,
@@ -1586,24 +1609,37 @@ export async function dismissRoomInvite(user, inviteId) {
 // ADMINISTRAÇÃO, TELEMETRIA (ÚLTIMOS 20 LOGS), MODERAÇÃO DE CONTAS E SALAS
 // ============================================================================
 export async function checkUserAdminStatus(user) {
-  if (!user || !user.uid) return { isAdmin: false, source: null };
+  if (!user || !user.uid) return { isAdmin: false, source: null, indeterminate: false };
   try {
     if (typeof user.getIdTokenResult === 'function') {
       const tokenRes = await user.getIdTokenResult().catch(() => null);
       if (tokenRes?.claims?.admin === true) {
-        return { isAdmin: true, source: 'claim' };
+        return { isAdmin: true, source: 'claim', indeterminate: false };
       }
     }
-    const idToken = await user.getIdToken();
-    const res = await rtdbFetchJson(`admins/${encodeURIComponent(user.uid)}.json`, {}, idToken);
+    let idToken = await user.getIdToken();
+    let res = await rtdbFetchJson(`admins/${encodeURIComponent(user.uid)}.json`, {}, idToken);
+    if (res.status === 401) {
+      const refreshedToken = await user.getIdToken(true).catch(() => null);
+      if (refreshedToken) {
+        idToken = refreshedToken;
+        res = await rtdbFetchJson(`admins/${encodeURIComponent(user.uid)}.json`, {}, idToken);
+      }
+    }
     if (res.ok) {
       const val = await res.json().catch(() => null);
       if (val === true || (val && typeof val === 'object' && val.active !== false && val.role !== 'revoked')) {
-        return { isAdmin: true, source: 'rtdb' };
+        return { isAdmin: true, source: 'rtdb', indeterminate: false };
       }
+      return { isAdmin: false, source: null, indeterminate: false };
     }
-  } catch (e) {}
-  return { isAdmin: false, source: null };
+    if (res.status === 403) {
+      return { isAdmin: false, source: null, indeterminate: false };
+    }
+    return { isAdmin: false, source: null, indeterminate: true };
+  } catch (e) {
+    return { isAdmin: false, source: null, indeterminate: true };
+  }
 }
 
 export async function checkUserModerationBan(user) {

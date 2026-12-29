@@ -7,7 +7,7 @@
 
 import { RoomChat } from './chat.js';
 import { ObserverChat } from './observer-chat.js';
-import { TavernWebRTC, getSavedIceServers, saveIceServers, DEFAULT_ICE_SERVERS, createRnnoiseAudioNode } from './webrtc.js';
+import { TavernWebRTC, getSavedIceServers, saveIceServers, DEFAULT_ICE_SERVERS } from './webrtc.js';
 import {
   getStoredFirebaseConfig,
   saveFirebaseConfig,
@@ -155,7 +155,6 @@ const STORAGE_KEYS = {
   MIC_MODE: 'tavern_mic_mode',
   MIC_HOTKEY: 'tavern_mic_hotkey',
   NOISE_SUPPRESSION_MODE: 'tavern_noise_suppression_mode',
-  NOISE_SUPPRESSION_AGGRESSIVENESS: 'tavern_noise_suppression_aggressiveness',
   NOISE_GATE_THRESHOLD: 'tavern_noise_gate_threshold',
   MIC_GAIN: 'tavern_mic_gain',
   LAYOUT_MODE: 'tavern_layout_mode',
@@ -167,6 +166,7 @@ const STORAGE_KEYS = {
   CLIENT_OWNER_ID: 'tavern_client_owner_id',
   // Filtros, Cenários e Avatar Reativo (PNGTuber)
   CUSTOM_AVATAR: 'tavern_custom_avatar',
+  AVATAR_PRESET: 'tavern_avatar_preset',
   PNGTUBER_BOUNCE: 'tavern_pngtuber_bounce',
   PNGTUBER_GLOW: 'tavern_pngtuber_glow',
   BG_PRESET: 'tavern_bg_preset',
@@ -273,6 +273,7 @@ export const RPGAssetVault = {
 
 export const customBackgroundsMap = new Map();
 export const customAccessoriesMap = new Map();
+export const customAvatarsMap = new Map();
 
 // Configuração de paginação do Lobby
 export const ROOMS_PER_PAGE = 2; // Exatamente no máximo 2 salas visíveis por vez no lobby
@@ -439,8 +440,7 @@ const StorageService = {
       mirrorVideo: this.get(STORAGE_KEYS.MIRROR_VIDEO, 'true') !== 'false',
       micMode: this.get(STORAGE_KEYS.MIC_MODE, 'toggle'),
       micHotkey: this.get(STORAGE_KEYS.MIC_HOTKEY, '='),
-      noiseSuppressionMode: this.get(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, 'rnnoise'),
-      noiseSuppressionAggressiveness: Math.max(10, Math.min(100, parseInt(this.get(STORAGE_KEYS.NOISE_SUPPRESSION_AGGRESSIVENESS, '40'), 10) || 40)),
+      noiseSuppressionMode: normalizeNoiseSuppressionMode(this.get(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, 'native')),
       noiseGateThreshold: parseInt(this.get(STORAGE_KEYS.NOISE_GATE_THRESHOLD, '14'), 10) || 14,
       micGain: Math.max(50, Math.min(300, parseInt(this.get(STORAGE_KEYS.MIC_GAIN, '160'), 10) || 160)),
       layoutMode: this.get(STORAGE_KEYS.LAYOUT_MODE, 'movel'),
@@ -449,6 +449,7 @@ const StorageService = {
       soundFeedback: this.get(STORAGE_KEYS.SOUND_FEEDBACK, 'true') !== 'false',
       // Preferências de Filtros e Avatar
       customAvatar: this.get(STORAGE_KEYS.CUSTOM_AVATAR, null),
+      avatarPreset: this.get(STORAGE_KEYS.AVATAR_PRESET, null),
       pngtuberBounce: this.get(STORAGE_KEYS.PNGTUBER_BOUNCE, 'true') !== 'false',
       pngtuberGlow: this.get(STORAGE_KEYS.PNGTUBER_GLOW, 'true') !== 'false',
       bgPreset: this.get(STORAGE_KEYS.BG_PRESET, 'none'),
@@ -513,11 +514,7 @@ const StorageService = {
   },
 
   saveNoiseSuppressionMode(mode) {
-    return this.set(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, mode);
-  },
-
-  saveNoiseSuppressionAggressiveness(val) {
-    return this.set(STORAGE_KEYS.NOISE_SUPPRESSION_AGGRESSIVENESS, val);
+    return this.set(STORAGE_KEYS.NOISE_SUPPRESSION_MODE, normalizeNoiseSuppressionMode(mode));
   },
 
   saveSoundFeedback(enabled) {
@@ -765,7 +762,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '2.1.3';
+export const APP_VERSION = '2.1.4';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -878,7 +875,6 @@ const state = {
   isRecordingHotkey: false,
   // Supressão de Ruído & Noise Gate & Ganho
   noiseSuppressionMode: savedPrefs.noiseSuppressionMode,
-  noiseSuppressionAggressiveness: savedPrefs.noiseSuppressionAggressiveness,
   noiseGateThreshold: savedPrefs.noiseGateThreshold,
   micGain: savedPrefs.micGain,
   // Layouts de tela
@@ -905,6 +901,7 @@ const state = {
   diceBlockedForAll: false,
   // Filtros, Cenários de RPG & Avatar Reativo (PNGTuber)
   customAvatar: savedPrefs.customAvatar,
+  avatarPreset: savedPrefs.avatarPreset,
   pngtuberBounce: savedPrefs.pngtuberBounce,
   pngtuberGlow: savedPrefs.pngtuberGlow,
   bgPreset: savedPrefs.bgPreset,
@@ -939,6 +936,7 @@ const state = {
   incomingCallInvites: [],
   activeDmFriendUid: null,
   friendsPanelOpen: false,
+  inCallHomeOpen: false,
   activeFriendRooms: [],
   // Administração, Telemetria e Moderação de Salas
   isAdmin: false,
@@ -2178,13 +2176,23 @@ function setupAuthLifecycle() {
       state.accountHandle = null;
       state.usernameLocked = false;
 
+      const prevUid = state.authUser?.uid;
+      const prevWasAdmin = !!state.isAdmin;
+      const prevAdminSource = state.adminSource || null;
       const [remoteRes, adminRes] = await Promise.all([
         loadUserAccountDataFromRtdb(user).catch(() => ({ ok: false, data: null })),
-        checkUserAdminStatus(user).catch(() => ({ isAdmin: false, source: null }))
+        checkUserAdminStatus(user).catch(() => ({ isAdmin: false, source: null, indeterminate: true }))
       ]);
-      state.isAdmin = !!adminRes?.isAdmin;
-      state.adminSource = adminRes?.source || null;
-      syncAdminDevToolsAccessWithDesktop(state.isAdmin ? user : null).catch(() => {});
+      if (adminRes?.indeterminate && prevWasAdmin && prevUid === user.uid) {
+        state.isAdmin = true;
+        state.adminSource = prevAdminSource;
+      } else {
+        state.isAdmin = !!adminRes?.isAdmin;
+        state.adminSource = adminRes?.source || null;
+      }
+      if (!adminRes?.indeterminate || !state.isAdmin) {
+        syncAdminDevToolsAccessWithDesktop(state.isAdmin ? user : null).catch(() => {});
+      }
 
       const remoteData = remoteRes?.ok ? remoteRes.data : null;
       if (remoteRes && remoteRes.ok) {
@@ -2235,7 +2243,9 @@ function setupAuthLifecycle() {
         }
       } else if (profile && profile.uid && isRemoteHttpUrl(state.customAvatar)) {
         state.customAvatar = null;
+        state.avatarPreset = null;
         try { safeStorage.removeItem(STORAGE_KEYS.CUSTOM_AVATAR); } catch (e) {}
+        try { safeStorage.removeItem(STORAGE_KEYS.AVATAR_PRESET); } catch (e) {}
         if (state.webrtc) {
           state.webrtc.userInfo.customAvatar = null;
           state.webrtc.broadcastAvatarViaDataChannel?.();
@@ -2351,9 +2361,42 @@ function showLoginScreen() {
   window.__syncDesktopWindowLayout?.();
 }
 
+function syncUserHomeProfileAvatar() {
+  const avatarEl = document.getElementById('user-home-avatar-badge');
+  const avatarLetterEl = document.getElementById('user-home-avatar-letter');
+  const avatarImgEl = document.getElementById('user-home-avatar-img');
+  const displayName = (state.userName || 'Aventureiro').trim() || 'Aventureiro';
+
+  if (avatarLetterEl) {
+    avatarLetterEl.textContent = displayName[0].toUpperCase();
+  } else if (avatarEl && !avatarImgEl) {
+    avatarEl.textContent = displayName[0].toUpperCase();
+  }
+  document.querySelectorAll('#avatar-presets-grid .avatar-preset-thumb.is-letter').forEach((el) => {
+    el.textContent = displayName[0].toUpperCase();
+  });
+
+  if (avatarEl && avatarImgEl) {
+    const customImg = state.customAvatar;
+    if (customImg) {
+      avatarEl.classList.add('has-custom-img');
+      applyAvatarImgWithRetry(avatarImgEl, customImg, {
+        onTempFallback: () => {
+          avatarEl.classList.remove('has-custom-img');
+        },
+        onRestored: () => {
+          avatarEl.classList.add('has-custom-img');
+        }
+      });
+    } else {
+      avatarEl.classList.remove('has-custom-img');
+      applyAvatarImgWithRetry(avatarImgEl, '');
+    }
+  }
+}
+
 function syncUserHomeProfileHeader() {
   const nameEl = document.getElementById('user-home-display-name');
-  const avatarEl = document.getElementById('user-home-avatar-badge');
   const roleLabelEl = document.getElementById('user-home-role-label');
   const handleBadgeEl = document.getElementById('user-home-handle-badge');
   const accountBadgeEl = document.getElementById('user-home-account-badge');
@@ -2369,7 +2412,7 @@ function syncUserHomeProfileHeader() {
 
   const displayName = (state.userName || 'Aventureiro').trim() || 'Aventureiro';
   if (nameEl) nameEl.textContent = displayName;
-  if (avatarEl) avatarEl.textContent = displayName[0].toUpperCase();
+  syncUserHomeProfileAvatar();
   if (nameInput && document.activeElement !== nameInput) nameInput.value = displayName;
 
   if (roleLabelEl) {
@@ -2433,15 +2476,24 @@ function syncUserHomeProfileHeader() {
 }
 
 function showUserHomeScreen() {
-  if (!state.isInCall) stopLobbyPreview();
-  document.getElementById('call-screen')?.classList.add('hidden');
+  if (!state.isInCall) {
+    stopLobbyPreview();
+    state.inCallHomeOpen = false;
+    document.documentElement.classList.remove('in-call-home-open');
+    document.getElementById('call-screen')?.classList.add('hidden');
+    document.getElementById('call-screen')?.classList.remove('is-minimized-for-home');
+  }
   document.getElementById('lobby-screen')?.classList.add('hidden');
   const userHome = document.getElementById('user-home-screen');
   if (userHome) {
+    if (!state.isInCall) {
+      userHome.classList.remove('in-call-home-overlay', 'in-call-home-minimized');
+    }
     userHome.classList.remove('hidden');
     userHome.scrollTop = 0;
   }
   syncUserHomeProfileHeader();
+  syncInCallActiveBanner();
   renderUserSavedRooms();
   renderFriendRooms();
   if (StorageService.hasActiveAccount()) {
@@ -2868,12 +2920,21 @@ function setupLobbyInputs() {
   }
 
   // Controles da Página do Usuário
+  const btnUserAvatar = document.getElementById('user-home-avatar-badge');
+  if (btnUserAvatar) {
+    btnUserAvatar.addEventListener('click', () => openSettingsModal('tab-filters', { focusSection: 'avatar' }));
+  }
+
   const btnUserSettings = document.getElementById('btn-user-home-settings');
   if (btnUserSettings) {
     btnUserSettings.addEventListener('click', () => openSettingsModal('tab-devices'));
   }
 
   async function performAccountLogout() {
+    if (state.isInCall) {
+      leaveCall({ toLobby: false });
+    }
+    state.inCallHomeOpen = false;
     state.isGuestSession = false;
     lastAccountRoomsSyncAt = 0;
     setFriendsPanelOpen(false);
@@ -4088,14 +4149,24 @@ function setFriendsPanelOpen(open) {
   window.__syncDesktopWindowLayout?.();
 }
 
-function updateFriendsUnreadBadge() {
-  const badge = document.getElementById('friends-unread-badge');
-  if (!badge) return;
-  const total = (state.incomingRequests?.length || 0)
+function getTotalFriendsUnreadCount() {
+  return (state.incomingRequests?.length || 0)
     + Object.keys(state.dmAlerts || {}).length
     + (state.incomingCallInvites?.length || 0);
-  badge.textContent = total > 99 ? '99+' : String(total);
-  badge.classList.toggle('hidden', total <= 0);
+}
+
+function updateFriendsUnreadBadge() {
+  const total = getTotalFriendsUnreadCount();
+  const label = total > 99 ? '99+' : String(total);
+  ['friends-unread-badge', 'call-home-unread-badge', 'mobile-home-unread-badge'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = label;
+    el.classList.toggle('hidden', total <= 0);
+  });
+  if (typeof syncMobileChatBadge === 'function') {
+    syncMobileChatBadge();
+  }
 }
 
 function getFriendPresenceUi(friend) {
@@ -4700,56 +4771,19 @@ let lobbyStream = null;
 let lobbyAudioCtx = null;
 let lobbyAudioSource = null;
 let lobbyHighpassFilter = null;
-let lobbyRnnoiseProcessor = null;
 let lobbyAudioGain = null;
 let lobbyAudioAnalyser = null;
 let lobbyAudioInterval = null;
-let lobbyRnnoiseAttachToken = 0;
+
+function normalizeNoiseSuppressionMode(mode) {
+  if (mode === 'noisegate' || mode === 'none' || mode === 'native') return mode;
+  return 'native';
+}
 
 function getLobbyEffectiveHighpassFreq() {
   if (state.noiseSuppressionMode === 'none') return 10;
-  if (state.noiseSuppressionMode === 'noisegate') return 80;
-  const a = (state.noiseSuppressionAggressiveness || 40) / 100;
-  return Math.round(70 + a * 90);
-}
-
-function rewireLobbyAudioGraph() {
-  if (!lobbyHighpassFilter || !lobbyAudioGain) return;
-  try { lobbyHighpassFilter.disconnect(); } catch (e) {}
-  if (lobbyRnnoiseProcessor?.node) {
-    try { lobbyRnnoiseProcessor.node.disconnect(); } catch (e) {}
-  }
-  if (state.noiseSuppressionMode === 'rnnoise' && lobbyRnnoiseProcessor?.node) {
-    lobbyHighpassFilter.connect(lobbyRnnoiseProcessor.node);
-    lobbyRnnoiseProcessor.node.connect(lobbyAudioGain);
-  } else {
-    lobbyHighpassFilter.connect(lobbyAudioGain);
-  }
-}
-
-async function attachLobbyRnnoiseIfNeeded() {
-  const ctx = lobbyAudioCtx;
-  if (!ctx || state.noiseSuppressionMode !== 'rnnoise' || state.isInCall) return;
-  if (lobbyRnnoiseProcessor?.node) {
-    rewireLobbyAudioGraph();
-    return;
-  }
-  const token = ++lobbyRnnoiseAttachToken;
-  try {
-    const proc = await createRnnoiseAudioNode(ctx, () => ({
-      enabled: state.noiseSuppressionMode === 'rnnoise',
-      aggressiveness: state.noiseSuppressionAggressiveness,
-      micGain: state.micGain
-    }));
-    if (token !== lobbyRnnoiseAttachToken || lobbyAudioCtx !== ctx || state.isInCall) {
-      proc.destroy();
-      return;
-    }
-    lobbyRnnoiseProcessor = proc;
-    rewireLobbyAudioGraph();
-  } catch (e) {
-    rewireLobbyAudioGraph();
-  }
+  if (state.noiseSuppressionMode === 'noisegate') return 75;
+  return 65;
 }
 
 function isStandalonePwaEnv() {
@@ -4945,10 +4979,11 @@ async function initLobbyPreview(fromUserGesture = false) {
       } catch (e) {}
     }
 
+    const isNativeNs = state.noiseSuppressionMode === 'native';
     const isGate = state.noiseSuppressionMode === 'noisegate';
     const useEcho = state.noiseSuppressionMode !== 'none';
     const useBrowserAgc = isGate;
-    const useBrowserNs = false;
+    const useBrowserNs = isNativeNs;
     const useSimpleMobileRequest = fromUserGesture && isMobileTouchOrPwa() && isDefaultAlias;
     const audioConstraints = useSimpleMobileRequest
       ? true
@@ -5045,14 +5080,9 @@ async function initLobbyPreview(fromUserGesture = false) {
   // Medidor de áudio do Lobby (e aba Configurações enquanto fora da chamada)
   if (acquiredAudio) {
     try {
-      lobbyRnnoiseAttachToken++;
       if (lobbyAudioInterval) {
         clearInterval(lobbyAudioInterval);
         lobbyAudioInterval = null;
-      }
-      if (lobbyRnnoiseProcessor) {
-        lobbyRnnoiseProcessor.destroy();
-        lobbyRnnoiseProcessor = null;
       }
       if (lobbyAudioCtx) {
         lobbyAudioCtx.close().catch(() => {});
@@ -5083,15 +5113,12 @@ async function initLobbyPreview(fromUserGesture = false) {
         lobbyAudioAnalyser.fftSize = 256;
 
         lobbyAudioSource.connect(lobbyHighpassFilter);
-        rewireLobbyAudioGraph();
+        lobbyHighpassFilter.connect(lobbyAudioGain);
         lobbyAudioGain.connect(lobbyAudioAnalyser);
         const lobbySilentPull = lobbyAudioCtx.createGain();
         lobbySilentPull.gain.setValueAtTime(0, lobbyAudioCtx.currentTime);
         lobbyAudioAnalyser.connect(lobbySilentPull);
         lobbySilentPull.connect(lobbyAudioCtx.destination);
-        if (state.noiseSuppressionMode === 'rnnoise') {
-          attachLobbyRnnoiseIfNeeded();
-        }
 
         const buffer = new Uint8Array(lobbyAudioAnalyser.frequencyBinCount);
         const settingsFillEl = document.getElementById('settings-audio-meter-fill');
@@ -5106,16 +5133,9 @@ async function initLobbyPreview(fromUserGesture = false) {
           if (settingsFillEl && !state.isInCall) settingsFillEl.style.width = pct + '%';
 
           if (!state.isInCall) {
-            let isPassing = avg > 6;
-            if (state.noiseSuppressionMode === 'rnnoise' && lobbyRnnoiseProcessor) {
-              const m = lobbyRnnoiseProcessor.getMetrics();
-              if (Date.now() - m.updatedAt < 400) {
-                isPassing = !!m.gateOpen;
-              }
-            } else if (state.noiseSuppressionMode === 'noisegate') {
+            let isPassing = true;
+            if (state.noiseSuppressionMode === 'noisegate') {
               isPassing = avg >= (4 + state.noiseGateThreshold * 0.6);
-            } else if (state.noiseSuppressionMode === 'none') {
-              isPassing = true;
             }
             updateNoiseGateIndicator(isPassing, Math.round(avg), state.noiseGateThreshold);
           }
@@ -5162,14 +5182,9 @@ function stopLobbyPreview() {
     try { lobbyVideo.pause(); } catch (e) {}
     lobbyVideo.srcObject = null;
   }
-  lobbyRnnoiseAttachToken++;
   if (lobbyAudioInterval) {
     clearInterval(lobbyAudioInterval);
     lobbyAudioInterval = null;
-  }
-  if (lobbyRnnoiseProcessor) {
-    try { lobbyRnnoiseProcessor.destroy(); } catch (e) {}
-    lobbyRnnoiseProcessor = null;
   }
   if (lobbyAudioCtx) {
     try { lobbyAudioCtx.close().catch(() => {}); } catch (e) {}
@@ -5302,8 +5317,94 @@ async function enumerateDevices() {
   }
 }
 
+const QUICK_MIC_MODES = [
+  { id: 'native', label: 'supressor', title: 'supressor (Nativo do Chromium)' },
+  { id: 'noisegate', label: 'noisegate', title: 'noisegate (Portão de Ruído)' },
+  { id: 'none', label: 'mic aberto', title: 'mic aberto (Sem supressão)' }
+];
+
+function renderQuickMicSuppressionGroup(container, mode) {
+  if (!container) return;
+  container.innerHTML = '';
+
+  if (mode !== 'noisegate') {
+    container.style.display = 'none';
+    return;
+  }
+
+  container.style.display = '';
+
+  const supHeader = document.createElement('div');
+  supHeader.className = 'quick-mic-slider-header';
+  const supLabel = document.createElement('span');
+  supLabel.textContent = '🛡️ Noise Gate';
+
+  const supVal = document.createElement('span');
+  supVal.id = 'quick-noise-gate-val';
+  supVal.className = 'quick-mic-slider-val';
+  supVal.textContent = String(state.noiseGateThreshold);
+  supHeader.appendChild(supLabel);
+  supHeader.appendChild(supVal);
+
+  const supSlider = document.createElement('input');
+  supSlider.type = 'range';
+  supSlider.id = 'quick-slider-noise-gate';
+  supSlider.className = 'tile-volume-slider';
+  supSlider.min = '2';
+  supSlider.max = '40';
+  supSlider.step = '1';
+  supSlider.value = String(state.noiseGateThreshold);
+  supSlider.oninput = (e) => {
+    e.stopPropagation();
+    setNoiseGateThreshold(e.target.value);
+  };
+
+  const supHints = document.createElement('div');
+  supHints.className = 'quick-mic-slider-hints';
+  supHints.innerHTML = '<span>2 (Sensível)</span><span>14 (Padrão)</span><span>40 (Forte)</span>';
+
+  container.appendChild(supHeader);
+  container.appendChild(supSlider);
+  container.appendChild(supHints);
+}
+
+function updateQuickMicTripleSwitchState(menu, mode) {
+  const switchRow = menu.querySelector('.quick-mic-mode-row');
+  if (!switchRow) return;
+  const activeMeta = QUICK_MIC_MODES.find(m => m.id === mode) || QUICK_MIC_MODES[0];
+  switchRow.dataset.mode = activeMeta.id;
+
+  const badge = switchRow.querySelector('.quick-mic-mode-active-label');
+  if (badge) {
+    badge.textContent = activeMeta.label;
+    badge.dataset.mode = activeMeta.id;
+    badge.title = `Ativo: ${activeMeta.title} (clique para alternar)`;
+  }
+
+  const triSwitch = switchRow.querySelector('.quick-mic-tri-switch');
+  if (triSwitch) {
+    triSwitch.dataset.mode = activeMeta.id;
+    triSwitch.querySelectorAll('.quick-mic-tri-stop').forEach((stopBtn) => {
+      const isCurrent = stopBtn.dataset.mode === activeMeta.id;
+      stopBtn.classList.toggle('active', isCurrent);
+      stopBtn.setAttribute('aria-checked', isCurrent ? 'true' : 'false');
+    });
+  }
+}
+
 function renderQuickMicMenuContent(menu) {
   if (!menu) return;
+  const mode = normalizeNoiseSuppressionMode(state.noiseSuppressionMode);
+
+  // Se o menu já estiver montado, atualiza em-loco para animar o switch triplo suavemente
+  const existingSwitch = menu.querySelector('.quick-mic-mode-row');
+  const existingSupGroup = menu.querySelector('#quick-mic-suppression-group');
+  if (existingSwitch && existingSupGroup) {
+    updateQuickMicTripleSwitchState(menu, mode);
+    renderQuickMicSuppressionGroup(existingSupGroup, mode);
+    return;
+  }
+
   menu.innerHTML = '';
 
   const header = document.createElement('div');
@@ -5314,7 +5415,58 @@ function renderQuickMicMenuContent(menu) {
   const slidersWrap = document.createElement('div');
   slidersWrap.className = 'quick-mic-sliders';
 
-  // 1. Barra de Volume do Microfone (Ganho 50% a 300%)
+  // 1. Switch Triplo de Modo (supressor / noisegate / mic aberto — exibe somente a função ativa)
+  const modeRow = document.createElement('div');
+  modeRow.className = 'quick-mic-mode-row';
+  modeRow.dataset.mode = mode;
+
+  const modeActiveBtn = document.createElement('button');
+  modeActiveBtn.type = 'button';
+  modeActiveBtn.className = 'quick-mic-mode-active-label';
+  modeActiveBtn.onclick = (e) => {
+    e.stopPropagation();
+    const cur = normalizeNoiseSuppressionMode(state.noiseSuppressionMode);
+    const curIdx = QUICK_MIC_MODES.findIndex(m => m.id === cur);
+    const next = QUICK_MIC_MODES[(curIdx + 1) % QUICK_MIC_MODES.length];
+    setNoiseSuppressionMode(next.id);
+  };
+
+  const triSwitch = document.createElement('div');
+  triSwitch.className = 'quick-mic-tri-switch';
+  triSwitch.setAttribute('role', 'radiogroup');
+  triSwitch.setAttribute('aria-label', 'Modo de captação do microfone');
+
+  const triThumb = document.createElement('span');
+  triThumb.className = 'quick-mic-tri-thumb';
+  triThumb.setAttribute('aria-hidden', 'true');
+  triSwitch.appendChild(triThumb);
+
+  QUICK_MIC_MODES.forEach((opt) => {
+    const stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'quick-mic-tri-stop';
+    stopBtn.dataset.mode = opt.id;
+    stopBtn.title = opt.title;
+    stopBtn.setAttribute('role', 'radio');
+    stopBtn.setAttribute('aria-label', opt.title);
+    stopBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (normalizeNoiseSuppressionMode(state.noiseSuppressionMode) !== opt.id) {
+        setNoiseSuppressionMode(opt.id);
+      } else {
+        const curIdx = QUICK_MIC_MODES.findIndex(m => m.id === opt.id);
+        const next = QUICK_MIC_MODES[(curIdx + 1) % QUICK_MIC_MODES.length];
+        setNoiseSuppressionMode(next.id);
+      }
+    };
+    triSwitch.appendChild(stopBtn);
+  });
+
+  modeRow.appendChild(modeActiveBtn);
+  modeRow.appendChild(triSwitch);
+  slidersWrap.appendChild(modeRow);
+
+  // 2. Barra de Volume do Microfone (Ganho 50% a 300%)
   const volGroup = document.createElement('div');
   volGroup.className = 'quick-mic-slider-group';
 
@@ -5351,107 +5503,16 @@ function renderQuickMicMenuContent(menu) {
   volGroup.appendChild(volHints);
   slidersWrap.appendChild(volGroup);
 
-  // 2. Barra do Supressor de Ruído
+  // 3. Barra do Supressor / Noise Gate
   const supGroup = document.createElement('div');
+  supGroup.id = 'quick-mic-suppression-group';
   supGroup.className = 'quick-mic-slider-group';
-
-  const supHeader = document.createElement('div');
-  supHeader.className = 'quick-mic-slider-header';
-  const supLabel = document.createElement('span');
-
-  const mode = state.noiseSuppressionMode || 'rnnoise';
-  if (mode === 'noisegate') {
-    supLabel.textContent = '🛡️ Supressor (Gate)';
-    const supVal = document.createElement('span');
-    supVal.id = 'quick-noise-gate-val';
-    supVal.className = 'quick-mic-slider-val';
-    supVal.textContent = String(state.noiseGateThreshold);
-    supHeader.appendChild(supLabel);
-    supHeader.appendChild(supVal);
-
-    const supSlider = document.createElement('input');
-    supSlider.type = 'range';
-    supSlider.id = 'quick-slider-noise-gate';
-    supSlider.className = 'tile-volume-slider';
-    supSlider.min = '2';
-    supSlider.max = '40';
-    supSlider.step = '1';
-    supSlider.value = String(state.noiseGateThreshold);
-    supSlider.oninput = (e) => {
-      e.stopPropagation();
-      setNoiseGateThreshold(e.target.value);
-    };
-
-    const supHints = document.createElement('div');
-    supHints.className = 'quick-mic-slider-hints';
-    supHints.innerHTML = '<span>2 (Sensível)</span><span>14 (Padrão)</span><span>40 (Forte)</span>';
-
-    supGroup.appendChild(supHeader);
-    supGroup.appendChild(supSlider);
-    supGroup.appendChild(supHints);
-  } else {
-    const isDisabled = (mode === 'none');
-    supLabel.textContent = '🛡️ Supressor';
-
-    const supRight = document.createElement('div');
-    supRight.style.display = 'flex';
-    supRight.style.alignItems = 'center';
-    supRight.style.gap = '6px';
-
-    const supVal = document.createElement('span');
-    supVal.id = 'quick-noise-aggressiveness-val';
-    supVal.className = `quick-mic-slider-val${isDisabled ? ' is-muted' : ''}`;
-    supVal.textContent = isDisabled
-      ? 'Desativado'
-      : formatNoiseAggressivenessLabel(state.noiseSuppressionAggressiveness);
-    supRight.appendChild(supVal);
-
-    if (isDisabled) {
-      const enableBtn = document.createElement('button');
-      enableBtn.type = 'button';
-      enableBtn.className = 'quick-mic-enable-btn';
-      enableBtn.textContent = 'Ativar';
-      enableBtn.onclick = (e) => {
-        e.stopPropagation();
-        setNoiseSuppressionMode('rnnoise');
-      };
-      supRight.appendChild(enableBtn);
-    }
-
-    supHeader.appendChild(supLabel);
-    supHeader.appendChild(supRight);
-
-    const supSlider = document.createElement('input');
-    supSlider.type = 'range';
-    supSlider.id = 'quick-slider-noise-aggressiveness';
-    supSlider.className = 'tile-volume-slider';
-    supSlider.min = '10';
-    supSlider.max = '100';
-    supSlider.step = '5';
-    supSlider.value = String(state.noiseSuppressionAggressiveness);
-    if (isDisabled) supSlider.style.opacity = '0.55';
-    supSlider.oninput = (e) => {
-      e.stopPropagation();
-      const val = e.target.value;
-      if (state.noiseSuppressionMode === 'none') {
-        setNoiseSuppressionAggressiveness(val);
-        setNoiseSuppressionMode('rnnoise');
-      } else {
-        setNoiseSuppressionAggressiveness(val);
-      }
-    };
-
-    const supHints = document.createElement('div');
-    supHints.className = 'quick-mic-slider-hints';
-    supHints.innerHTML = '<span>10% (Suave)</span><span>40% (Padrão)</span><span>100% (Máx)</span>';
-
-    supGroup.appendChild(supHeader);
-    supGroup.appendChild(supSlider);
-    supGroup.appendChild(supHints);
-  }
+  renderQuickMicSuppressionGroup(supGroup, mode);
 
   slidersWrap.appendChild(supGroup);
   menu.appendChild(slidersWrap);
+
+  updateQuickMicTripleSwitchState(menu, mode);
 }
 
 async function toggleQuickDeviceMenu(kind) {
@@ -5591,6 +5652,18 @@ async function startCall(roomId, options = {}) {
   const normalizedRoomId = normalizeRoomIdForSignaling(roomId);
   if (!normalizedRoomId) return;
 
+  if (
+    state.isInCall &&
+    state.currentRoomId &&
+    normalizeRoomIdForSignaling(state.currentRoomId) === normalizedRoomId &&
+    !!state.isObserver === !!options.observer &&
+    !!state.isAdminMonitor === wantAdminMonitor
+  ) {
+    setInCallHomeOpen(false);
+    showLayoutNotification('✅ Você já está nesta sala.');
+    return;
+  }
+
   // Bloqueia entrada definitiva em sala permanente ou expulsão temporária (dono permanente e admin têm proteção)
   const myClientOwnerId = StorageService.getClientOwnerId();
   const [kickStatus, permanentBlockStatus] = await Promise.all([
@@ -5653,6 +5726,10 @@ async function startCall(roomId, options = {}) {
     }
   }
 
+  if (state.isInCall) {
+    leaveCall({ toLobby: false });
+  }
+
   cleanupRoomModerationSubscription();
   callJoinedTimestamp = Date.now();
   seenKickIds.clear();
@@ -5704,12 +5781,19 @@ async function startCall(roomId, options = {}) {
   stopLobbyPreview();
 
   // Transiciona telas
+  state.inCallHomeOpen = false;
   setFriendsPanelOpen(false);
   document.getElementById('lobby-screen')?.classList.add('hidden');
   document.getElementById('user-home-screen')?.classList.add('hidden');
-  document.getElementById('call-screen')?.classList.remove('hidden');
+  document.getElementById('user-home-screen')?.classList.remove('in-call-home-overlay', 'in-call-home-minimized');
+  document.documentElement.classList.remove('in-call-home-open');
+  const callScreenEl = document.getElementById('call-screen');
+  if (callScreenEl) {
+    callScreenEl.classList.remove('hidden', 'is-minimized-for-home');
+  }
   document.getElementById('call-room-title').textContent = roomId;
   state.isInCall = true;
+  syncInCallActiveBanner();
   window.__syncDesktopWindowLayout?.();
   syncMyPresenceToRtdb();
 
@@ -5755,7 +5839,6 @@ async function startCall(roomId, options = {}) {
     audioDeviceId: state.selectedAudioDeviceId,
     videoDeviceId: state.selectedVideoDeviceId,
     noiseSuppressionMode: state.noiseSuppressionMode,
-    noiseSuppressionAggressiveness: state.noiseSuppressionAggressiveness,
     noiseGateThreshold: state.noiseGateThreshold,
     micGain: state.micGain,
     hayfaPcMode: !!state.hayfaPcMode,
@@ -6196,6 +6279,11 @@ function leaveCall(options = {}) {
   }
 
   state.isInCall = false;
+  state.inCallHomeOpen = false;
+  document.documentElement.classList.remove('in-call-home-open');
+  document.getElementById('call-screen')?.classList.remove('is-minimized-for-home');
+  document.getElementById('user-home-screen')?.classList.remove('in-call-home-overlay', 'in-call-home-minimized');
+  syncInCallActiveBanner();
   if (state.isWindowPinned || activeCallPipWindow) {
     setCallWindowPinned(false, { silent: true }).catch(() => {});
   }
@@ -7384,9 +7472,9 @@ function computeScreenDockGeometry({ width, height, count, gap }) {
     return { mode: 'empty' };
   }
 
-  // Telas estreitas (celular / retrato): palco em cima e todas as câmeras em grade embaixo
-  if (width <= 768) {
-    const cols = Math.min(count, Math.max(2, Math.floor((width + gap) / (104 + gap))));
+  // Telas estreitas (celular / retrato / faixa vertical): palco em cima e todas as câmeras em grade embaixo
+  if (width <= 768 || (height > width * 1.15 && width < 680)) {
+    const cols = Math.min(count, Math.max(1, Math.floor((width + gap) / (132 + gap))));
     const bottomRows = Math.ceil(count / cols);
     const maxDockH = Math.max(110, Math.floor(height * 0.48));
     const rowH = Math.max(66, Math.min(115, Math.floor((maxDockH - (bottomRows - 1) * gap) / bottomRows)));
@@ -7529,9 +7617,9 @@ function applyScreenDockGeometry(grid, stage) {
   const contRect = container?.getBoundingClientRect();
   const gridRect = grid.getBoundingClientRect();
   const pad = window.innerHeight <= 290 ? 8 : (window.innerWidth <= 768 ? 8 : 16);
-  const W = Math.max(240, Math.floor((contRect?.width || gridRect.width || window.innerWidth) - pad));
-  const H = Math.max(180, Math.floor((contRect?.height || gridRect.height || window.innerHeight) - pad));
-  const gap = H < 340 ? 4 : 8;
+  const W = Math.max(180, Math.floor((contRect?.width || gridRect.width || window.innerWidth) - pad));
+  const H = Math.max(160, Math.floor((contRect?.height || gridRect.height || window.innerHeight) - pad));
+  const gap = (H < 340 || W < 300) ? 4 : 8;
 
   grid.style.setProperty('--stage-gap', `${gap}px`);
 
@@ -8647,7 +8735,7 @@ function addOrUpdateScreenTile(peerId, peerInfo, stream, options = {}) {
       <video autoplay playsinline ${peerId === 'local' ? 'muted' : ''}></video>
       <audio autoplay playsinline style="display:none;" ${peerId === 'local' ? 'muted' : ''}></audio>
       <div class="screen-tile-overlay">
-        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <div class="screen-tile-meta" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1 1 120px; overflow: hidden;">
           <span class="participant-name">🖥️ ${escapeHtml(titleName)}</span>
           <span class="tile-net-alert hidden" id="net-alert-screen-${peerId}" title="" aria-label="Alerta de conexão">!</span>
           <span class="screen-audio-badge" id="badge-audio-screen-${peerId}"></span>
@@ -9583,47 +9671,6 @@ function setNoiseSuppression(enabled) {
   updateNoiseGateIndicator(true, 0, state.noiseGateThreshold);
 }
 
-function formatNoiseAggressivenessLabel(val) {
-  const num = Math.max(10, Math.min(100, parseInt(val, 10) || 40));
-  let tier = 'Moderado';
-  if (num <= 30) tier = 'Suave';
-  else if (num <= 55) tier = 'Moderado';
-  else if (num <= 75) tier = 'Equilibrado';
-  else if (num <= 90) tier = 'Agressivo';
-  else tier = 'Máximo';
-  return `${num}% • ${tier}`;
-}
-
-function setNoiseSuppressionAggressiveness(val) {
-  const aggressiveness = Math.max(10, Math.min(100, parseInt(val, 10) || 40));
-  state.noiseSuppressionAggressiveness = aggressiveness;
-  StorageService.saveNoiseSuppressionAggressiveness(aggressiveness);
-  const formatted = formatNoiseAggressivenessLabel(aggressiveness);
-  const label = document.getElementById('noise-aggressiveness-val');
-  if (label) label.textContent = formatted;
-  const settingsSlider = document.getElementById('slider-noise-aggressiveness');
-  if (settingsSlider && settingsSlider.value !== String(aggressiveness)) {
-    settingsSlider.value = String(aggressiveness);
-  }
-  const quickLabel = document.getElementById('quick-noise-aggressiveness-val');
-  if (quickLabel && state.noiseSuppressionMode !== 'none') {
-    quickLabel.textContent = formatted;
-    quickLabel.classList.remove('is-muted');
-  }
-  const quickSlider = document.getElementById('quick-slider-noise-aggressiveness');
-  if (quickSlider && quickSlider.value !== String(aggressiveness)) {
-    quickSlider.value = String(aggressiveness);
-  }
-  if (lobbyHighpassFilter && lobbyAudioCtx) {
-    try {
-      lobbyHighpassFilter.frequency.setTargetAtTime(getLobbyEffectiveHighpassFreq(), lobbyAudioCtx.currentTime, 0.02);
-    } catch (e) {}
-  }
-  if (state.webrtc) {
-    state.webrtc.setNoiseSuppressionAggressiveness(aggressiveness);
-  }
-}
-
 function setNoiseGateThreshold(val) {
   const threshold = Math.max(2, Math.min(40, parseInt(val, 10) || 14));
   state.noiseGateThreshold = threshold;
@@ -9682,13 +9729,18 @@ function updateNoiseGateIndicator(isPassingVoice, currentAvg, threshold) {
     badge.style.color = 'var(--text-muted)';
     return;
   }
-  const suffix = state.noiseSuppressionMode === 'rnnoise' ? ' (IA)' : '';
+  if (state.noiseSuppressionMode === 'native') {
+    badge.textContent = '🛡️ Supressor Nativo Ativo';
+    badge.style.background = 'rgba(35, 165, 90, 0.15)';
+    badge.style.color = 'var(--accent-green)';
+    return;
+  }
   if (isPassingVoice) {
-    badge.textContent = `🎙️ Voz Transmitindo${suffix}`;
+    badge.textContent = '🎙️ Voz Transmitindo';
     badge.style.background = 'rgba(35, 165, 90, 0.15)';
     badge.style.color = 'var(--accent-green)';
   } else {
-    badge.textContent = `🛡️ Ruído Bloqueado${suffix}`;
+    badge.textContent = '🛡️ Ruído Bloqueado';
     badge.style.background = 'rgba(240, 178, 50, 0.15)';
     badge.style.color = 'var(--accent-gold)';
   }
@@ -10119,7 +10171,9 @@ function applyFiltersAndAvatarVisuals() {
     }
   }
 
-  // 2. Avatar Visuals (Configurações, Lobby, Chamada Ativa)
+  // 2. Avatar Visuals (Perfil, Configurações, Lobby, Chamada Ativa)
+  syncUserHomeProfileAvatar();
+  window.__updateAvatarPresetSelection?.();
   const settingsPreviewImg = document.getElementById('pngtuber-preview-img');
   const settingsPlaceholder = document.getElementById('pngtuber-placeholder');
   const settingsBox = document.getElementById('pngtuber-preview-container');
@@ -10536,6 +10590,7 @@ function updateDeafenUI() {
   if (iconOn) iconOn.classList.toggle('hidden', !state.isDeafened);
   if (localBadge) localBadge.classList.toggle('hidden', !state.isDeafened);
   syncMobileMenuState();
+  syncInCallActiveBanner();
 }
 
 function setDeafen(deafened, { silent = false } = {}) {
@@ -10653,6 +10708,7 @@ function updateMicUI() {
       deafened: !!state.isDeafened
     });
   } catch (e) {}
+  syncInCallActiveBanner();
 }
 
 function updateCamUI() {
@@ -11243,7 +11299,9 @@ function syncMobileMenuState() {
 function syncMobileChatBadge() {
   const roomCount = Number(roomChat?.unread || 0);
   const obsCount = Number(observerChat?.unread || 0);
-  const total = roomCount + ((state.isObserver && !state.isAdminMonitor) ? obsCount : 0);
+  const chatTotal = roomCount + ((state.isObserver && !state.isAdminMonitor) ? obsCount : 0);
+  const friendsTotal = typeof getTotalFriendsUnreadCount === 'function' ? getTotalFriendsUnreadCount() : 0;
+  const total = chatTotal + friendsTotal;
 
   const menuBadge = document.getElementById('mobile-menu-unread-badge');
   if (menuBadge) {
@@ -11252,12 +11310,193 @@ function syncMobileChatBadge() {
   }
   const chatRowBadge = document.getElementById('mobile-chat-unread-badge');
   if (chatRowBadge) {
-    chatRowBadge.textContent = total > 99 ? '99+' : String(total);
-    chatRowBadge.classList.toggle('hidden', total === 0);
+    chatRowBadge.textContent = chatTotal > 99 ? '99+' : String(chatTotal);
+    chatRowBadge.classList.toggle('hidden', chatTotal === 0);
   }
 }
 
+function shouldUseInCallOverlayMode() {
+  return window.innerWidth > 768 && window.innerHeight > 460;
+}
+
+function syncInCallActiveBanner() {
+  const banner = document.getElementById('in-call-active-banner');
+  const roomEl = document.getElementById('in-call-banner-room-name');
+  const btnHome = document.getElementById('btn-call-open-home');
+  const btnMic = document.getElementById('btn-banner-toggle-mic');
+  const micOn = document.getElementById('banner-icon-mic-on');
+  const micOff = document.getElementById('banner-icon-mic-off');
+  const btnDeafen = document.getElementById('btn-banner-toggle-deafen');
+  const deafenOff = document.getElementById('banner-icon-deafen-off');
+  const deafenOn = document.getElementById('banner-icon-deafen-on');
+  const btnReturn = document.getElementById('btn-return-to-call-cameras');
+
+  const inCall = !!state.isInCall;
+  if (banner) banner.classList.toggle('hidden', !inCall);
+  if (roomEl && inCall) roomEl.textContent = state.currentRoomId || 'Sala RPG';
+
+  if (btnHome) {
+    const active = inCall && !!state.inCallHomeOpen;
+    btnHome.classList.toggle('is-active', active);
+    btnHome.setAttribute('aria-expanded', active ? 'true' : 'false');
+  }
+
+  if (btnMic) btnMic.classList.toggle('is-danger', !!state.isAudioMuted);
+  if (micOn) micOn.classList.toggle('hidden', !!state.isAudioMuted);
+  if (micOff) micOff.classList.toggle('hidden', !state.isAudioMuted);
+
+  if (btnDeafen) btnDeafen.classList.toggle('is-danger', !!state.isDeafened);
+  if (deafenOff) deafenOff.classList.toggle('hidden', !!state.isDeafened);
+  if (deafenOn) deafenOn.classList.toggle('hidden', !state.isDeafened);
+
+  if (btnReturn) {
+    const labelSpan = btnReturn.querySelector('span');
+    const text = shouldUseInCallOverlayMode() ? 'Fechar' : 'Voltar';
+    if (labelSpan) labelSpan.textContent = text;
+  }
+}
+
+function syncInCallHomePresentation() {
+  const userHome = document.getElementById('user-home-screen');
+  const callScreen = document.getElementById('call-screen');
+  const root = document.documentElement;
+
+  if (!state.isInCall || !state.inCallHomeOpen) {
+    root.classList.remove('in-call-home-open');
+    if (userHome) {
+      userHome.classList.remove('in-call-home-overlay', 'in-call-home-minimized');
+      if (state.isInCall) {
+        userHome.classList.add('hidden');
+      }
+    }
+    if (callScreen) {
+      callScreen.classList.remove('is-minimized-for-home');
+      if (state.isInCall) {
+        callScreen.classList.remove('hidden');
+      }
+    }
+    syncInCallActiveBanner();
+    return;
+  }
+
+  const useOverlay = shouldUseInCallOverlayMode();
+  root.classList.add('in-call-home-open');
+
+  if (callScreen) {
+    callScreen.classList.remove('hidden');
+    callScreen.classList.toggle('is-minimized-for-home', !useOverlay);
+  }
+  if (userHome) {
+    userHome.classList.remove('hidden');
+    userHome.classList.toggle('in-call-home-overlay', useOverlay);
+    userHome.classList.toggle('in-call-home-minimized', !useOverlay);
+  }
+  syncInCallActiveBanner();
+}
+
+function setInCallHomeOpen(open) {
+  const next = !!open;
+  if (next && !state.isInCall) return;
+  if (state.inCallHomeOpen === next) {
+    syncInCallHomePresentation();
+    return;
+  }
+  state.inCallHomeOpen = next;
+
+  if (next) {
+    document.getElementById('quick-mic-menu')?.classList.add('hidden');
+    document.getElementById('quick-cam-menu')?.classList.add('hidden');
+    document.getElementById('layout-dropdown-menu')?.classList.add('hidden');
+    document.getElementById('mobile-call-menu')?.classList.add('hidden');
+    document.getElementById('btn-mobile-menu')?.setAttribute('aria-expanded', 'false');
+    document.getElementById('tile-context-menu')?.classList.add('hidden');
+
+    syncUserHomeProfileHeader();
+    renderUserSavedRooms();
+    renderFriendRooms();
+    fetchActiveRoomsFromFirebase();
+    const userHome = document.getElementById('user-home-screen');
+    if (userHome) userHome.scrollTop = 0;
+  }
+
+  syncInCallHomePresentation();
+}
+
+function setupInCallHomeNavigation() {
+  const btnCallOpenHome = document.getElementById('btn-call-open-home');
+  const btnReturn = document.getElementById('btn-return-to-call-cameras');
+  const btnBannerMic = document.getElementById('btn-banner-toggle-mic');
+  const btnBannerDeafen = document.getElementById('btn-banner-toggle-deafen');
+  const btnBannerLeave = document.getElementById('btn-banner-leave-call');
+  const userHome = document.getElementById('user-home-screen');
+  const userHomeWrapper = document.getElementById('user-home-wrapper');
+
+  if (btnCallOpenHome && btnCallOpenHome.dataset.bound !== '1') {
+    btnCallOpenHome.dataset.bound = '1';
+    btnCallOpenHome.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setInCallHomeOpen(!state.inCallHomeOpen);
+    });
+  }
+
+  if (btnReturn && btnReturn.dataset.bound !== '1') {
+    btnReturn.dataset.bound = '1';
+    btnReturn.addEventListener('click', () => setInCallHomeOpen(false));
+  }
+
+  if (btnBannerMic && btnBannerMic.dataset.bound !== '1') {
+    btnBannerMic.dataset.bound = '1';
+    btnBannerMic.addEventListener('click', () => toggleMute());
+  }
+
+  if (btnBannerDeafen && btnBannerDeafen.dataset.bound !== '1') {
+    btnBannerDeafen.dataset.bound = '1';
+    btnBannerDeafen.addEventListener('click', () => toggleDeafen());
+  }
+
+  if (btnBannerLeave && btnBannerLeave.dataset.bound !== '1') {
+    btnBannerLeave.dataset.bound = '1';
+    btnBannerLeave.addEventListener('click', () => leaveCall());
+  }
+
+  if (userHome && userHome.dataset.inCallOverlayBound !== '1') {
+    userHome.dataset.inCallOverlayBound = '1';
+    userHome.addEventListener('click', (e) => {
+      if (!state.isInCall || !state.inCallHomeOpen) return;
+      if (!userHome.classList.contains('in-call-home-overlay')) return;
+      if (e.target === userHome || e.target === userHomeWrapper) {
+        setInCallHomeOpen(false);
+      }
+    });
+  }
+
+  if (!window.__inCallHomeListenersBound) {
+    window.__inCallHomeListenersBound = true;
+    let resizeRaf = null;
+    window.addEventListener('resize', () => {
+      if (!state.isInCall || !state.inCallHomeOpen) return;
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        if (state.isInCall && state.inCallHomeOpen) {
+          syncInCallHomePresentation();
+        }
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !state.isInCall || !state.inCallHomeOpen) return;
+      const hasOpenModal = !!document.querySelector('.modal-backdrop:not(.hidden), .modal:not(.hidden)');
+      if (hasOpenModal) return;
+      setInCallHomeOpen(false);
+    });
+  }
+
+  syncInCallActiveBanner();
+}
+
 function setupMobileCallMenu() {
+  setupInCallHomeNavigation();
   const btnMenu = document.getElementById('btn-mobile-menu');
   const menu = document.getElementById('mobile-call-menu');
   const btnClose = document.getElementById('btn-close-mobile-menu');
@@ -11309,6 +11548,11 @@ function setupMobileCallMenu() {
   });
 
   // Ações
+  document.getElementById('mobile-menu-open-home')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    setInCallHomeOpen(true);
+  });
+
   document.getElementById('mobile-menu-chat')?.addEventListener('click', () => {
     setMenuOpen(false);
     document.getElementById('chat-toggle-btn')?.click();
@@ -11778,15 +12022,12 @@ function showVersionMismatchModal(yourVer, roomVer) {
 }
 
 function setNoiseSuppressionMode(mode) {
-  state.noiseSuppressionMode = mode;
-  StorageService.saveNoiseSuppressionMode(mode);
+  const normalized = normalizeNoiseSuppressionMode(mode);
+  state.noiseSuppressionMode = normalized;
+  StorageService.saveNoiseSuppressionMode(normalized);
   const sliderGroup = document.getElementById('noise-gate-slider-group');
   if (sliderGroup) {
-    sliderGroup.style.display = (mode === 'noisegate') ? 'block' : 'none';
-  }
-  const aggGroup = document.getElementById('noise-suppression-aggressiveness-group');
-  if (aggGroup) {
-    aggGroup.style.display = (mode === 'rnnoise') ? 'block' : 'none';
+    sliderGroup.style.display = (normalized === 'noisegate') ? 'block' : 'none';
   }
   if (lobbyHighpassFilter && lobbyAudioCtx) {
     try {
@@ -11794,32 +12035,26 @@ function setNoiseSuppressionMode(mode) {
     } catch (e) {}
   }
   if (!state.isInCall && lobbyStream) {
-    if (mode === 'rnnoise') {
-      if (lobbyRnnoiseProcessor?.node) rewireLobbyAudioGraph();
-      else attachLobbyRnnoiseIfNeeded();
-    } else {
-      rewireLobbyAudioGraph();
-    }
     const track = lobbyStream.getAudioTracks()[0];
     if (track && typeof track.applyConstraints === 'function') {
       track.applyConstraints({
-        echoCancellation: mode !== 'none',
-        noiseSuppression: false,
-        autoGainControl: mode === 'noisegate'
+        echoCancellation: normalized !== 'none',
+        noiseSuppression: normalized === 'native',
+        autoGainControl: normalized === 'noisegate'
       }).catch(() => {});
     }
   }
   if (state.webrtc) {
-    state.webrtc.setNoiseSuppressionMode(mode);
+    state.webrtc.setNoiseSuppressionMode(normalized);
   }
   updateNoiseGateIndicator(true, 0, state.noiseGateThreshold);
   const quickMicMenu = document.getElementById('quick-mic-menu');
   if (quickMicMenu && !quickMicMenu.classList.contains('hidden')) {
     renderQuickMicMenuContent(quickMicMenu);
   }
-  const modeRadio = document.querySelector(`input[name="noise-suppression-mode"][value="${mode}"]`);
+  const modeRadio = document.querySelector(`input[name="noise-suppression-mode"][value="${normalized}"]`);
   if (modeRadio) modeRadio.checked = true;
-  showLayoutNotification(`Supressor de ruído alterado para: ${mode === 'rnnoise' ? 'Supressor Neural (RNNoise IA)' : mode === 'noisegate' ? 'Portão de ruído (Noise Gate)' : 'Microfone aberto'}`);
+  showLayoutNotification(`Supressor de ruído alterado para: ${normalized === 'native' ? 'Supressor de ruído' : normalized === 'noisegate' ? 'Portão de ruído (Noise Gate)' : 'Microfone aberto'}`);
 }
 
 // ============================================================================
@@ -12471,6 +12706,9 @@ async function syncAdminDevToolsAccessWithDesktop(user = null, { forceRefresh = 
       uid: user.uid,
       dbUrl: getFirebaseDbUrl()
     });
+    if (!res?.allowed && res?.tokenExpired && !forceRefresh && state.authUser?.uid === user.uid && state.isAdmin) {
+      return await syncAdminDevToolsAccessWithDesktop(user, { forceRefresh: true, retryOnFail: false });
+    }
     if (!res?.allowed && retryOnFail && state.authUser?.uid === user.uid && state.isAdmin) {
       adminDevToolsRetryTimer = setTimeout(() => {
         adminDevToolsRetryTimer = null;
@@ -12903,17 +13141,15 @@ function setupSettingsModal() {
     };
   }
 
-  // Controles de Supressão de Ruído (RNNoise IA, Noise Gate, Nenhum)
+  // Controles de Supressão de Ruído (Nativo Chromium, Noise Gate, Microfone aberto)
   const radioNoiseModes = modal.querySelectorAll('input[name="noise-suppression-mode"]');
   const sliderGroup = document.getElementById('noise-gate-slider-group');
   const sliderNoiseGate = document.getElementById('slider-noise-gate');
   const thresholdVal = document.getElementById('noise-gate-threshold-val');
-  const aggGroup = document.getElementById('noise-suppression-aggressiveness-group');
-  const sliderAgg = document.getElementById('slider-noise-aggressiveness');
-  const aggVal = document.getElementById('noise-aggressiveness-val');
 
+  const normalizedMode = normalizeNoiseSuppressionMode(state.noiseSuppressionMode);
   radioNoiseModes.forEach(radio => {
-    if (radio.value === state.noiseSuppressionMode) {
+    if (radio.value === normalizedMode) {
       radio.checked = true;
     }
     radio.onchange = (e) => {
@@ -12921,20 +13157,8 @@ function setupSettingsModal() {
     };
   });
 
-  if (aggGroup) {
-    aggGroup.style.display = (state.noiseSuppressionMode === 'rnnoise') ? 'block' : 'none';
-  }
-
-  if (sliderAgg) {
-    sliderAgg.value = state.noiseSuppressionAggressiveness;
-    if (aggVal) aggVal.textContent = formatNoiseAggressivenessLabel(state.noiseSuppressionAggressiveness);
-    sliderAgg.oninput = (e) => {
-      setNoiseSuppressionAggressiveness(e.target.value);
-    };
-  }
-
   if (sliderGroup) {
-    sliderGroup.style.display = (state.noiseSuppressionMode === 'noisegate') ? 'block' : 'none';
+    sliderGroup.style.display = (normalizedMode === 'noisegate') ? 'block' : 'none';
   }
 
   if (sliderNoiseGate) {
@@ -13145,12 +13369,178 @@ function setupFilterAndAvatarSettings(modal) {
   window.__stopSettingsCamPreview = stopSettingsCamPreview;
   window.__isSettingsCamPreviewActive = () => isSettingsCamOn;
 
-  // --- SEÇÃO 1: AVATAR PNGTUBER REATIVO ---
+  // --- SEÇÃO 1: AVATAR PNGTUBER REATIVO & FOTOS PRONTAS ---
+  const avatarGrid = document.getElementById('avatar-presets-grid');
+  const btnReloadAvatarsFolder = document.getElementById('btn-reload-avatars-folder');
   const inputUploadAvatar = document.getElementById('input-upload-avatar');
   const btnRemoveAvatar = document.getElementById('btn-remove-custom-avatar');
   const checkBounce = document.getElementById('check-pngtuber-bounce');
   const checkGlow = document.getElementById('check-pngtuber-glow');
   const btnTestVoice = document.getElementById('btn-test-pngtuber-voice');
+
+  const getAvatarBasePrefix = () => (
+    typeof window !== 'undefined' && window.location?.protocol === 'file:' ? 'public/avatars/' : '/avatars/'
+  );
+
+  const getBuiltinAvatarPresets = () => {
+    const prefix = getAvatarBasePrefix();
+    return [
+      { id: 'guerreiro', name: 'Guerreiro', url: `${prefix}guerreiro.jpg` },
+      { id: 'maga', name: 'Maga', url: `${prefix}maga.jpg` },
+      { id: 'arqueira', name: 'Arqueira', url: `${prefix}arqueira.jpg` },
+      { id: 'ladino', name: 'Ladino', url: `${prefix}ladino.jpg` },
+      { id: 'clerigo', name: 'Clérigo', url: `${prefix}clerigo.jpg` },
+      { id: 'bardo', name: 'Bardo', url: `${prefix}bardo.jpg` }
+    ];
+  };
+
+  const getActiveAvatarCardId = () => {
+    if (!state.customAvatar) return 'none';
+    if (state.avatarPreset) return state.avatarPreset;
+    return 'custom';
+  };
+
+  const updateAvatarPresetSelection = () => {
+    if (!avatarGrid) return;
+    const activeId = getActiveAvatarCardId();
+    avatarGrid.querySelectorAll('.avatar-preset-card').forEach((card) => {
+      const cardId = card.getAttribute('data-avatar-preset');
+      card.classList.toggle('active', cardId === activeId);
+    });
+  };
+  window.__updateAvatarPresetSelection = updateAvatarPresetSelection;
+
+  async function clearSelectedAvatar({ notify = false } = {}) {
+    state.customAvatar = null;
+    state.avatarPreset = null;
+    try { safeStorage.removeItem(STORAGE_KEYS.CUSTOM_AVATAR); } catch (err) {}
+    try { safeStorage.removeItem(STORAGE_KEYS.AVATAR_PRESET); } catch (err) {}
+    if (state.webrtc) {
+      state.webrtc.userInfo.customAvatar = null;
+      state.webrtc.broadcastAvatarViaDataChannel?.();
+    }
+    applyFiltersAndAvatarVisuals();
+    updateAvatarPresetSelection();
+    if (state.authUser?.uid) {
+      deleteUserAvatarFromR2(state.authUser).catch(() => {});
+    }
+    if (notify) {
+      showLayoutNotification('Foto removida. Usando inicial e ícone de classe.');
+    }
+  }
+
+  let presetApplyToken = 0;
+  async function applyBuiltInAvatarPreset(preset) {
+    if (!preset || !preset.url) return;
+    const applyToken = ++presetApplyToken;
+    state.avatarPreset = preset.id;
+    StorageService.set(STORAGE_KEYS.AVATAR_PRESET, preset.id);
+    updateAvatarPresetSelection();
+
+    try {
+      const res = await fetch(preset.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rawBlob = await res.blob();
+      const compressed = await compressAvatarToBudget(rawBlob);
+      if (applyToken !== presetApplyToken) return;
+
+      state.customAvatar = compressed.dataUrl;
+      StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, compressed.dataUrl);
+      applyFiltersAndAvatarVisuals();
+
+      let finalAvatar = compressed.dataUrl;
+      if (state.authUser?.uid && compressed.blob) {
+        const uploadRes = await uploadUserAvatarToR2(state.authUser, compressed.blob);
+        if (applyToken !== presetApplyToken) return;
+        if (uploadRes?.uploaded && uploadRes.url) {
+          finalAvatar = uploadRes.url;
+        }
+      }
+
+      state.customAvatar = finalAvatar;
+      StorageService.set(STORAGE_KEYS.CUSTOM_AVATAR, finalAvatar);
+      if (state.webrtc) {
+        state.webrtc.userInfo.customAvatar = finalAvatar;
+        state.webrtc.broadcastAvatarViaDataChannel?.();
+      }
+      applyFiltersAndAvatarVisuals();
+      showLayoutNotification(`🎭 Foto "${preset.name}" selecionada!`);
+    } catch (err) {
+      if (applyToken !== presetApplyToken) return;
+      console.warn('[Avatar] Falha ao processar preset local:', err);
+      showLayoutNotification('❌ Não foi possível carregar essa foto.');
+    }
+  }
+
+  function renderAvatarPresetCards() {
+    if (!avatarGrid) return;
+    const displayName = (state.userName || 'Aventureiro').trim() || 'Aventureiro';
+    const initialLetter = escapeHtml(displayName[0].toUpperCase());
+
+    const builtins = getBuiltinAvatarPresets();
+    const builtinIds = new Set(builtins.map(a => a.id));
+    const extras = [];
+    customAvatarsMap.forEach((av) => {
+      if (av && av.id && !builtinIds.has(av.id)) {
+        extras.push(av);
+      }
+    });
+
+    const allPresets = [...builtins, ...extras];
+    const activeId = getActiveAvatarCardId();
+
+    let html = `
+      <button type="button" class="avatar-preset-card ${activeId === 'none' ? 'active' : ''}" data-avatar-preset="none" title="Usar inicial do nome e ícone de classe">
+        <span class="avatar-preset-thumb is-letter">${initialLetter}</span>
+        <span class="avatar-preset-label">Sem foto</span>
+      </button>
+    `;
+
+    allPresets.forEach((av) => {
+      const active = activeId === av.id ? 'active' : '';
+      const safeId = escapeHtml(av.id);
+      const safeName = escapeHtml(av.name || av.id);
+      const safeUrl = escapeHtml(av.url);
+      html += `
+        <button type="button" class="avatar-preset-card ${active}" data-avatar-preset="${safeId}" title="${safeName}">
+          <span class="avatar-preset-thumb">
+            <img src="${safeUrl}" class="avatar-preset-thumb-img" alt="${safeName}" referrerpolicy="no-referrer" loading="lazy" />
+          </span>
+          <span class="avatar-preset-label">${safeName}</span>
+        </button>
+      `;
+    });
+
+    if (state.customAvatar && activeId === 'custom') {
+      const safeCustom = escapeHtml(state.customAvatar);
+      html += `
+        <button type="button" class="avatar-preset-card active" data-avatar-preset="custom" title="Sua foto personalizada">
+          <span class="avatar-preset-thumb">
+            <img src="${safeCustom}" class="avatar-preset-thumb-img" alt="Personalizada" referrerpolicy="no-referrer" />
+          </span>
+          <span class="avatar-preset-label">Sua foto</span>
+        </button>
+      `;
+    }
+
+    avatarGrid.innerHTML = html;
+
+    avatarGrid.querySelectorAll('.avatar-preset-card').forEach((card) => {
+      card.onclick = () => {
+        const id = card.getAttribute('data-avatar-preset');
+        if (id === 'none') {
+          clearSelectedAvatar({ notify: true });
+          return;
+        }
+        if (id === 'custom') return;
+        const found = allPresets.find(p => p.id === id);
+        if (found) applyBuiltInAvatarPreset(found);
+      };
+    });
+  }
+
+  renderAvatarPresetCards();
+  window.__renderAvatarPresetCards = renderAvatarPresetCards;
 
   if (checkBounce) {
     checkBounce.checked = state.pngtuberBounce;
@@ -13179,7 +13569,10 @@ function setupFilterAndAvatarSettings(modal) {
         }
         const compressed = await compressAvatarToBudget(file);
         state.customAvatar = compressed.dataUrl;
+        state.avatarPreset = 'custom';
+        StorageService.set(STORAGE_KEYS.AVATAR_PRESET, 'custom');
         applyFiltersAndAvatarVisuals();
+        renderAvatarPresetCards();
 
         let finalAvatar = compressed.dataUrl;
         let savedInR2 = false;
@@ -13201,6 +13594,7 @@ function setupFilterAndAvatarSettings(modal) {
           state.webrtc.broadcastAvatarViaDataChannel?.();
         }
         applyFiltersAndAvatarVisuals();
+        renderAvatarPresetCards();
 
         const kb = Math.max(1, Math.round(finalBytes / 1024));
         if (savedInR2) {
@@ -13227,17 +13621,8 @@ function setupFilterAndAvatarSettings(modal) {
   if (btnRemoveAvatar) {
     btnRemoveAvatar.onclick = (e) => {
       e.stopPropagation();
-      state.customAvatar = null;
-      try { safeStorage.removeItem(STORAGE_KEYS.CUSTOM_AVATAR); } catch (err) {}
-      if (state.webrtc) {
-        state.webrtc.userInfo.customAvatar = null;
-        state.webrtc.broadcastAvatarViaDataChannel?.();
-      }
-      applyFiltersAndAvatarVisuals();
-      if (state.authUser?.uid) {
-        deleteUserAvatarFromR2(state.authUser).catch(() => {});
-      }
-      showLayoutNotification('Imagem customizada removida. Usando ícone de classe.');
+      clearSelectedAvatar({ notify: true });
+      renderAvatarPresetCards();
     };
   }
 
@@ -13417,17 +13802,23 @@ function setupFilterAndAvatarSettings(modal) {
           videoEffects.registerAccessory(a.id, a.url);
           RPGAssetVault.save('accessories', a);
         });
+        (customData.avatars || []).forEach(av => {
+          customAvatarsMap.set(av.id, av);
+        });
       }
 
       // 3. Renderiza o Grid de Cenários
       renderBackgroundCards();
 
-      // 4. Renderiza o Grid de Acessórios
+      // 4. Renderiza o Grid de Fotos / Avatares
+      renderAvatarPresetCards();
+
+      // 5. Renderiza o Grid de Acessórios
       renderAccessoryCards();
       customAssetsLoadedOnce = true;
 
       if (showToast) {
-        showLayoutNotification('🔄 Pastas de cenários e acessórios sincronizadas com sucesso!');
+        showLayoutNotification('🔄 Pastas de cenários, fotos e acessórios sincronizadas!');
       }
     } catch (err) {
       console.error('[Assets] Falha ao carregar mídias customizadas:', err);
@@ -13575,6 +13966,7 @@ function setupFilterAndAvatarSettings(modal) {
 
   if (btnReloadBgFolder) btnReloadBgFolder.onclick = () => loadCustomAssets(true);
   if (btnReloadAccFolder) btnReloadAccFolder.onclick = () => loadCustomAssets(true);
+  if (btnReloadAvatarsFolder) btnReloadAvatarsFolder.onclick = () => loadCustomAssets(true);
 
   // Validação e sanitização rigorosa de imagens enviadas pelo usuário
   async function validateAndSanitizeImageUpload(file, type) {
@@ -15264,7 +15656,9 @@ function syncSettingsDeviceContext(electronInfo = null) {
   }
 }
 
-function openSettingsModal(targetTabId = null) {
+let settingsFocusHighlightTimer = null;
+
+function openSettingsModal(targetTabId = null, options = {}) {
   const modal = document.getElementById('settings-modal');
   syncSettingsDeviceContext();
   const checkSoundFeedback = document.getElementById('settings-check-sound-feedback');
@@ -15307,10 +15701,33 @@ function openSettingsModal(targetTabId = null) {
 
     if (targetTabId === 'tab-filters') {
       window.__ensureCustomAssetsLoaded?.();
+      window.__renderAvatarPresetCards?.();
       const hasActiveCam = (lobbyStream && lobbyStream.getVideoTracks().some(t => t.readyState === 'live')) ||
                            (state.webrtc && !state.isVideoOff);
       if (hasActiveCam && typeof window.__startSettingsCamPreview === 'function') {
         setTimeout(() => window.__startSettingsCamPreview(), 100);
+      }
+
+      if (options?.focusSection === 'avatar') {
+        const avatarCard = document.getElementById('filters-section-avatar');
+        if (avatarCard) {
+          if (settingsFocusHighlightTimer) {
+            clearTimeout(settingsFocusHighlightTimer);
+            settingsFocusHighlightTimer = null;
+          }
+          avatarCard.classList.remove('is-focus-highlight');
+          requestAnimationFrame(() => {
+            setTimeout(() => {
+              avatarCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              void avatarCard.offsetWidth;
+              avatarCard.classList.add('is-focus-highlight');
+              settingsFocusHighlightTimer = setTimeout(() => {
+                avatarCard.classList.remove('is-focus-highlight');
+                settingsFocusHighlightTimer = null;
+              }, 2400);
+            }, 60);
+          });
+        }
       }
     } else if (typeof window.__stopSettingsCamPreview === 'function') {
       window.__stopSettingsCamPreview();

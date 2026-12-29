@@ -82,11 +82,13 @@ async function startServer() {
 
   const backgroundsDir = path.join(process.cwd(), "public", "backgrounds");
   const accessoriesDir = path.join(process.cwd(), "public", "accessories");
+  const avatarsDir = path.join(process.cwd(), "public", "avatars");
 
   if (!fs.existsSync(backgroundsDir)) fs.mkdirSync(backgroundsDir, { recursive: true });
   if (!fs.existsSync(accessoriesDir)) fs.mkdirSync(accessoriesDir, { recursive: true });
+  if (!fs.existsSync(avatarsDir)) fs.mkdirSync(avatarsDir, { recursive: true });
 
-  // Servir estáticos de cenários e adereços com CORS
+  // Servir estáticos de cenários, adereços e avatares com CORS
   app.use("/backgrounds", express.static(backgroundsDir, {
     setHeaders: (res) => {
       res.setHeader("Access-Control-Allow-Origin", "*");
@@ -94,6 +96,12 @@ async function startServer() {
     }
   }));
   app.use("/accessories", express.static(accessoriesDir, {
+    setHeaders: (res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "public, max-age=3600");
+    }
+  }));
+  app.use("/avatars", express.static(avatarsDir, {
     setHeaders: (res) => {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Cache-Control", "public, max-age=3600");
@@ -117,13 +125,14 @@ async function startServer() {
     return "head";
   }
 
-  // 0. API para listar e gerenciar cenários e adereços de RPG das pastas locais
+  // 0. API para listar e gerenciar cenários, adereços e avatares de RPG das pastas locais
   app.get("/api/custom-assets/list", (_req: Request, res: Response) => {
     try {
       const validImgRegex = /\.(png|jpe?g|webp|svg)$/i;
 
       const bgFiles = fs.readdirSync(backgroundsDir).filter(f => validImgRegex.test(f));
       const accFiles = fs.readdirSync(accessoriesDir).filter(f => validImgRegex.test(f));
+      const avatarFiles = fs.readdirSync(avatarsDir).filter(f => validImgRegex.test(f));
 
       const backgrounds = bgFiles.map(file => {
         const stat = fs.statSync(path.join(backgroundsDir, file));
@@ -150,8 +159,20 @@ async function startServer() {
         };
       });
 
+      const avatars = avatarFiles.map(file => {
+        const stat = fs.statSync(path.join(avatarsDir, file));
+        return {
+          id: file.replace(/\.[^/.]+$/, "").toLowerCase().replace(/[^a-z0-9_-]/g, "_"),
+          name: formatAssetTitle(file),
+          fileName: file,
+          url: `/avatars/${file}`,
+          size: stat.size,
+          mtime: stat.mtimeMs
+        };
+      });
+
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-      res.json({ success: true, backgrounds, accessories });
+      res.json({ success: true, backgrounds, accessories, avatars });
     } catch (err: any) {
       console.error("[Assets API] Erro ao listar mídias:", err);
       res.status(500).json({ success: false, error: "Falha ao escanear pastas de mídias locais." });
@@ -272,7 +293,7 @@ async function startServer() {
         if (data && data.version) return String(data.version).trim();
       }
     } catch (e) {}
-    return "2.1.3";
+    return "2.1.4";
   }
 
   // API de Saúde e Versão (Usada pelo Auto-Updater do PWA)

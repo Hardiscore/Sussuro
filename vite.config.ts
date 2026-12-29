@@ -18,7 +18,6 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
-          'noise-suppressor.js',
         ],
         manifest: {
           id: '/',
@@ -70,7 +69,7 @@ export default defineConfig(() => {
                 request.destination === 'document',
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'sussurro-app-shell-v2.1.3',
+                cacheName: 'sussurro-app-shell-v2.1.4',
                 networkTimeoutSeconds: 4,
                 cacheableResponse: {
                   statuses: [0, 200],

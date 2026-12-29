@@ -26,8 +26,7 @@
     "imports": {
       "firebase/app": "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
       "firebase/database": "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js",
-      "firebase/auth": "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
-      "@shiguredo/rnnoise-wasm": "./node_modules/@shiguredo/rnnoise-wasm/dist/rnnoise.js"
+      "firebase/auth": "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js"
     }
   }
   </script>
@@ -63,7 +62,7 @@
           <img class="welcome-logo" src="/pwa-512x512.png" alt="Sussurro RPG" width="112" height="112" loading="lazy" />
         </div>
         <div class="welcome-heading-group">
-          <span class="update-ready-tag">v2.1.3</span>
+          <span class="update-ready-tag">v2.1.4</span>
           <h1 class="welcome-title">Sussurros de uma mesa de RPG</h1>
           <p class="welcome-subtitle">Chamadas de voz e vídeo em baixa latência com ferramentas integradas para suas sessões.</p>
         </div>
@@ -303,10 +302,43 @@
         <div class="user-home-card">
           <div class="lobby-card-glow"></div>
 
+          <!-- Barra fixa exibida quando o Menu Inicial é aberto sem sair da chamada -->
+          <div id="in-call-active-banner" class="in-call-active-banner hidden" role="region" aria-label="Chamada em andamento">
+            <div class="in-call-banner-info">
+              <span class="in-call-banner-dot" aria-hidden="true"></span>
+              <div class="in-call-banner-text">
+                <span class="in-call-banner-kicker">Em chamada</span>
+                <span class="in-call-banner-room" id="in-call-banner-room-name">Sala RPG</span>
+              </div>
+            </div>
+            <div class="in-call-banner-actions">
+              <button type="button" class="in-call-banner-icon-btn" id="btn-banner-toggle-mic" title="Mutar / Desmutar Microfone" aria-label="Mutar ou desmutar microfone">
+                <svg id="banner-icon-mic-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                <svg id="banner-icon-mic-off" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              </button>
+              <button type="button" class="in-call-banner-icon-btn" id="btn-banner-toggle-deafen" title="Ensurdecer (Mutar áudio e mic)" aria-label="Ensurdecer">
+                <svg id="banner-icon-deafen-off" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                <svg id="banner-icon-deafen-on" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+              </button>
+              <button type="button" class="in-call-banner-icon-btn is-danger" id="btn-banner-leave-call" title="Sair da chamada" aria-label="Sair da chamada">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="23" y1="1" x2="1" y2="23"/></svg>
+              </button>
+              <button type="button" class="in-call-banner-return-btn" id="btn-return-to-call-cameras" title="Voltar para as câmeras da chamada">
+                <span>Voltar</span>
+              </button>
+            </div>
+          </div>
+
           <!-- Topo da Página do Usuário -->
           <header class="user-home-header">
             <div class="user-home-profile">
-              <div class="user-home-avatar" id="user-home-avatar-badge" aria-hidden="true">A</div>
+              <button type="button" class="user-home-avatar" id="user-home-avatar-badge" title="Escolher foto de perfil ou avatar" aria-label="Escolher foto de perfil ou avatar">
+                <span class="user-home-avatar-letter" id="user-home-avatar-letter">A</span>
+                <img class="user-home-avatar-img" id="user-home-avatar-img" alt="Sua foto de perfil" referrerpolicy="no-referrer" style="display: none;" />
+                <span class="user-home-avatar-edit-cue" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                </span>
+              </button>
               <div class="user-home-profile-info">
                 <div class="user-home-name-row">
                   <span class="user-home-name" id="user-home-display-name" title="Toque 5x ou Ctrl+Shift+M para alternar Modo Mestre">Aventureiro</span>
@@ -460,6 +492,10 @@
       <!-- Top Call Header -->
       <header class="call-header">
         <div class="room-identity">
+          <button class="btn btn-secondary btn-icon-only btn-call-open-home" id="btn-call-open-home" aria-expanded="false" aria-controls="user-home-screen" data-tooltip="Início, Salas & Amigos (sem sair da chamada)" title="Abrir Início, Perfil, Salas e Amigos sem sair da chamada" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+            <span id="call-home-unread-badge" class="call-home-unread-badge hidden">0</span>
+          </button>
           <div class="room-name-badge">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             <span id="call-room-title">Sala RPG</span>
@@ -677,6 +713,12 @@
             <div class="mobile-menu-divider"></div>
 
             <div class="mobile-menu-actions">
+              <button type="button" class="mobile-menu-item" id="mobile-menu-open-home">
+                <span class="mobile-menu-item-icon">🏠</span>
+                <span class="mobile-menu-item-label">Início, Salas & Amigos</span>
+                <span class="mobile-menu-item-badge hidden" id="mobile-home-unread-badge">0</span>
+              </button>
+
               <button type="button" class="mobile-menu-item" id="mobile-menu-chat">
                 <span class="mobile-menu-item-icon">💬</span>
                 <span class="mobile-menu-item-label">Chat da Sala</span>
@@ -1080,7 +1122,7 @@
                 <div style="font-weight: 700; font-size: 13.5px; color: #ffffff;" id="general-platform-name">Sussurro RPG</div>
                 <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" id="general-platform-status">Modo Nativo Desktop com Bandeja</div>
               </div>
-              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.1.3</span>
+              <span class="update-ready-tag" id="general-platform-badge" style="font-size: 12px; padding: 4px 10px; border-radius: 6px;">v2.1.4</span>
             </div>
           </div>
         </div>
@@ -1169,8 +1211,8 @@
 
             <div class="form-group" style="margin-top: 10px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px;">
               <label class="role-option" style="cursor: pointer;">
-                <input type="radio" name="noise-suppression-mode" value="rnnoise" checked style="accent-color: var(--accent-blurple);" />
-                <span><strong>1: Supressor Neural (RNNoise IA)</strong> <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">— Remove chuva, trânsito, latidos e ventilador</span></span>
+                <input type="radio" name="noise-suppression-mode" value="native" checked style="accent-color: var(--accent-blurple);" />
+                <span><strong>1: Supressor de ruído</strong> <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">— Supressor nativo do Chromium/sistema (leve e sem cortes)</span></span>
               </label>
 
               <label class="role-option" style="cursor: pointer;">
@@ -1182,19 +1224,6 @@
                 <input type="radio" name="noise-suppression-mode" value="noisegate" style="accent-color: var(--accent-blurple);" />
                 <span><strong>3: Portão de ruído (Noise Gate)</strong> <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">— Corte simples por volume mínimo</span></span>
               </label>
-            </div>
-
-            <div class="form-group" style="margin-bottom: 0;" id="noise-suppression-aggressiveness-group">
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                <label class="form-label" style="margin: 0;" for="slider-noise-aggressiveness">Agressividade do Supressor Neural:</label>
-                <span id="noise-aggressiveness-val" style="font-family: monospace; font-size: 13px; font-weight: 700; color: var(--accent-blurple);">40% • Moderado</span>
-              </div>
-              <input type="range" id="slider-noise-aggressiveness" class="tile-volume-slider" min="10" max="100" value="40" step="5" />
-              <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-                <span>10% Suave (preserva sussurros)</span>
-                <span>40% Moderado (Padrão)</span>
-                <span>100% Máximo (cães, chuva e rua)</span>
-              </div>
             </div>
 
             <div class="form-group" style="margin-bottom: 0; display: none;" id="noise-gate-slider-group">
@@ -1369,7 +1398,56 @@
               </div>
             </div>
 
-            <!-- 2. CÂMERA (ENTRE PLANOS DE FUNDO E ACESSÓRIOS NO MODO NORMAL, OU NA LATERAL EM TELA CHEIA) -->
+            <!-- 2. FOTO DE PERFIL & AVATAR REATIVO (SEGUNDO DA LISTA, APÓS PLANO DE FUNDO E ANTES DE ACESSÓRIOS) -->
+            <div class="ice-card filters-section-avatar" id="filters-section-avatar" style="margin-top: 14px;">
+              <div class="ice-card-header">
+                <span class="ice-title">Foto de Perfil &amp; Avatar</span>
+                <button type="button" class="btn btn-secondary" id="btn-reload-avatars-folder" style="font-size: 11px; padding: 3px 8px;" title="Atualizar fotos da pasta public/avatars">
+                  <span>🔄 Atualizar da Pasta</span>
+                </button>
+              </div>
+
+              <div class="avatar-presets-caption">Escolha uma foto pronta do aplicativo ou envie a sua personalizada:</div>
+              <div class="avatar-cards-grid" id="avatar-presets-grid"></div>
+
+              <div class="avatar-custom-row">
+                <div class="avatar-preview-col">
+                  <div id="pngtuber-preview-container" class="pngtuber-preview-box">
+                    <img id="pngtuber-preview-img" src="" alt="Avatar" referrerpolicy="no-referrer" style="display: none;" />
+                    <div id="pngtuber-placeholder" style="font-size: 32px;">⚔️</div>
+                    <div id="pngtuber-preview-accessory" class="tile-accessory-overlay hidden"></div>
+                  </div>
+                  <button type="button" class="btn btn-secondary" id="btn-test-pngtuber-voice" style="font-size: 10.5px; padding: 3px 8px; border-radius: 4px;">
+                    <span>🎙️ Testar Fala</span>
+                  </button>
+                </div>
+
+                <div class="avatar-controls-col">
+                  <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
+                    <label class="btn btn-primary" style="font-size: 12px; padding: 6px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                      <span>📁 Enviar Foto Personalizada</span>
+                      <input type="file" id="input-upload-avatar" accept="image/png,image/jpeg,image/webp,image/gif" style="display: none;" />
+                    </label>
+                    <button type="button" class="btn btn-secondary" id="btn-remove-custom-avatar" style="font-size: 12px; padding: 6px 12px;">
+                      <span>Remover</span>
+                    </button>
+                  </div>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px; line-height: 1.35;">PNG, JPG, WEBP ou GIF • Reduzido automaticamente até <strong>384×384 px</strong> (máx. <strong>160 KB</strong>, GIF até 220 KB)</div>
+                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px;">
+                    <label class="role-option" style="cursor: pointer; font-size: 12px;">
+                      <input type="checkbox" id="check-pngtuber-bounce" checked style="accent-color: var(--accent-blurple);" />
+                      <span>Pulinho ao falar</span>
+                    </label>
+                    <label class="role-option" style="cursor: pointer; font-size: 12px;">
+                      <input type="checkbox" id="check-pngtuber-glow" checked style="accent-color: var(--accent-blurple);" />
+                      <span>Aura brilhante na voz</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3. CÂMERA (NA LATERAL EM TELA CHEIA) -->
             <div class="ice-card filters-section-cam" id="filters-camera-card" style="margin-top: 14px; background: rgba(14, 16, 22, 0.85); border: 1px solid rgba(56, 189, 248, 0.35);">
               <div class="ice-card-header">
                 <span class="ice-title">Câmera</span>
@@ -1412,7 +1490,7 @@
               </div>
             </div>
 
-            <!-- 3. ACESSÓRIOS -->
+            <!-- 4. ACESSÓRIOS -->
             <div class="ice-card filters-section-acc" style="margin-top: 14px;">
               <div class="ice-card-header">
                 <span class="ice-title">Acessórios</span>
@@ -1532,49 +1610,6 @@
                     <input type="file" id="input-upload-accessory" accept="image/png,image/webp" style="display: none;" />
                   </label>
                   <button type="button" class="btn btn-secondary hidden" id="btn-remove-custom-acc" style="font-size: 11.5px; padding: 5px 8px;">✕</button>
-                </div>
-              </div>
-            </div>
-
-            <!-- 4. AVATAR REATIVO (PNGTUBER) -->
-            <div class="ice-card filters-section-avatar" style="margin-top: 14px;">
-              <div class="ice-card-header">
-                <span class="ice-title">Avatar Reativo (PNGTuber)</span>
-              </div>
-
-              <div style="display: grid; grid-template-columns: auto 1fr; gap: 16px; align-items: center;">
-                <div style="display: flex; flex-direction: column; align-items: center; gap: 6px;">
-                  <div id="pngtuber-preview-container" class="pngtuber-preview-box">
-                    <img id="pngtuber-preview-img" src="" alt="Avatar" style="display: none;" />
-                    <div id="pngtuber-placeholder" style="font-size: 32px;">⚔️</div>
-                    <div id="pngtuber-preview-accessory" class="tile-accessory-overlay hidden"></div>
-                  </div>
-                  <button type="button" class="btn btn-secondary" id="btn-test-pngtuber-voice" style="font-size: 10.5px; padding: 3px 8px; border-radius: 4px;">
-                    <span>🎙️ Testar Fala</span>
-                  </button>
-                </div>
-
-                <div>
-                  <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
-                    <label class="btn btn-primary" style="font-size: 12px; padding: 6px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-                      <span>📁 Imagem do Personagem</span>
-                      <input type="file" id="input-upload-avatar" accept="image/png,image/jpeg,image/webp,image/gif" style="display: none;" />
-                    </label>
-                    <button type="button" class="btn btn-secondary" id="btn-remove-custom-avatar" style="font-size: 12px; padding: 6px 12px;">
-                      <span>Remover</span>
-                    </button>
-                  </div>
-                  <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px; line-height: 1.35;">PNG, JPG, WEBP ou GIF • Reduzido automaticamente até <strong>384×384 px</strong> (máx. <strong>160 KB</strong>, GIF até 220 KB)</div>
-                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px;">
-                    <label class="role-option" style="cursor: pointer; font-size: 12px;">
-                      <input type="checkbox" id="check-pngtuber-bounce" checked style="accent-color: var(--accent-blurple);" />
-                      <span>Pulinho ao falar</span>
-                    </label>
-                    <label class="role-option" style="cursor: pointer; font-size: 12px;">
-                      <input type="checkbox" id="check-pngtuber-glow" checked style="accent-color: var(--accent-blurple);" />
-                      <span>Aura brilhante na voz</span>
-                    </label>
-                  </div>
                 </div>
               </div>
             </div>
@@ -1704,10 +1739,10 @@
                 <div>
                   <div style="font-weight: 700; font-size: 16px; color: var(--text-normal); display: flex; align-items: center; gap: 8px;">
                     <span>Sussurro RPG</span>
-                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.1.3</span>
+                    <span id="version-pill-badge" class="tag-free" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); font-size: 11px;">v2.1.4</span>
                   </div>
                   <div style="font-size: 13px; color: var(--text-muted); margin-top: 2px;" id="version-current-text">
-                    Versão atual: <strong>v2.1.3</strong>
+                    Versão atual: <strong>v2.1.4</strong>
                   </div>
                 </div>
               </div>
@@ -1868,11 +1903,11 @@
           <div class="version-compare-card">
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Sua versão instalada:</span>
-              <span class="version-badge your-ver" id="mismatch-your-version">v2.1.3</span>
+              <span class="version-badge your-ver" id="mismatch-your-version">v2.1.4</span>
             </div>
             <div class="version-compare-row">
               <span class="version-label" style="font-size: 12px; color: var(--text-muted);">Versão requerida na chamada:</span>
-              <span class="version-badge room-ver" id="mismatch-room-version">v2.1.3</span>
+              <span class="version-badge room-ver" id="mismatch-room-version">v2.1.4</span>
             </div>
           </div>
           <p class="warning-help-text">
@@ -1942,7 +1977,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title" id="update-modal-title">Atualização Pronta</h2>
-          <span id="update-modal-version-tag" class="update-ready-tag">v2.1.3</span>
+          <span id="update-modal-version-tag" class="update-ready-tag">v2.1.4</span>
         </div>
 
         <p class="update-ready-desc" id="update-modal-desc">
@@ -2002,7 +2037,7 @@
       <div class="update-ready-content">
         <div class="update-ready-header">
           <h2 class="update-ready-title">Instalar Sussurro RPG</h2>
-          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.1.3</span>
+          <span class="update-ready-tag" style="border-color: rgba(34, 197, 94, 0.45); color: #4ade80; background: rgba(34, 197, 94, 0.15);">v2.1.4</span>
         </div>
 
         <p class="update-ready-desc">

@@ -38,608 +38,9 @@ function compareAppVersions(v1, v2) {
   return 0;
 }
 
-let _rnnoiseLoadPromise = null;
-export async function ensureRnnoiseLoaded() {
-  if (!_rnnoiseLoadPromise) {
-    _rnnoiseLoadPromise = (async () => {
-      let mod = null;
-      try {
-        mod = await import('@shiguredo/rnnoise-wasm');
-      } catch (primaryErr) {
-        try {
-          const fallbackPath = './node_modules/@shiguredo/rnnoise-wasm/dist/rnnoise.js';
-          mod = await import(/* @vite-ignore */ fallbackPath);
-        } catch (fallbackErr) {
-          throw primaryErr || fallbackErr;
-        }
-      }
-      if (!mod || !mod.Rnnoise) {
-        throw new Error('Módulo Rnnoise indisponível');
-      }
-      return mod.Rnnoise.load();
-    })().catch((err) => {
-      _rnnoiseLoadPromise = null;
-      throw err;
-    });
-  }
-  return _rnnoiseLoadPromise;
-}
-
-/**
- * Cria um nó de processamento neural RNNoise + Portão VAD calibrável pela agressividade (10% a 100%).
- * Usa AudioWorklet com ring buffer em thread dedicada de áudio (com fallback automático para
- * ScriptProcessorNode de 2048 amostras) para eliminar estalos de interface e desvios de clock.
- */
-export async function createRnnoiseAudioNode(audioContext, getConfig) {
-  const rnnoise = await ensureRnnoiseLoaded();
-  if (audioContext.state === 'closed') {
-    throw new Error('AudioContext encerrado antes de iniciar RNNoise');
-  }
-
-  const frameSize = rnnoise.frameSize || 480;
-  const primaryState = rnnoise.createDenoiseState();
-
-  const srcRate = audioContext.sampleRate || 48000;
-  const targetRate = 48000;
-  const needsResample = Math.abs(srcRate - targetRate) > 1;
-  const frameBuf = new Float32Array(frameSize);
-
-  let vadEma = 0;
-  let gateOpen = false;
-  let hangoverCounter = 0;
-  let currentGateGain = 0.0;
-  let destroyed = false;
-  let prevEnabled = null;
-
-  // Envelope suave em 48kHz (~8ms de ataque, ~55ms de decaimento) para zerar estalos na abertura/fechamento do portão
-  const gateAttackCoeff = 1 - Math.exp(-1 / (targetRate * 0.008));
-  const gateReleaseCoeff = 1 - Math.exp(-1 / (targetRate * 0.055));
-
-  const softLimitSample = (s) => {
-    if (!Number.isFinite(s)) return 0;
-    const abs = Math.abs(s);
-    if (abs <= 0.88) return s;
-    const excess = (abs - 0.88) / 0.12;
-    const limited = 0.88 + 0.11 * Math.tanh(excess);
-    return s < 0 ? -limited : limited;
-  };
-
-  const metrics = {
-    vad: 0,
-    vadEma: 0,
-    gateOpen: true,
-    denoisedRms: 0,
-    updatedAt: 0
-  };
-
-  const resetDspState = () => {
-    vadEma = 0;
-    gateOpen = false;
-    hangoverCounter = 0;
-    currentGateGain = 0.0;
-  };
-
-  const processRnnoiseFrame = (inSamples, outSamples) => {
-    const cfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
-    const enabled = !!cfg.enabled;
-    const aggressiveness = Math.max(10, Math.min(100, Number(cfg.aggressiveness) || 40));
-    const micGainFactor = Math.max(1.0, Math.min(3.0, (Number(cfg.micGain) || 160) / 100));
-
-    if (enabled !== prevEnabled) {
-      prevEnabled = enabled;
-      if (!enabled) resetDspState();
-    }
-
-    if (!enabled) {
-      outSamples.set(inSamples);
-      metrics.gateOpen = true;
-      metrics.updatedAt = Date.now();
-      return;
-    }
-
-    for (let i = 0; i < frameSize; i++) {
-      const s = inSamples[i];
-      const clamped = Number.isFinite(s) ? (s > 1 ? 1 : s < -1 ? -1 : s) : 0;
-      frameBuf[i] = clamped * 32767.0;
-    }
-
-    const effectiveVad = primaryState.processFrame(frameBuf);
-
-    let sumSq = 0;
-    for (let i = 0; i < frameSize; i++) {
-      const s = softLimitSample(frameBuf[i] / 32767.0);
-      frameBuf[i] = s;
-      sumSq += s * s;
-    }
-    const denoisedRms = Math.sqrt(sumSq / frameSize);
-
-    const a = aggressiveness / 100; // 0.10 .. 1.00
-    const openVadThreshold = 0.12 + a * 0.44; // 0.164 .. 0.560 (evita cortar consoantes/finais de frase)
-    const closeVadThreshold = openVadThreshold * 0.55; // Histerese suave evita picotar sílabas baixas
-    const rmsFloor = (0.00025 + a * 0.0022) / micGainFactor;
-    const attackAlpha = 0.72 - a * 0.34;
-    const hangoverFrames = Math.round(68 - a * 30); // ~650ms .. 380ms
-    const closedFloor = a >= 0.55 ? 0.0 : (1 - a / 0.55) * 0.05;
-
-    vadEma = vadEma * (1 - attackAlpha) + effectiveVad * attackAlpha;
-    const activeThreshold = gateOpen ? closeVadThreshold : openVadThreshold;
-    const isSpeechFrame =
-      (vadEma >= activeThreshold && denoisedRms >= rmsFloor) ||
-      (effectiveVad >= Math.min(0.88, openVadThreshold + 0.08) && denoisedRms >= rmsFloor * 1.25);
-
-    if (isSpeechFrame) {
-      gateOpen = true;
-      hangoverCounter = hangoverFrames;
-    } else if (hangoverCounter > 0) {
-      hangoverCounter--;
-      gateOpen = true;
-    } else {
-      gateOpen = false;
-    }
-
-    const targetGain = gateOpen ? 1.0 : closedFloor;
-    const rampCoeff = targetGain > currentGateGain ? gateAttackCoeff : gateReleaseCoeff;
-
-    for (let i = 0; i < frameSize; i++) {
-      currentGateGain += (targetGain - currentGateGain) * rampCoeff;
-      outSamples[i] = frameBuf[i] * currentGateGain;
-    }
-
-    metrics.vad = effectiveVad;
-    metrics.vadEma = vadEma;
-    metrics.gateOpen = gateOpen;
-    metrics.denoisedRms = denoisedRms;
-    metrics.updatedAt = Date.now();
-  };
-
-  // Caminho principal: AudioWorkletNode em thread dedicada de áudio + bridge de 480 amostras sem alocação contínua
-  if (typeof AudioWorkletNode !== 'undefined' && audioContext.audioWorklet && typeof URL?.createObjectURL === 'function') {
-    const workletCode = `
-      class RnnoiseBridgeProcessor extends AudioWorkletProcessor {
-        constructor(options) {
-          super();
-          const opts = (options && options.processorOptions) || {};
-          this.frameSize = opts.frameSize || 480;
-          this.targetRate = 48000;
-          this.srcRate = sampleRate || 48000;
-          this.needsResample = Math.abs(this.srcRate - this.targetRate) > 1;
-          this.stepIn = this.srcRate / this.targetRate;
-          this.stepOut = this.targetRate / this.srcRate;
-
-          this.ringSize = 16384;
-          this.ringMask = 16383;
-          this.inRing = new Float32Array(this.ringSize);
-          this.inWrite = 0;
-          this.inRead = 0;
-          this.inCount = 0;
-
-          this.outRing = new Float32Array(this.ringSize);
-          this.outWrite = 0;
-          this.outRead = 0;
-          this.outCount = 0;
-
-          this.rawInBuf = new Float32Array(4096);
-          this.rawInLen = 0;
-          this.inPhase = 0;
-
-          this.outPhase = 0;
-          this.prebufferSamples = this.frameSize * 3; // ~30ms de folga anti-jitter contra micro-travas de UI
-          this.maxOutSamples = this.frameSize * 20; // ~200ms teto tolerante antes de aparar fila
-          this.primed = false;
-
-          this.enabled = opts.enabled !== false;
-          this.destroyed = false;
-          this.wetMix = 0.0;
-          this.fadeInGain = 0.0;
-          this.lastOutSample = 0.0;
-          this.inFlight = 0;
-          this.underrunCount = 0;
-
-          // Pool pré-alocado de buffers transferíveis (zero alocação/GC dentro de process())
-          this.freeFrames = [];
-          for (let i = 0; i < 28; i++) {
-            this.freeFrames.push(new Float32Array(this.frameSize));
-          }
-
-          this.port.onmessage = (event) => {
-            const msg = event.data;
-            if (!msg) return;
-            if (msg.type === 'destroy') {
-              this.destroyed = true;
-              return;
-            }
-            if (msg.type === 'config') {
-              const nextEnabled = !!msg.enabled;
-              if (nextEnabled !== this.enabled) {
-                this.enabled = nextEnabled;
-                if (!nextEnabled) {
-                  this.inWrite = this.inRead = this.inCount = 0;
-                  this.outWrite = this.outRead = this.outCount = 0;
-                  this.rawInLen = 0;
-                  this.inPhase = 0;
-                  this.outPhase = 0;
-                  this.primed = false;
-                  this.fadeInGain = 0.0;
-                  this.inFlight = 0;
-                  this.underrunCount = 0;
-                }
-              }
-              return;
-            }
-            if (msg instanceof Float32Array) {
-              if (this.inFlight > 0) this.inFlight--;
-              const len = msg.length;
-              for (let i = 0; i < len; i++) {
-                this.outRing[this.outWrite] = msg[i];
-                this.outWrite = (this.outWrite + 1) & this.ringMask;
-              }
-              if (len === this.frameSize && this.freeFrames.length < 36) {
-                this.freeFrames.push(msg);
-              }
-              this.outCount += len;
-              if (this.outCount > this.maxOutSamples) {
-                const targetCount = this.frameSize * 6;
-                const trim = this.outCount - targetCount;
-                this.outRead = (this.outRead + trim) & this.ringMask;
-                this.outCount -= trim;
-                this.outPhase = 0;
-                this.fadeInGain = Math.max(0.65, this.fadeInGain);
-              }
-              if (!this.primed && this.outCount >= this.prebufferSamples) {
-                this.primed = true;
-              }
-            }
-          };
-        }
-
-        _pushIn48k(s) {
-          if (this.inCount >= this.ringSize - 1) {
-            this.inRead = (this.inRead + this.frameSize) & this.ringMask;
-            this.inCount -= this.frameSize;
-          }
-          this.inRing[this.inWrite] = s;
-          this.inWrite = (this.inWrite + 1) & this.ringMask;
-          this.inCount++;
-        }
-
-        process(inputs, outputs) {
-          const outCh = outputs[0] && outputs[0][0];
-          if (!outCh) return true;
-          const n = outCh.length;
-
-          if (this.destroyed) {
-            outCh.fill(0);
-            return false;
-          }
-
-          const inCh = inputs[0] && inputs[0][0];
-          if (this.enabled) {
-            if (!this.needsResample) {
-              if (inCh) {
-                for (let i = 0; i < inCh.length; i++) {
-                  this._pushIn48k(inCh[i]);
-                }
-              } else {
-                for (let i = 0; i < n; i++) this._pushIn48k(0);
-              }
-            } else {
-              const srcLen = inCh ? inCh.length : n;
-              if (this.rawInLen + srcLen <= this.rawInBuf.length) {
-                if (inCh) this.rawInBuf.set(inCh, this.rawInLen);
-                else this.rawInBuf.fill(0, this.rawInLen, this.rawInLen + srcLen);
-                this.rawInLen += srcLen;
-              }
-              while (this.inPhase + 1 < this.rawInLen) {
-                const idx = this.inPhase | 0;
-                const frac = this.inPhase - idx;
-                const s0 = this.rawInBuf[idx];
-                const s1 = this.rawInBuf[idx + 1];
-                this._pushIn48k(s0 + (s1 - s0) * frac);
-                this.inPhase += this.stepIn;
-              }
-              const consumedIn = Math.min(this.rawInLen, Math.floor(this.inPhase));
-              if (consumedIn > 0) {
-                this.rawInBuf.copyWithin(0, consumedIn, this.rawInLen);
-                this.rawInLen -= consumedIn;
-                this.inPhase -= consumedIn;
-              }
-            }
-
-            while (this.inCount >= this.frameSize) {
-              if (this.inFlight >= 16) {
-                // Thread principal momentaneamente congestionada: descarta quadro antigo antes de acumular atraso
-                this.inRead = (this.inRead + this.frameSize) & this.ringMask;
-                this.inCount -= this.frameSize;
-                continue;
-              }
-              const frame = this.freeFrames.length > 0 ? this.freeFrames.pop() : new Float32Array(this.frameSize);
-              for (let i = 0; i < this.frameSize; i++) {
-                frame[i] = this.inRing[this.inRead];
-                this.inRead = (this.inRead + 1) & this.ringMask;
-              }
-              this.inCount -= this.frameSize;
-              this.inFlight++;
-              this.port.postMessage(frame, [frame.buffer]);
-            }
-          }
-
-          const targetWet = this.enabled ? 1.0 : 0.0;
-          const mixStep = 1.0 / 192.0; // ~4ms crossfade entre bypass e RNNoise
-
-          for (let i = 0; i < n; i++) {
-            if (this.wetMix < targetWet) {
-              this.wetMix = Math.min(targetWet, this.wetMix + mixStep);
-            } else if (this.wetMix > targetWet) {
-              this.wetMix = Math.max(targetWet, this.wetMix - mixStep);
-            }
-
-            let wetSample = 0.0;
-            if (this.primed) {
-              if (!this.needsResample) {
-                if (this.outCount > 0) {
-                  this.underrunCount = 0;
-                  wetSample = this.outRing[this.outRead];
-                  this.outRead = (this.outRead + 1) & this.ringMask;
-                  this.outCount--;
-                  if (this.fadeInGain < 1.0) {
-                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.015);
-                    wetSample = this.lastOutSample * (1.0 - this.fadeInGain) + wetSample * this.fadeInGain;
-                  }
-                  this.lastOutSample = wetSample;
-                } else {
-                  // Micro sub-fluxo: atenua suavemente sem zerar fadeInGain bruscamente
-                  this.underrunCount++;
-                  this.lastOutSample *= 0.992;
-                  wetSample = this.lastOutSample;
-                  if (this.underrunCount > 240) {
-                    this.fadeInGain = Math.max(0.0, this.fadeInGain - 0.01);
-                  }
-                }
-              } else {
-                const idx0 = Math.floor(this.outPhase);
-                if (idx0 + 1 < this.outCount) {
-                  this.underrunCount = 0;
-                  const frac = this.outPhase - idx0;
-                  const s0 = this.outRing[(this.outRead + idx0) & this.ringMask];
-                  const s1 = this.outRing[(this.outRead + idx0 + 1) & this.ringMask];
-                  wetSample = s0 + (s1 - s0) * frac;
-                  this.outPhase += this.stepOut;
-                  if (this.fadeInGain < 1.0) {
-                    this.fadeInGain = Math.min(1.0, this.fadeInGain + 0.015);
-                    wetSample = this.lastOutSample * (1.0 - this.fadeInGain) + wetSample * this.fadeInGain;
-                  }
-                  this.lastOutSample = wetSample;
-                } else {
-                  this.underrunCount++;
-                  this.lastOutSample *= 0.992;
-                  wetSample = this.lastOutSample;
-                  if (this.underrunCount > 240) {
-                    this.fadeInGain = Math.max(0.0, this.fadeInGain - 0.01);
-                  }
-                }
-              }
-            }
-
-            const drySample = inCh ? inCh[i] : 0.0;
-            outCh[i] = drySample * (1.0 - this.wetMix) + wetSample * this.wetMix;
-          }
-
-          if (this.primed && this.needsResample) {
-            const consumedOut = Math.min(Math.max(0, this.outCount - 1), Math.floor(this.outPhase));
-            if (consumedOut > 0) {
-              this.outRead = (this.outRead + consumedOut) & this.ringMask;
-              this.outCount -= consumedOut;
-              this.outPhase -= consumedOut;
-            }
-          }
-
-          return true;
-        }
-      }
-      registerProcessor('rnnoise-bridge-processor', RnnoiseBridgeProcessor);
-    `;
-
-    let blobUrl = null;
-    try {
-      blobUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
-      await audioContext.audioWorklet.addModule(blobUrl);
-      if (destroyed || audioContext.state === 'closed') {
-        throw new Error('AudioContext fechado durante addModule');
-      }
-      const initialCfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
-      let lastPostedEnabled = !!initialCfg.enabled;
-      const workletNode = new AudioWorkletNode(audioContext, 'rnnoise-bridge-processor', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [1],
-        processorOptions: {
-          frameSize,
-          enabled: lastPostedEnabled
-        }
-      });
-
-      const cfgInterval = setInterval(() => {
-        if (destroyed) {
-          clearInterval(cfgInterval);
-          return;
-        }
-        const cfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
-        const nextEnabled = !!cfg.enabled;
-        if (nextEnabled !== lastPostedEnabled) {
-          lastPostedEnabled = nextEnabled;
-          try { workletNode.port.postMessage({ type: 'config', enabled: nextEnabled }); } catch (e) {}
-        }
-      }, 60);
-
-      workletNode.port.onmessage = (event) => {
-        if (destroyed) return;
-        const inFrame = event.data;
-        if (!(inFrame instanceof Float32Array) || inFrame.length !== frameSize) return;
-        processRnnoiseFrame(inFrame, inFrame);
-        try {
-          workletNode.port.postMessage(inFrame, [inFrame.buffer]);
-        } catch (e) {}
-      };
-
-      return {
-        node: workletNode,
-        getMetrics: () => metrics,
-        destroy: () => {
-          if (destroyed) return;
-          destroyed = true;
-          clearInterval(cfgInterval);
-          try { workletNode.port.postMessage({ type: 'destroy' }); } catch (e) {}
-          try { workletNode.port.onmessage = null; } catch (e) {}
-          try { workletNode.disconnect(); } catch (e) {}
-          try { primaryState.destroy(); } catch (e) {}
-        }
-      };
-    } catch (workletErr) {
-      console.warn('[WebRTC] AudioWorklet RNNoise indisponível, usando ScriptProcessor 2048:', workletErr);
-    } finally {
-      if (blobUrl) {
-        try { URL.revokeObjectURL(blobUrl); } catch (e) {}
-      }
-    }
-  }
-
-  // Fallback resiliente: ScriptProcessorNode de 2048 amostras (~42ms) sem cortes abruptos em sub-fluxo
-  const bufferSize = 2048;
-  const scriptNode = audioContext.createScriptProcessor(bufferSize, 1, 1);
-
-  const inQueue = new Float32Array(32768);
-  let inLen = 0;
-  const initialSeed = Math.max(frameSize, Math.ceil(bufferSize * (targetRate / srcRate)) + frameSize);
-  const outQueue = new Float32Array(32768);
-  let outLen = Math.min(outQueue.length - bufferSize, initialSeed);
-  outQueue.fill(0, 0, outLen);
-
-  const rawInQueue = new Float32Array(8192);
-  let rawInLen = 0;
-  const tmpInFrame = new Float32Array(frameSize);
-  const tmpOutFrame = new Float32Array(frameSize);
-  let inPhase = 0;
-  let outPhase = 0;
-  let lastOutSample = 0;
-
-  const resetQueues = () => {
-    inLen = 0;
-    outLen = Math.min(outQueue.length - bufferSize, initialSeed);
-    outQueue.fill(0, 0, outLen);
-    rawInLen = 0;
-    inPhase = 0;
-    outPhase = 0;
-    lastOutSample = 0;
-    resetDspState();
-  };
-
-  scriptNode.onaudioprocess = (event) => {
-    const input = event.inputBuffer.getChannelData(0);
-    const output = event.outputBuffer.getChannelData(0);
-
-    if (destroyed) {
-      output.fill(0);
-      return;
-    }
-
-    const cfg = (typeof getConfig === 'function' ? getConfig() : null) || {};
-    const enabled = !!cfg.enabled;
-
-    if (!enabled) {
-      if (inLen > 0) resetQueues();
-      output.set(input);
-      metrics.gateOpen = true;
-      return;
-    }
-
-    if (!needsResample) {
-      const space = inQueue.length - inLen;
-      const toCopy = Math.min(input.length, space);
-      if (toCopy > 0) {
-        inQueue.set(input.subarray(0, toCopy), inLen);
-        inLen += toCopy;
-      }
-    } else {
-      const stepIn = srcRate / targetRate;
-      const spaceRaw = rawInQueue.length - rawInLen;
-      const toCopyRaw = Math.min(input.length, spaceRaw);
-      if (toCopyRaw > 0) {
-        rawInQueue.set(input.subarray(0, toCopyRaw), rawInLen);
-        rawInLen += toCopyRaw;
-      }
-      while (inPhase + 1 < rawInLen && inLen < inQueue.length) {
-        const idx0 = Math.floor(inPhase);
-        const frac = inPhase - idx0;
-        inQueue[inLen++] = rawInQueue[idx0] + (rawInQueue[idx0 + 1] - rawInQueue[idx0]) * frac;
-        inPhase += stepIn;
-      }
-      const consumedIn = Math.min(rawInLen, Math.floor(inPhase));
-      if (consumedIn > 0) {
-        rawInQueue.copyWithin(0, consumedIn, rawInLen);
-        rawInLen -= consumedIn;
-        inPhase -= consumedIn;
-      }
-    }
-
-    while (inLen >= frameSize) {
-      tmpInFrame.set(inQueue.subarray(0, frameSize));
-      inQueue.copyWithin(0, frameSize, inLen);
-      inLen -= frameSize;
-
-      processRnnoiseFrame(tmpInFrame, tmpOutFrame);
-
-      if (outLen + frameSize <= outQueue.length) {
-        outQueue.set(tmpOutFrame, outLen);
-        outLen += frameSize;
-      }
-    }
-
-    if (!needsResample) {
-      const available = Math.min(output.length, outLen);
-      if (available > 0) {
-        output.set(outQueue.subarray(0, available), 0);
-        lastOutSample = output[available - 1];
-        outQueue.copyWithin(0, available, outLen);
-        outLen -= available;
-      }
-      for (let i = available; i < output.length; i++) {
-        lastOutSample *= 0.985;
-        output[i] = lastOutSample;
-      }
-    } else {
-      const stepOut = targetRate / srcRate;
-      for (let i = 0; i < output.length; i++) {
-        const idx0 = Math.floor(outPhase);
-        if (idx0 + 1 < outLen) {
-          const frac = outPhase - idx0;
-          output[i] = outQueue[idx0] + (outQueue[idx0 + 1] - outQueue[idx0]) * frac;
-          lastOutSample = output[i];
-          outPhase += stepOut;
-        } else {
-          lastOutSample *= 0.985;
-          output[i] = lastOutSample;
-        }
-      }
-      const consumed = Math.min(Math.max(0, outLen - 1), Math.floor(outPhase));
-      if (consumed > 0) {
-        outQueue.copyWithin(0, consumed, outLen);
-        outLen -= consumed;
-        outPhase -= consumed;
-      }
-    }
-  };
-
-  return {
-    node: scriptNode,
-    getMetrics: () => metrics,
-    destroy: () => {
-      if (destroyed) return;
-      destroyed = true;
-      try { scriptNode.onaudioprocess = null; } catch (e) {}
-      try { scriptNode.disconnect(); } catch (e) {}
-      try { primaryState.destroy(); } catch (e) {}
-    }
-  };
+function normalizeNoiseSuppressionMode(mode) {
+  if (mode === 'noisegate' || mode === 'none' || mode === 'native') return mode;
+  return 'native';
 }
 
 const STORAGE_KEY_ICE = 'tavern_rtc_ice_servers';
@@ -894,22 +295,17 @@ export class TavernWebRTC {
     this.localTabInterval = null;
     this.versionCheckTimer = null;
 
-    // Supressão de ruído (RNNoise / Noise Gate / Nenhum), agressividade e ganho de microfone
-    this.noiseSuppressionMode = options.noiseSuppressionMode || 'rnnoise';
+    // Supressão de ruído (Nativo Chromium / Noise Gate / Mic aberto) e ganho de microfone
+    this.noiseSuppressionMode = normalizeNoiseSuppressionMode(options.noiseSuppressionMode);
     this.noiseGateThreshold = options.noiseGateThreshold !== undefined ? options.noiseGateThreshold : 14;
-    this.noiseSuppressionAggressiveness = options.noiseSuppressionAggressiveness !== undefined
-      ? Math.max(10, Math.min(100, Number(options.noiseSuppressionAggressiveness) || 40))
-      : 40;
     this.micGain = options.micGain !== undefined ? Math.max(50, Math.min(300, Number(options.micGain) || 160)) : 160;
     this.highpassFilter = null;
     this.micBoostGain = null;
     this.micCompressor = null;
     this.micLimiter = null;
-    this.rnnoiseProcessor = null;
-    this._rnnoiseAttachToken = 0;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.1.3';
+    this.appVersion = options.appVersion || '2.1.4';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -1149,12 +545,11 @@ export class TavernWebRTC {
 
     const isExplicitAudioId = !!(this.selectedAudioDeviceId && this.selectedAudioDeviceId !== 'default' && this.selectedAudioDeviceId !== 'communications');
     const effectiveAudioDeviceId = isExplicitAudioId ? await this.resolveAudioDeviceId(this.selectedAudioDeviceId) : null;
-    const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
+    const isNativeNs = this.noiseSuppressionMode === 'native';
     const isGate = this.noiseSuppressionMode === 'noisegate';
     const useEcho = this.noiseSuppressionMode !== 'none';
-    // Em RNNoise neural, desligamos AGC e NS nativo do navegador para não amplificar chuva/trânsito nem distorcer o espectro antes da IA
     const useBrowserAgc = isGate;
-    const useBrowserNs = false;
+    const useBrowserNs = isNativeNs;
     const audioConstraints = {
       ...(effectiveAudioDeviceId ? { deviceId: { exact: effectiveAudioDeviceId } } : {}),
       echoCancellation: useEcho,
@@ -1163,7 +558,7 @@ export class TavernWebRTC {
       googEchoCancellation: useEcho,
       googAutoGainControl: useBrowserAgc,
       googNoiseSuppression: useBrowserNs,
-      googHighpassFilter: isRnnoise || isGate,
+      googHighpassFilter: isNativeNs || isGate,
       googTypingNoiseDetection: false
     };
 
@@ -1302,10 +697,11 @@ export class TavernWebRTC {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       return { ok: false, error: new Error('getUserMedia indisponível') };
     }
+    const isNativeNs = this.noiseSuppressionMode === 'native';
     const isGate = this.noiseSuppressionMode === 'noisegate';
     const useEcho = this.noiseSuppressionMode !== 'none';
     const useBrowserAgc = isGate;
-    const useBrowserNs = false;
+    const useBrowserNs = isNativeNs;
     const isExplicitAudioId = !!(this.selectedAudioDeviceId && this.selectedAudioDeviceId !== 'default' && this.selectedAudioDeviceId !== 'communications');
 
     let newStream = null;
@@ -1317,6 +713,10 @@ export class TavernWebRTC {
           echoCancellation: useEcho,
           noiseSuppression: useBrowserNs,
           autoGainControl: useBrowserAgc,
+          googEchoCancellation: useEcho,
+          googAutoGainControl: useBrowserAgc,
+          googNoiseSuppression: useBrowserNs,
+          googHighpassFilter: isNativeNs || isGate,
           googTypingNoiseDetection: false
         },
         video: false
@@ -1458,68 +858,16 @@ export class TavernWebRTC {
 
   _getEffectiveHighpassFreq() {
     if (this.noiseSuppressionMode === 'none') return 10;
-    if (this.noiseSuppressionMode === 'noisegate') return 80;
-    const a = (this.noiseSuppressionAggressiveness || 40) / 100;
-    return Math.round(70 + a * 90); // 79Hz (10%) -> 106Hz (40%) -> 160Hz (100%)
-  }
-
-  _rewireAudioChain() {
-    if (!this.highpassFilter || !this.micBoostGain) return;
-    try { this.highpassFilter.disconnect(); } catch (e) {}
-    if (this.rnnoiseProcessor?.node) {
-      try { this.rnnoiseProcessor.node.disconnect(); } catch (e) {}
-    }
-
-    if (this.noiseSuppressionMode === 'rnnoise' && this.rnnoiseProcessor?.node) {
-      this.highpassFilter.connect(this.rnnoiseProcessor.node);
-      this.rnnoiseProcessor.node.connect(this.micBoostGain);
-    } else {
-      this.highpassFilter.connect(this.micBoostGain);
-    }
-  }
-
-  async _attachRnnoiseProcessorIfNeeded() {
-    const ctx = this.audioContext;
-    if (!ctx || this.noiseSuppressionMode !== 'rnnoise') return;
-    if (this.rnnoiseProcessor?.node) {
-      this._rewireAudioChain();
-      return;
-    }
-
-    const token = ++this._rnnoiseAttachToken;
-    try {
-      const proc = await createRnnoiseAudioNode(ctx, () => ({
-        enabled: this.noiseSuppressionMode === 'rnnoise' && !this.isBackgroundAudioMode,
-        aggressiveness: this.noiseSuppressionAggressiveness,
-        micGain: this.micGain
-      }));
-      if (token !== this._rnnoiseAttachToken || this.audioContext !== ctx || this._leftRoom) {
-        proc.destroy();
-        return;
-      }
-      this.rnnoiseProcessor = proc;
-      this._rewireAudioChain();
-      console.log('[WebRTC] Supressor Neural RNNoise ativado (agressividade: ' + this.noiseSuppressionAggressiveness + '%, sampleRate: ' + ctx.sampleRate + 'Hz)');
-    } catch (err) {
-      console.warn('[WebRTC] Falha ao iniciar RNNoise WASM, mantendo filtro calibrado de reserva:', err);
-      const hardwareTrack = this.rawAudioTrack || this.localStream?.getAudioTracks()[0];
-      if (hardwareTrack && typeof hardwareTrack.applyConstraints === 'function') {
-        hardwareTrack.applyConstraints({ noiseSuppression: true }).catch(() => {});
-      }
-    }
+    if (this.noiseSuppressionMode === 'noisegate') return 75;
+    return 65; // 'native'
   }
 
   /**
    * Monitora amplitude de áudio para acender o anel verde de voz ativa (estilo Discord)
-   * e processa o Supressor Neural RNNoise / Noise Gate.
+   * e processa ganho do microfone / Noise Gate.
    */
   setupAudioAnalyser(stream) {
     try {
-      this._rnnoiseAttachToken++;
-      if (this.rnnoiseProcessor) {
-        this.rnnoiseProcessor.destroy();
-        this.rnnoiseProcessor = null;
-      }
       if (this.audioContext) {
         this.audioContext.close().catch(() => {});
       }
@@ -1549,7 +897,7 @@ export class TavernWebRTC {
       this.highpassFilter.type = 'highpass';
       this.highpassFilter.frequency.setValueAtTime(this._getEffectiveHighpassFreq(), this.audioContext.currentTime);
 
-      // Pré-amplificador de microfone (aplicado DEPOIS da IA RNNoise para não amplificar ruído bruto)
+      // Pré-amplificador de microfone
       this.micBoostGain = this.audioContext.createGain();
       this.micBoostGain.gain.setValueAtTime(Math.max(0.5, Math.min(3.0, (Number(this.micGain) || 160) / 100)), this.audioContext.currentTime);
 
@@ -1582,7 +930,7 @@ export class TavernWebRTC {
       this.micLimiter.curve = limiterCurve;
       this.micLimiter.oversample = '2x';
 
-      // Analisador após RNNoise + ganho para refletir somente voz limpa
+      // Analisador após filtro passa-altas + ganho
       this.analyser = this.audioContext.createAnalyser();
       this.analyser.fftSize = 1024;
       const timeData = new Float32Array(this.analyser.fftSize);
@@ -1591,9 +939,9 @@ export class TavernWebRTC {
       this.audioDestination = this.audioContext.createMediaStreamDestination();
 
       // CONEXÃO DE ÁUDIO:
-      // source -> highpass -> [rnnoiseNode (se ativo)] -> micBoostGain -> analyser & noiseGateGain -> compressor -> limiter -> destino
+      // source -> highpass -> micBoostGain -> analyser & noiseGateGain -> compressor -> limiter -> destino
       source.connect(this.highpassFilter);
-      this._rewireAudioChain();
+      this.highpassFilter.connect(this.micBoostGain);
       this.micBoostGain.connect(this.analyser);
       this.micBoostGain.connect(this.noiseGateGain);
       this.noiseGateGain.connect(this.micCompressor);
@@ -1605,10 +953,6 @@ export class TavernWebRTC {
       silentPull.gain.setValueAtTime(0, this.audioContext.currentTime);
       this.analyser.connect(silentPull);
       silentPull.connect(this.audioContext.destination);
-
-      if (this.noiseSuppressionMode === 'rnnoise') {
-        this._attachRnnoiseProcessorIfNeeded();
-      }
 
       const processedTrack = this.audioDestination.stream.getAudioTracks()[0];
       if (processedTrack) {
@@ -1688,72 +1032,40 @@ export class TavernWebRTC {
         const level = rms * 100; // Precisão contínua em ponto flutuante (0 a 100+)
 
         const isGateMode = this.noiseSuppressionMode === 'noisegate';
-        const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
+        const isNativeNs = this.noiseSuppressionMode === 'native';
         const isNone = this.noiseSuppressionMode === 'none';
 
         let openThreshold = 1.0;
         let closeThreshold = 0.45;
         let hangoverMs = 600;
-        let voiceActive = false;
 
-        if (isRnnoise && this.rnnoiseProcessor && !this.isBackgroundAudioMode) {
-          const rnMetrics = this.rnnoiseProcessor.getMetrics();
-          const rnRecentlyUpdated = (now - rnMetrics.updatedAt) < 400;
-          if (rnRecentlyUpdated) {
-            gateIsOpen = !!rnMetrics.gateOpen;
-            voiceActive = gateIsOpen && level >= 0.35;
-          } else {
-            openThreshold = 1.2 + (this.noiseSuppressionAggressiveness / 100) * 3.0;
-            closeThreshold = Math.max(0.4, openThreshold * 0.45);
-            hangoverMs = Math.round(520 - (this.noiseSuppressionAggressiveness / 100) * 300);
-            const activeThreshold = gateIsOpen ? closeThreshold : openThreshold;
-            if (level >= activeThreshold) {
-              lastSpokeTime = now;
-              gateIsOpen = true;
-            } else if (now - lastSpokeTime >= hangoverMs) {
-              gateIsOpen = false;
-            }
-            voiceActive = gateIsOpen;
-          }
-        } else {
-          if (isRnnoise) {
-            // Fallback enquanto WASM inicializa ou em segundo plano
-            const a = (this.noiseSuppressionAggressiveness || 40) / 100;
-            openThreshold = 1.0 + a * 2.8;
-            closeThreshold = Math.max(0.4, openThreshold * 0.45);
-            hangoverMs = Math.round(520 - a * 300);
-          } else if (isGateMode) {
-            openThreshold = 0.6 + (this.noiseGateThreshold * 0.12);
-            closeThreshold = Math.max(0.35, openThreshold * 0.42);
-            hangoverMs = 850;
-          }
-
-          const activeThreshold = gateIsOpen ? closeThreshold : openThreshold;
-          if (level >= activeThreshold) {
-            lastSpokeTime = now;
-            gateIsOpen = true;
-          } else if (now - lastSpokeTime >= hangoverMs) {
-            gateIsOpen = false;
-          }
-          voiceActive = isNone ? (level >= openThreshold || now - lastSpokeTime < 500) : gateIsOpen;
+        if (isGateMode) {
+          openThreshold = 0.6 + (this.noiseGateThreshold * 0.12);
+          closeThreshold = Math.max(0.35, openThreshold * 0.42);
+          hangoverMs = 850;
         }
+
+        const activeThreshold = gateIsOpen ? closeThreshold : openThreshold;
+        if (level >= activeThreshold) {
+          lastSpokeTime = now;
+          gateIsOpen = true;
+        } else if (now - lastSpokeTime >= hangoverMs) {
+          gateIsOpen = false;
+        }
+        const voiceActive = isGateMode ? gateIsOpen : (level >= openThreshold || now - lastSpokeTime < 500);
 
         if (this.audioContext && this.noiseGateGain) {
           let nextGainTarget = 1.0;
           let nextTau = 0.012;
-          if (isNone || this.isBackgroundAudioMode) {
-            nextGainTarget = 1.0;
-            nextTau = 0.012;
-          } else if (isRnnoise && this.rnnoiseProcessor) {
-            // Em RNNoise neural ativo, o próprio processador já aplica o portão VAD com envelope suave sem cliques
+          if (isNone || isNativeNs || this.isBackgroundAudioMode) {
             nextGainTarget = 1.0;
             nextTau = 0.012;
           } else if (gateIsOpen) {
             nextGainTarget = 1.0;
             nextTau = 0.008;
           } else {
-            nextGainTarget = isRnnoise && this.noiseSuppressionAggressiveness >= 45 ? 0.0 : 0.03;
-            nextTau = 0.085;
+            nextGainTarget = 0.12;
+            nextTau = 0.11;
           }
           if (nextGainTarget !== lastGateGainTarget) {
             lastGateGainTarget = nextGainTarget;
@@ -1765,7 +1077,7 @@ export class TavernWebRTC {
           this.processedAudioTrack.enabled = !this.userInfo.audioMuted;
         }
 
-        this.onNoiseGateState((isGateMode || isRnnoise) ? gateIsOpen : true, Math.round(level), openThreshold);
+        this.onNoiseGateState(isGateMode ? gateIsOpen : true, Math.round(level), openThreshold);
 
         if (voiceActive !== wasSpeaking) {
           wasSpeaking = voiceActive;
@@ -1780,28 +1092,19 @@ export class TavernWebRTC {
   }
 
   /**
-   * Altera o modo de supressão de ruído ('noisegate', 'none', 'rnnoise')
+   * Altera o modo de supressão de ruído ('native', 'noisegate', 'none')
    */
   setNoiseSuppressionMode(mode) {
-    this.noiseSuppressionMode = mode;
-    const isRnnoise = mode === 'rnnoise';
-    const isGate = mode === 'noisegate';
-    const useEcho = mode !== 'none';
+    const normalized = normalizeNoiseSuppressionMode(mode);
+    this.noiseSuppressionMode = normalized;
+    const isNativeNs = normalized === 'native';
+    const isGate = normalized === 'noisegate';
+    const useEcho = normalized !== 'none';
     const useBrowserAgc = isGate;
-    const useBrowserNs = false;
+    const useBrowserNs = isNativeNs;
 
     if (this.highpassFilter && this.audioContext) {
       this.highpassFilter.frequency.setTargetAtTime(this._getEffectiveHighpassFreq(), this.audioContext.currentTime, 0.02);
-    }
-
-    if (isRnnoise) {
-      if (this.rnnoiseProcessor?.node) {
-        this._rewireAudioChain();
-      } else {
-        this._attachRnnoiseProcessorIfNeeded();
-      }
-    } else {
-      this._rewireAudioChain();
     }
 
     // Aplica constraints na trilha crua do hardware (rawAudioTrack), nunca na trilha processada do Web Audio
@@ -1814,27 +1117,11 @@ export class TavernWebRTC {
         googNoiseSuppression: useBrowserNs,
         googEchoCancellation: useEcho,
         googAutoGainControl: useBrowserAgc,
-        googHighpassFilter: isRnnoise || isGate,
+        googHighpassFilter: isNativeNs || isGate,
         googTypingNoiseDetection: false
       }).catch(() => {});
     }
-    if (this.noiseWorkletNode) {
-      try {
-        this.noiseWorkletNode.port.postMessage({ mode });
-      } catch (e) {}
-    }
-    return mode;
-  }
-
-  /**
-   * Define o nível de agressividade do supressor neural RNNoise (10% a 100%)
-   */
-  setNoiseSuppressionAggressiveness(aggressiveness) {
-    this.noiseSuppressionAggressiveness = Math.max(10, Math.min(100, Number(aggressiveness) || 40));
-    if (this.highpassFilter && this.audioContext) {
-      this.highpassFilter.frequency.setTargetAtTime(this._getEffectiveHighpassFreq(), this.audioContext.currentTime, 0.02);
-    }
-    return this.noiseSuppressionAggressiveness;
+    return normalized;
   }
 
   /**
@@ -1862,11 +1149,11 @@ export class TavernWebRTC {
   async switchAudioDevice(deviceId) {
     this.selectedAudioDeviceId = deviceId;
     const effectiveDeviceId = await this.resolveAudioDeviceId(deviceId);
-    const isRnnoise = this.noiseSuppressionMode === 'rnnoise';
+    const isNativeNs = this.noiseSuppressionMode === 'native';
     const isGate = this.noiseSuppressionMode === 'noisegate';
     const useEcho = this.noiseSuppressionMode !== 'none';
     const useBrowserAgc = isGate;
-    const useBrowserNs = false;
+    const useBrowserNs = isNativeNs;
     try {
       const newStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -1877,7 +1164,7 @@ export class TavernWebRTC {
           googEchoCancellation: useEcho,
           googAutoGainControl: useBrowserAgc,
           googNoiseSuppression: useBrowserNs,
-          googHighpassFilter: isRnnoise || isGate,
+          googHighpassFilter: isNativeNs || isGate,
           googTypingNoiseDetection: false
         }
       });
@@ -6324,12 +5611,6 @@ export class TavernWebRTC {
     if (this.audioMeterInterval) {
       clearInterval(this.audioMeterInterval);
       this.audioMeterInterval = null;
-    }
-
-    this._rnnoiseAttachToken++;
-    if (this.rnnoiseProcessor) {
-      this.rnnoiseProcessor.destroy();
-      this.rnnoiseProcessor = null;
     }
 
     this.stopAdaptiveNetworkMonitor();

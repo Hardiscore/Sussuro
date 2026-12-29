@@ -1,5 +1,5 @@
-// Sussurro RPG - Service Worker v2.1.3 (Network-First Auto-Updating PWA)
-const CACHE_NAME = 'sussurro-rpg-v2.1.3';
+// Sussurro RPG - Service Worker v2.1.4 (Network-First Auto-Updating PWA)
+const CACHE_NAME = 'sussurro-rpg-v2.1.4';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -8,8 +8,7 @@ const ASSETS_TO_CACHE = [
   '/pwa-192x192.png',
   '/pwa-512x512.png',
   '/pwa-maskable-512x512.png',
-  '/apple-touch-icon.png',
-  '/noise-suppressor.js'
+  '/apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {

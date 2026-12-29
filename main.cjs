@@ -184,11 +184,12 @@ function verifyFirebaseAdminToken(idToken, uid, dbUrl) {
       }
       const listRes = await checkEndpoint(`/admins.json?shallow=true&auth=${encodeURIComponent(idToken)}`);
       if (listRes.statusCode === 200) {
-        return resolve({ allowed: true, revoked: false });
+        return resolve({ allowed: true, revoked: false, tokenExpired: false });
       }
-      const explicitlyDenied = listRes.statusCode === 401 || listRes.statusCode === 403;
-      resolve({ allowed: false, revoked: explicitlyDenied });
-    })().catch(() => resolve({ allowed: false, revoked: false }));
+      const tokenExpired = listRes.statusCode === 401;
+      const explicitlyDenied = listRes.statusCode === 403;
+      resolve({ allowed: false, revoked: explicitlyDenied, tokenExpired });
+    })().catch(() => resolve({ allowed: false, revoked: false, tokenExpired: false }));
   });
 }
 
@@ -358,14 +359,16 @@ function bringMainWindowToFront() {
     mainWindow.show();
   }
   const wasAlwaysOnTop = mainWindow.isAlwaysOnTop();
-  if (!wasAlwaysOnTop) {
+  if (!wasAlwaysOnTop && !isCallAlwaysOnTop) {
     mainWindow.setAlwaysOnTop(true);
+  } else if (isCallAlwaysOnTop) {
+    reassertCallAlwaysOnTop({ moveTop: true });
   }
   mainWindow.moveTop();
   mainWindow.focus();
-  if (!wasAlwaysOnTop) {
+  if (!wasAlwaysOnTop && !isCallAlwaysOnTop) {
     setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow && !mainWindow.isDestroyed() && !isCallAlwaysOnTop) {
         mainWindow.setAlwaysOnTop(false);
       }
     }, 100);
@@ -597,6 +600,9 @@ function createWindow() {
   });
 
   mainWindow.on('resize', () => {
+    if (isCallAlwaysOnTop) {
+      scheduleCallAlwaysOnTopReassert({ delays: [60] });
+    }
     if (isProgrammaticWindowResize || !mainWindow || mainWindow.isDestroyed()) return;
     if (desktopWindowMode === 'compact' && !mainWindow.isMaximized()) {
       const b = mainWindow.getBounds();
@@ -607,15 +613,54 @@ function createWindow() {
     }
   });
 
+  // Mantém a janela fixada mesmo ao clicar nela, usar Alt+Tab ou alternar foco sobre apps em tela cheia
+  mainWindow.on('focus', () => {
+    if (!isCallAlwaysOnTop) return;
+    reassertCallAlwaysOnTop({ moveTop: true, forceCycle: true });
+    scheduleCallAlwaysOnTopReassert({ delays: [70, 200], allowFocusCycle: true });
+  });
+
+  mainWindow.on('blur', () => {
+    if (!isCallAlwaysOnTop) return;
+    // Ao clicar de volta no app em fullscreen ou alternar via Alt+Tab, reimpõe z-order sem roubar foco
+    reassertCallAlwaysOnTop({ moveTop: false, forceCycle: true });
+    scheduleCallAlwaysOnTopReassert({ delays: [70, 200], allowFocusCycle: true });
+  });
+
+  mainWindow.on('show', () => {
+    if (!isCallAlwaysOnTop) return;
+    reassertCallAlwaysOnTop({ moveTop: true, forceCycle: true });
+    scheduleCallAlwaysOnTopReassert({ delays: [80, 220], allowFocusCycle: true });
+  });
+
+  mainWindow.on('restore', () => {
+    if (!isCallAlwaysOnTop) return;
+    reassertCallAlwaysOnTop({ moveTop: true, forceCycle: true });
+    scheduleCallAlwaysOnTopReassert({ delays: [80, 220], allowFocusCycle: true });
+  });
+
+  mainWindow.on('leave-full-screen', () => {
+    if (!isCallAlwaysOnTop) return;
+    reassertCallAlwaysOnTop({ moveTop: true, forceCycle: true });
+    scheduleCallAlwaysOnTopReassert({ delays: [80, 220] });
+  });
+
+  mainWindow.on('moved', () => {
+    if (!isCallAlwaysOnTop) return;
+    scheduleCallAlwaysOnTopReassert({ delays: [60] });
+  });
+
   mainWindow.on('close', (event) => {
     if (!isQuitting && minimizeToTray) {
       event.preventDefault();
       mainWindow.hide();
       return false;
     }
+    stopCallAlwaysOnTopGuard();
   });
 
   mainWindow.on('closed', () => {
+    stopCallAlwaysOnTopGuard();
     rendererInviteReady = false;
     mainWindow = null;
     if (isQuitting || !minimizeToTray) {
@@ -2140,14 +2185,108 @@ let userManualCompactWidth = null;
 let userManualCompactHeight = null;
 let isProgrammaticWindowResize = false;
 let isCallAlwaysOnTop = false;
+let callAlwaysOnTopTimers = [];
+let callAlwaysOnTopWatchdog = null;
+let lastAlwaysOnTopReassertAt = 0;
+
+function clearCallAlwaysOnTopTimers() {
+  while (callAlwaysOnTopTimers.length) {
+    clearTimeout(callAlwaysOnTopTimers.pop());
+  }
+}
+
+function stopCallAlwaysOnTopGuard() {
+  clearCallAlwaysOnTopTimers();
+  if (callAlwaysOnTopWatchdog) {
+    clearInterval(callAlwaysOnTopWatchdog);
+    callAlwaysOnTopWatchdog = null;
+  }
+}
+
+function setTopmostScreenSaverLevel(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.setAlwaysOnTop(true, 'screen-saver', 1);
+  } catch (_) {
+    try {
+      win.setAlwaysOnTop(true, 'screen-saver');
+    } catch (__) {
+      try { win.setAlwaysOnTop(true); } catch (___) {}
+    }
+  }
+  try {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  } catch (_) {}
+}
+
+function reassertCallAlwaysOnTop({ moveTop = false, forceCycle = false } = {}) {
+  if (!isCallAlwaysOnTop || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible() || mainWindow.isMinimized()) return;
+
+  const now = Date.now();
+  if (forceCycle && now - lastAlwaysOnTopReassertAt >= 90) {
+    lastAlwaysOnTopReassertAt = now;
+    try {
+      // No Windows, alternar false->true força o DWM a recolocar o HWND no topo da pilha HWND_TOPMOST
+      // acima de jogos/apps em tela cheia sem roubar o foco de teclado (SWP_NOACTIVATE).
+      mainWindow.setAlwaysOnTop(false);
+    } catch (_) {}
+  }
+
+  setTopmostScreenSaverLevel(mainWindow);
+
+  if (moveTop && mainWindow.isFocused()) {
+    try { mainWindow.moveTop(); } catch (_) {}
+  }
+}
+
+function scheduleCallAlwaysOnTopReassert({ delays = [80, 220], allowFocusCycle = false } = {}) {
+  clearCallAlwaysOnTopTimers();
+  if (!isCallAlwaysOnTop) return;
+  for (const delay of delays) {
+    const t = setTimeout(() => {
+      if (!isCallAlwaysOnTop || !mainWindow || mainWindow.isDestroyed()) return;
+      if (!mainWindow.isVisible() || mainWindow.isMinimized()) return;
+      const shouldForce = allowFocusCycle || !mainWindow.isAlwaysOnTop();
+      reassertCallAlwaysOnTop({ moveTop: mainWindow.isFocused(), forceCycle: shouldForce });
+    }, delay);
+    callAlwaysOnTopTimers.push(t);
+  }
+}
+
+function startCallAlwaysOnTopGuard() {
+  if (callAlwaysOnTopWatchdog) return;
+  callAlwaysOnTopWatchdog = setInterval(() => {
+    if (!isCallAlwaysOnTop || !mainWindow || mainWindow.isDestroyed()) {
+      stopCallAlwaysOnTopGuard();
+      return;
+    }
+    if (!mainWindow.isVisible() || mainWindow.isMinimized()) return;
+    if (!mainWindow.isAlwaysOnTop()) {
+      reassertCallAlwaysOnTop({ moveTop: mainWindow.isFocused(), forceCycle: true });
+    } else {
+      setTopmostScreenSaverLevel(mainWindow);
+    }
+  }, 900);
+}
 
 function applyCallAlwaysOnTop(enabled) {
   isCallAlwaysOnTop = !!enabled;
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!isCallAlwaysOnTop) stopCallAlwaysOnTopGuard();
+    return false;
+  }
   try {
     if (isCallAlwaysOnTop) {
-      mainWindow.setAlwaysOnTop(true, 'floating');
+      setTopmostScreenSaverLevel(mainWindow);
+      if (mainWindow.isFocused()) {
+        try { mainWindow.moveTop(); } catch (_) {}
+      }
+      startCallAlwaysOnTopGuard();
+      scheduleCallAlwaysOnTopReassert({ delays: [80, 220] });
     } else {
+      stopCallAlwaysOnTopGuard();
+      try { mainWindow.setVisibleOnAllWorkspaces(false); } catch (_) {}
       mainWindow.setAlwaysOnTop(false);
     }
   } catch (e) {
@@ -2353,11 +2492,11 @@ ipcMain.handle('sync-admin-devtools-access', async (event, payload = {}) => {
   enforceDevToolsPolicyOnWindow(mainWindow);
   if (adminWindow && !adminWindow.isDestroyed()) {
     enforceDevToolsPolicyOnWindow(adminWindow);
-    if (!isAdminDevToolsAllowed && verifyRes.revoked) {
+    if (!isAdminDevToolsAllowed && verifyRes.revoked && !verifyRes.tokenExpired) {
       try { adminWindow.close(); } catch (e) {}
     }
   }
-  return { allowed: isAdminDevToolsAllowed };
+  return { allowed: isAdminDevToolsAllowed, tokenExpired: !!verifyRes.tokenExpired };
 });
 
 ipcMain.handle('toggle-admin-devtools', async (event, payload = {}) => {
@@ -2946,9 +3085,11 @@ ipcMain.handle('get-custom-assets', () => {
     const validImgRegex = /\.(png|jpe?g|webp|svg)$/i;
     const bgDir = path.join(__dirname, 'public', 'backgrounds');
     const accDir = path.join(__dirname, 'public', 'accessories');
+    const avatarDir = path.join(__dirname, 'public', 'avatars');
 
     let backgrounds = [];
     let accessories = [];
+    let avatars = [];
 
     if (fs.existsSync(bgDir)) {
       backgrounds = fs.readdirSync(bgDir).filter(f => validImgRegex.test(f)).map(file => ({
@@ -2977,10 +3118,19 @@ ipcMain.handle('get-custom-assets', () => {
       });
     }
 
-    return { success: true, backgrounds, accessories };
+    if (fs.existsSync(avatarDir)) {
+      avatars = fs.readdirSync(avatarDir).filter(f => validImgRegex.test(f)).map(file => ({
+        id: file.replace(/\.[^/.]+$/, "").toLowerCase().replace(/[^a-z0-9_-]/g, "_"),
+        name: file.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").replace(/\b\w/g, l => l.toUpperCase()),
+        fileName: file,
+        url: 'public/avatars/' + file
+      }));
+    }
+
+    return { success: true, backgrounds, accessories, avatars };
   } catch (err) {
     console.warn('[Assets] Erro ao escanear pastas locais no Electron:', err);
-    return { success: false, backgrounds: [], accessories: [] };
+    return { success: false, backgrounds: [], accessories: [], avatars: [] };
   }
 });
 
