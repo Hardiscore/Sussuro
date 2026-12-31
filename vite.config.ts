@@ -69,7 +69,7 @@ export default defineConfig(() => {
                 request.destination === 'document',
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'sussurro-app-shell-v2.1.4',
+                cacheName: 'sussurro-app-shell-v2.1.5',
                 networkTimeoutSeconds: 4,
                 cacheableResponse: {
                   statuses: [0, 200],

@@ -762,7 +762,7 @@ const StorageService = {
 const MAX_PARTICIPANTS = 15;
 
 // Versão Oficial do Sussurro RPG
-export const APP_VERSION = '2.1.4';
+export const APP_VERSION = '2.1.5';
 
 // Identidade na Microsoft Store (usada para abrir a página/atualização direto na Loja)
 const STORE_PRODUCT_ID = '9N16VHNVZF6P';
@@ -6719,10 +6719,13 @@ function reattachPeerAudio(peerId, stream) {
   const audioTracks = audioStream.getAudioTracks ? audioStream.getAudioTracks() : [];
   const primaryAudioTrack = audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null;
   const trackId = primaryAudioTrack ? primaryAudioTrack.id : null;
-  if (audio.srcObject !== audioStream || audio._boundAudioTrackId !== trackId) {
-    audio.srcObject = audioStream;
-    audio._boundAudioTrackId = trackId;
+  // Força rebind mesmo quando a instância de MediaStream é a mesma (Chromium ignora srcObject = srcObject)
+  if (audio.srcObject) {
+    try { audio.srcObject = null; } catch (e) {}
   }
+  audio.srcObject = audioStream;
+  audio._boundAudioTrackId = trackId;
+
   const vol = state.peerVolumes[peerId] !== undefined ? state.peerVolumes[peerId] : 100;
   const isMuted = (vol === 0);
   applyRemoteAudioGain(`peer-${peerId}`, audioStream, [audio], vol, isMuted);
@@ -6730,7 +6733,14 @@ function reattachPeerAudio(peerId, stream) {
     const p = audio.play();
     if (p !== undefined) {
       p.catch((err) => {
-        if (err && err.name === 'AbortError') return;
+        if (err && err.name === 'AbortError') {
+          setTimeout(() => {
+            if (audio.isConnected && audio.srcObject === audioStream && audio.paused && !state.isDeafened) {
+              audio.play().catch(() => {});
+            }
+          }, 180);
+          return;
+        }
         const unlock = () => {
           audio.play().catch(() => {});
           window.removeEventListener('click', unlock);
@@ -7073,6 +7083,10 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
     const primaryAudioTrackId = primaryAudioTrack ? primaryAudioTrack.id : null;
     const streamChanged = (audio.srcObject !== audioStream || audio._boundAudioTrackId !== primaryAudioTrackId);
     if (streamChanged) {
+      // Se o MediaStream é o mesmo objeto mas recebeu nova faixa, limpa srcObject antes para o Chromium reconectar o sink de áudio
+      if (audio.srcObject === audioStream && primaryAudioTrackId) {
+        try { audio.srcObject = null; } catch (e) {}
+      }
       audio.srcObject = audioStream;
       audio._boundAudioTrackId = primaryAudioTrackId;
     }
@@ -7094,7 +7108,14 @@ function addOrUpdatePeerTile(peerId, peerInfo, stream) {
       const p = audio.play();
       if (p !== undefined) {
         p.catch(err => {
-          if (err && err.name === 'AbortError') return;
+          if (err && err.name === 'AbortError') {
+            setTimeout(() => {
+              if (audio.isConnected && audio.srcObject === audioStream && audio.paused && !state.isDeafened) {
+                audio.play().catch(() => {});
+              }
+            }, 180);
+            return;
+          }
           console.warn(`[Audio] Autoplay inicial aguardando interação para ${peerId}:`, err.message);
           const unlock = () => {
             audio.play().catch(() => {});

@@ -305,7 +305,7 @@ export class TavernWebRTC {
     this.micLimiter = null;
 
     // Versão do Cliente e Compatibilidade Estrita
-    this.appVersion = options.appVersion || '2.1.4';
+    this.appVersion = options.appVersion || '2.1.5';
     this.userInfo.appVersion = this.appVersion;
 
     // Callbacks do UI
@@ -2855,6 +2855,7 @@ export class TavernWebRTC {
       };
       observerNameChanged = !!(p.peerInfo?.observer && !p.peerInfo?.adminMonitor && userInfo.name && userInfo.name !== p.peerInfo?.name);
       const wasMuted = !!p.peerInfo?.audioMuted;
+      const wasSpeaking = !!p.peerInfo?.isSpeaking;
       const prevVideoOff = p.peerInfo?.videoOff;
       const nextInfo = { ...p.peerInfo, ...userInfo };
       if (Object.prototype.hasOwnProperty.call(userInfo, 'netAlert')) {
@@ -2885,11 +2886,17 @@ export class TavernWebRTC {
       }
 
       p.peerInfo = nextInfo;
-      if (wasMuted && userInfo.audioMuted === false && p.health) {
+      const startedSpeaking = !wasSpeaking && userInfo.isSpeaking === true && nextInfo.audioMuted !== true;
+      if (((wasMuted && userInfo.audioMuted === false) || startedSpeaking) && p.health) {
         p.health.gaveUp = false;
         p.health.cycles = 0;
         p.health.next = 0;
-        p.health.lastProgress = Date.now();
+        if (wasMuted && userInfo.audioMuted === false) {
+          p.health.lastProgress = Date.now();
+        }
+      }
+      if (startedSpeaking && p.sfuAudioHealth) {
+        p.sfuAudioHealth.lastAction = 0;
       }
       if (userInfo.voiceStreamId) p.voiceStreamId = userInfo.voiceStreamId;
       if (userInfo.cameraStreamId) p.cameraStreamId = userInfo.cameraStreamId;
@@ -2926,6 +2933,10 @@ export class TavernWebRTC {
           prevSfuSnapshot.adminMonitor !== !!p.peerInfo?.adminMonitor
         );
         if (sfuChanged) {
+          if (prevSfuSnapshot.sfuSessionId !== (p.peerInfo?.sfuSessionId || null) || prevSfuSnapshot.sfuTracksJson !== nextTracksJson) {
+            this._sfuSubRetryCounts?.delete(`${fromPeerId}:voice`);
+            this._sfuSubRetryCounts?.delete(`${fromPeerId}:camera`);
+          }
           this.scheduleSfuSubscriptionSync();
         }
       }
@@ -4871,6 +4882,10 @@ export class TavernWebRTC {
         (peerData.peerInfo?.observer && (!this.isObserver || this.isAdminMonitor) && !peerData.whisperActive)
       );
 
+      if (bytes > 0) {
+        h.hadBytes = true;
+      }
+
       if (bytes < h.lastBytes) {
         h.lastBytes = bytes;
         h.lastProgress = now;
@@ -4900,8 +4915,11 @@ export class TavernWebRTC {
         peerData.remoteStream &&
         peerData.remoteStream.getAudioTracks().some(t => t.readyState === 'live')
       );
+      const isSpeakingNow = !!peerData.peerInfo?.isSpeaking;
+      // Só assume microfone físico mudo se já chegou áudio antes E o participante não está falando agora
+      const likelyPhysicalMute = (isConnHealthy && isDcOpen && hasLiveAudioTrack && !!h.hadBytes && !isSpeakingNow);
 
-      const waitWindowMs = isConnHealthy ? 12000 : 16000;
+      const waitWindowMs = (isSpeakingNow || !h.hadBytes) ? 7500 : (isConnHealthy ? 12000 : 16000);
       if (now - Math.max(h.lastProgress, h.lastAction || 0) < waitWindowMs) return;
 
       const step = h.next;
@@ -4913,36 +4931,42 @@ export class TavernWebRTC {
       }
       if (h.cycles >= 2) {
         h.gaveUp = true;
-        console.warn(`[WebRTC][áudio] Desisti de reconectar o áudio de ${name} (${pc.connectionState}). Vou tentar de novo se o estado mudar.`);
+        console.warn(`[WebRTC][áudio] Desisti de reconectar o áudio de ${name} (${pc.connectionState}, hadBytes=${!!h.hadBytes}). Vou tentar de novo se o estado mudar.`);
+        if (!h.hadBytes || isSpeakingNow) {
+          this._emitTelemetry('warn', 'webrtc', `Áudio de ${name} permaneceu mudo após tentativas de recuperação`, `state=${pc.connectionState}; hadBytes=${!!h.hadBytes}`);
+        }
         return;
       }
 
       if (step === 0) {
-        console.warn(`[WebRTC][áudio] Sem áudio chegando de ${name} (conexão ${pc.connectionState}). Passo 1: reanexando o áudio na tela.`);
+        console.warn(`[WebRTC][áudio] Sem áudio chegando de ${name} (conexão ${pc.connectionState}, hadBytes=${!!h.hadBytes}). Passo 1: reanexando o áudio na tela.`);
         this.onPeerMediaStalled(peerId, peerData.peerInfo, peerData.remoteStream, 1);
       } else if (step === 1) {
-        if (isConnHealthy && isDcOpen && hasLiveAudioTrack) {
-          // Conexão e DataChannel saudáveis (ex.: microfone físico mudo/silencioso): não reinicia ICE
-          console.log(`[WebRTC][áudio] Conexão com ${name} saudável mas sem áudio (possível mic físico mudo). Mantendo chamada estável.`);
+        if (likelyPhysicalMute) {
+          console.log(`[WebRTC][áudio] Conexão com ${name} saudável mas sem áudio recente (possível mic físico mudo). Mantendo chamada estável.`);
           h.gaveUp = true;
           return;
         }
-        console.warn(`[WebRTC][áudio] Continua sem áudio de ${name}. Passo 2: renegociando a conexão.`);
+        console.warn(`[WebRTC][áudio] Continua sem áudio de ${name} (hadBytes=${!!h.hadBytes}, speaking=${isSpeakingNow}). Passo 2: renegociando a conexão.`);
+        if (!h.hadBytes || isSpeakingNow) {
+          this._emitTelemetry('warn', 'webrtc', `0 bytes de áudio de ${name}; renegociando faixa de voz`, `hadBytes=${!!h.hadBytes}; speaking=${isSpeakingNow}; healthy=${isConnHealthy}`);
+        }
         this.retryNegotiation(peerId, 'sem-audio', !isConnHealthy);
       } else if (step === 2) {
-        if (isConnHealthy && isDcOpen) {
+        if (likelyPhysicalMute) {
           h.gaveUp = true;
           return;
         }
         if (!peerData.isPolite) {
           console.warn(`[WebRTC][áudio] Continua sem áudio de ${name}. Passo 3: recriando a conexão.`);
+          this._emitTelemetry('warn', 'webrtc', `Recriando conexão com ${name} por ausência de áudio`, `hadBytes=${!!h.hadBytes}`);
           await this.rebuildPeerConnection(peerId);
         } else {
           console.warn(`[WebRTC][áudio] Continua sem áudio de ${name}. Passo 3: pedindo para o outro lado recriar/renegociar.`);
           this.sendSignal(peerId, { type: 'renegotiate' }).catch(() => {});
         }
       } else {
-        if (isConnHealthy && isDcOpen) {
+        if (likelyPhysicalMute) {
           h.gaveUp = true;
           return;
         }
@@ -5727,7 +5751,9 @@ export class TavernWebRTC {
       const effType = conn?.effectiveType || '';
       const downlinkMbps = typeof conn?.downlink === 'number' ? conn.downlink : 0;
       const navRtt = typeof conn?.rtt === 'number' ? conn.rtt : 0;
-      const netInfoSlow = !!(
+      const isWeakCellularType = (effType === 'slow-2g' || effType === '2g');
+      const isCellularConn = !!(conn && (conn.type === 'cellular' || conn.saveData === true || isWeakCellularType || effType === '3g'));
+      const rawNetInfoSlow = !!(
         conn && (
           conn.saveData === true ||
           effType === 'slow-2g' ||
@@ -5737,7 +5763,7 @@ export class TavernWebRTC {
           navRtt > 300
         )
       );
-      const netInfoCritical = !!(
+      const rawNetInfoCritical = !!(
         conn && (
           effType === 'slow-2g' ||
           effType === '2g' ||
@@ -5745,6 +5771,8 @@ export class TavernWebRTC {
           navRtt > 520
         )
       );
+      const hasLocalVideoOut = (this.userInfo?.videoOff === false || !!this.isScreenSharing) && !this.isObserver && !this.isAdminMonitor;
+      const isWindowBackgrounded = typeof document !== 'undefined' && (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()));
 
       let summaryRttSum = 0;
       let summaryRttCount = 0;
@@ -5760,7 +5788,7 @@ export class TavernWebRTC {
       let worstProfile = this.hayfaPcMode ? 'low' : 'high';
       const profileRank = { 'high': 0, 'balanced': 1, 'low': 2, 'audio-priority': 3 };
 
-      if (this.isSfuMode && this.sfuPc && this.sfuPc.connectionState === 'connected') {
+      if (this.isSfuMode && this.sfuPc && this.isSfuPeerConnected(this.sfuPc)) {
         for (const peer of this.peers.values()) {
           if (
             peer.remoteStream?.getVideoTracks().some(t => t.readyState === 'live' && !t.muted) ||
@@ -5786,9 +5814,11 @@ export class TavernWebRTC {
         let freezeCount = 0;
         let sfuTotalBytesRecv = 0;
         let sfuTotalBytesSent = 0;
+        let sfuStatsMap = null;
 
         try {
           const stats = await this.sfuPc.getStats();
+          sfuStatsMap = stats;
           stats.forEach(report => {
             if (report.type === 'candidate-pair' && (report.state === 'succeeded' || report.nominated)) {
               if (typeof report.currentRoundTripTime === 'number') {
@@ -5829,6 +5859,10 @@ export class TavernWebRTC {
             }
           });
         } catch (err) {}
+
+        if (sfuStatsMap) {
+          this.checkSfuPeersAudioHealth(sfuStatsMap).catch(() => {});
+        }
 
         if (!this._sfuStatsPrev) {
           this._sfuStatsPrev = {
@@ -5883,7 +5917,10 @@ export class TavernWebRTC {
         const peerLossRatio = Math.max(outLossRatio, inVidLossRatio);
         const peerAudioLossRatio = (deltaInAudRecv + deltaInAudLost) > 12 ? (deltaInAudLost / (deltaInAudRecv + deltaInAudLost)) : 0;
         const avgEncodeMs = deltaFramesEnc > 5 ? ((deltaEncTime / deltaFramesEnc) * 1000) : 0;
-        const cpuStruggling = (qualityLimit === 'cpu' || avgEncodeMs > 42 || deltaFreeze >= 2 || loopLagMs > 650 || deltaFramesDropped >= 25);
+        const visibleFreeze = !isWindowBackgrounded && deltaFreeze >= 2;
+        const visibleDrop = !isWindowBackgrounded && deltaFramesDropped >= 25;
+        const effectiveLoopLagThreshold = isWindowBackgrounded ? 1500 : 650;
+        const cpuStruggling = (qualityLimit === 'cpu' || avgEncodeMs > 46 || visibleFreeze || loopLagMs > effectiveLoopLagThreshold || visibleDrop);
         if (cpuStruggling) {
           anyCpuLimited = true;
           hasRealCpuLag = true;
@@ -5891,7 +5928,9 @@ export class TavernWebRTC {
         if (availOutBitrate > 0) {
           minAvailOutBitrate = minAvailOutBitrate > 0 ? Math.min(minAvailOutBitrate, availOutBitrate) : availOutBitrate;
         }
-        totalInboundFreezeDelta += deltaFreeze;
+        if (!isWindowBackgrounded) {
+          totalInboundFreezeDelta += deltaFreeze;
+        }
 
         if (peerRttCount > 0) {
           summaryRttSum += peerRtt;
@@ -5902,12 +5941,19 @@ export class TavernWebRTC {
         summaryAudioTotal += deltaInAudRecv + deltaInAudLost;
         summaryAudioLost += deltaInAudLost;
 
+        // Se o WebRTC mede ping baixo e sem perdas reais, ignora estimativa HTTP imprecisa de navigator.connection (ex.: downlink/rtt falso no Electron em rede fixa)
+        const sfuWebRtcHealthy = (peerRttCount > 0 && peerRtt < 160 && peerLossRatio < 0.025 && peerAudioLossRatio < 0.015);
+        const peerNetInfoCritical = (sfuWebRtcHealthy && !isWeakCellularType) ? false : rawNetInfoCritical;
+        const peerNetInfoSlow = (sfuWebRtcHealthy && !isWeakCellularType) ? false : rawNetInfoSlow;
+        const criticalBitrateFloor = hasLocalVideoOut ? 220000 : 80000;
+        const slowBitrateFloor = hasLocalVideoOut ? 420000 : 120000;
+
         const isCritical = (
           peerRtt > 420 ||
           peerLossRatio > 0.09 ||
           peerAudioLossRatio > 0.04 ||
-          (availOutBitrate > 0 && availOutBitrate < 220000) ||
-          netInfoCritical ||
+          (availOutBitrate > 0 && availOutBitrate < criticalBitrateFloor) ||
+          peerNetInfoCritical ||
           (this.hayfaPcMode && (cpuStruggling || peerRtt > 260))
         );
         const isSlowOrWeak = (
@@ -5917,8 +5963,8 @@ export class TavernWebRTC {
           qualityLimit === 'cpu' ||
           qualityLimit === 'bandwidth' ||
           cpuStruggling ||
-          (availOutBitrate > 0 && availOutBitrate < 420000) ||
-          netInfoSlow ||
+          (availOutBitrate > 0 && availOutBitrate < slowBitrateFloor) ||
+          peerNetInfoSlow ||
           this.hayfaPcMode
         );
 
@@ -5941,7 +5987,7 @@ export class TavernWebRTC {
           peerLossRatio < 0.015 &&
           qualityLimit === 'none' &&
           !this.hayfaPcMode &&
-          !netInfoSlow
+          !peerNetInfoSlow
         ) {
           sfuTargetProfile = 'high';
         }
@@ -6058,7 +6104,10 @@ export class TavernWebRTC {
           const peerLossRatio = Math.max(outLossRatio, inVidLossRatio);
           const peerAudioLossRatio = (deltaInAudRecv + deltaInAudLost) > 12 ? (deltaInAudLost / (deltaInAudRecv + deltaInAudLost)) : 0;
           const avgEncodeMs = deltaFramesEnc > 5 ? ((deltaEncTime / deltaFramesEnc) * 1000) : 0;
-          const cpuStruggling = (qualityLimit === 'cpu' || avgEncodeMs > 42 || deltaFreeze >= 2 || loopLagMs > 650 || deltaFramesDropped >= 25);
+          const visibleFreeze = !isWindowBackgrounded && deltaFreeze >= 2;
+          const visibleDrop = !isWindowBackgrounded && deltaFramesDropped >= 25;
+          const effectiveLoopLagThreshold = isWindowBackgrounded ? 1500 : 650;
+          const cpuStruggling = (qualityLimit === 'cpu' || avgEncodeMs > 46 || visibleFreeze || loopLagMs > effectiveLoopLagThreshold || visibleDrop);
           if (cpuStruggling) {
             anyCpuLimited = true;
             hasRealCpuLag = true;
@@ -6066,7 +6115,9 @@ export class TavernWebRTC {
           if (availOutBitrate > 0) {
             minAvailOutBitrate = minAvailOutBitrate > 0 ? Math.min(minAvailOutBitrate, availOutBitrate) : availOutBitrate;
           }
-          totalInboundFreezeDelta += deltaFreeze;
+          if (!isWindowBackgrounded) {
+            totalInboundFreezeDelta += deltaFreeze;
+          }
 
           if (peerRttCount > 0) {
             summaryRttSum += peerRtt;
@@ -6077,13 +6128,19 @@ export class TavernWebRTC {
           summaryAudioTotal += deltaInAudRecv + deltaInAudLost;
           summaryAudioLost += deltaInAudLost;
 
+          const peerWebRtcHealthy = (peerRttCount > 0 && peerRtt < 160 && peerLossRatio < 0.025 && peerAudioLossRatio < 0.015);
+          const peerNetInfoCritical = (peerWebRtcHealthy && !isWeakCellularType) ? false : rawNetInfoCritical;
+          const peerNetInfoSlow = (peerWebRtcHealthy && !isWeakCellularType) ? false : rawNetInfoSlow;
+          const criticalBitrateFloor = hasLocalVideoOut ? 220000 : 80000;
+          const slowBitrateFloor = hasLocalVideoOut ? 420000 : 120000;
+
           // Regula qualidade INDIVIDUALMENTE por conexão e protege o áudio quando rede ou CPU apertam
           const isCritical = (
             peerRtt > 420 ||
             peerLossRatio > 0.09 ||
             peerAudioLossRatio > 0.04 ||
-            (availOutBitrate > 0 && availOutBitrate < 220000) ||
-            netInfoCritical ||
+            (availOutBitrate > 0 && availOutBitrate < criticalBitrateFloor) ||
+            peerNetInfoCritical ||
             (this.hayfaPcMode && (cpuStruggling || peerRtt > 260))
           );
           const isSlowOrWeak = (
@@ -6093,8 +6150,8 @@ export class TavernWebRTC {
             qualityLimit === 'cpu' ||
             qualityLimit === 'bandwidth' ||
             cpuStruggling ||
-            (availOutBitrate > 0 && availOutBitrate < 420000) ||
-            netInfoSlow ||
+            (availOutBitrate > 0 && availOutBitrate < slowBitrateFloor) ||
+            peerNetInfoSlow ||
             this.hayfaPcMode
           );
 
@@ -6103,7 +6160,7 @@ export class TavernWebRTC {
             peerTargetProfile = 'audio-priority';
           } else if (isCritical || isSlowOrWeak) {
             peerTargetProfile = 'low';
-          } else if (peerRtt > 0 && peerRtt < 120 && peerLossRatio < 0.015 && qualityLimit === 'none' && !this.hayfaPcMode && !netInfoSlow) {
+          } else if (peerRtt > 0 && peerRtt < 120 && peerLossRatio < 0.015 && qualityLimit === 'none' && !this.hayfaPcMode && !peerNetInfoSlow) {
             peerTargetProfile = 'high';
           }
 
@@ -6121,6 +6178,9 @@ export class TavernWebRTC {
       const avgRtt = summaryRttCount > 0 ? (summaryRttSum / summaryRttCount) : navRtt;
       const avgLoss = summaryDeltaSent > 15 ? (summaryDeltaLost / (summaryDeltaSent + summaryDeltaLost)) : 0;
       const avgAudioLoss = summaryAudioTotal > 15 ? (summaryAudioLost / summaryAudioTotal) : 0;
+      const summaryWebRtcHealthy = (summaryRttCount > 0 && avgRtt < 160 && avgLoss < 0.025 && avgAudioLoss < 0.015);
+      const netInfoCritical = (summaryWebRtcHealthy && !isWeakCellularType) ? false : rawNetInfoCritical;
+      const netInfoSlow = (summaryWebRtcHealthy && !isWeakCellularType) ? false : rawNetInfoSlow;
       const summaryProfile = (summaryRttCount === 0 && !netInfoSlow && !this.hayfaPcMode)
         ? (this.adaptiveProfile || 'balanced')
         : worstProfile;
@@ -6138,12 +6198,13 @@ export class TavernWebRTC {
 
       // Proteção automática contra travamento severo: pausa apenas câmeras remotas se o ÁUDIO ou CPU/decode começarem a engasgar
       if (this.audioPriorityMode && !this.audioOnlyDataSaver && !this.isAdminMonitor) {
+        const criticalLoopLagLimit = isWindowBackgrounded ? 2400 : 1200;
         const criticalAudioThreat = (
           avgAudioLoss > 0.04 ||
           avgRtt > 540 ||
           avgLoss > 0.12 ||
           netInfoCritical ||
-          loopLagMs > 1100 ||
+          loopLagMs > criticalLoopLagLimit ||
           (this.hayfaPcMode && (totalInboundFreezeDelta >= 5 || loopLagMs > 950))
         );
         const recoveredHealthy = (
@@ -6152,7 +6213,7 @@ export class TavernWebRTC {
           avgLoss < 0.03 &&
           !netInfoCritical &&
           totalInboundFreezeDelta === 0 &&
-          loopLagMs < 250
+          loopLagMs < (isWindowBackgrounded ? 900 : 250)
         );
 
         if (!this._autoAudioOnlyPaused) {
@@ -6164,7 +6225,7 @@ export class TavernWebRTC {
               this._healthyNetStrikes = 0;
               this._autoAudioOnlyPaused = true;
               this.adaptiveMetrics.audioPriorityPausedVideo = true;
-              const reason = netInfoCritical ? 'rede-critica' : (avgAudioLoss > 0.04 ? 'perda-audio' : ((anyCpuLimited || loopLagMs > 950) ? 'pc-lento' : 'internet-lenta'));
+              const reason = netInfoCritical ? 'rede-critica' : (avgAudioLoss > 0.04 ? 'perda-audio' : ((anyCpuLimited || loopLagMs > criticalLoopLagLimit) ? 'pc-lento' : 'internet-lenta'));
               console.warn(`[WebRTC][ÁudioPrioridade] Sobrecarga detectada (${reason}). Pausando vídeo recebido para proteger a voz.`);
               if (this.isSfuMode) {
                 this.scheduleSfuSubscriptionSync();
@@ -6227,8 +6288,9 @@ export class TavernWebRTC {
         if (roundedRtt >= 180) reasons.push(`Ping alto: ${roundedRtt} ms`);
         if (audioLossPct >= 1.5) reasons.push(`Perda de áudio: ${audioLossPct}%`);
         if (lossPct >= 3.0) reasons.push(`Perda de pacotes: ${lossPct}%`);
-        if (minAvailOutBitrate > 0 && minAvailOutBitrate < 280000) reasons.push(`Internet lenta (${Math.round(minAvailOutBitrate / 1000)} kbps)`);
-        if (netInfoCritical || (netInfoSlow && roundedRtt >= 120)) reasons.push(`Rede instável (${effType || 'sinal fraco'})`);
+        if (hasLocalVideoOut && minAvailOutBitrate > 0 && minAvailOutBitrate < 280000) reasons.push(`Internet lenta (${Math.round(minAvailOutBitrate / 1000)} kbps)`);
+        const connLabel = (isCellularConn && effType) ? effType : (isWeakCellularType ? effType : 'sinal fraco');
+        if (netInfoCritical || (netInfoSlow && roundedRtt >= 120)) reasons.push(`Rede instável (${connLabel})`);
         if (this._autoAudioOnlyPaused) reasons.push('Áudio priorizado (rede/PC instável)');
         else if (hasRealCpuLag) reasons.push('PC sobrecarregado');
 
@@ -6502,7 +6564,7 @@ export class TavernWebRTC {
         }
         params.degradationPreference = 'balanced';
       } else if (sender.track.kind === 'audio') {
-        const targetBitrate = (profile === 'low' || profile === 'audio-priority' || this.hayfaPcMode) ? 48000 : 64000;
+        const targetBitrate = this.hayfaPcMode ? 48000 : 64000;
         const enc = params.encodings[0];
         if (
           enc.priority === 'high' &&
@@ -6689,6 +6751,7 @@ export class TavernWebRTC {
   }
 
   createSfuVirtualPeer(peerId, peerInfo) {
+    const now = Date.now();
     return {
       isSfuVirtual: true,
       peerId,
@@ -6708,7 +6771,17 @@ export class TavernWebRTC {
       cameraEndGraceExtends: 0,
       audioEndGraceTimer: null,
       audioEndGraceExtends: 0,
-      adaptiveProfile: this.hayfaPcMode ? 'low' : 'balanced'
+      adaptiveProfile: this.hayfaPcMode ? 'low' : 'balanced',
+      sfuAudioHealth: {
+        lastBytes: 0,
+        lastProgress: now,
+        lastAction: 0,
+        recoverStep: 0,
+        resubscribes: 0,
+        missingSyncRecoveries: 0,
+        missingSince: 0,
+        hadBytes: false
+      }
     };
   }
 
@@ -7323,9 +7396,21 @@ export class TavernWebRTC {
     if (this._sfuSyncTimer) clearTimeout(this._sfuSyncTimer);
     this._sfuSyncTimer = setTimeout(() => {
       this._sfuSyncTimer = null;
-      this.syncRemoteSfuSubscriptions().catch((err) => {
-        console.warn('[WebRTC][SFU] Erro ao sincronizar inscrições:', err?.message || err);
-      });
+      this.syncRemoteSfuSubscriptions()
+        .then(() => {
+          this._sfuSyncFailCount = 0;
+        })
+        .catch((err) => {
+          this._sfuSyncFailCount = (this._sfuSyncFailCount || 0) + 1;
+          const retryMs = Math.min(10000, 900 * Math.pow(2, Math.min(4, this._sfuSyncFailCount - 1)));
+          console.warn(`[WebRTC][SFU] Erro ao sincronizar inscrições (tentativa ${this._sfuSyncFailCount}; reagendando em ${retryMs}ms):`, err?.message || err);
+          if (this._sfuSyncFailCount <= 3 || this._sfuSyncFailCount % 4 === 0) {
+            this._emitTelemetry('warn', 'sfu', 'Erro ao sincronizar inscrições SFU; reagendando', `attempt=${this._sfuSyncFailCount}; err=${err?.message || err}`);
+          }
+          if (!this._leftRoom && this.isSfuMode && this._sfuSyncFailCount <= 12) {
+            this.scheduleSfuSubscriptionSync(retryMs);
+          }
+        });
     }, Math.max(0, Number(delayMs) || 0));
   }
 
@@ -7523,6 +7608,103 @@ export class TavernWebRTC {
     });
   }
 
+  async _sfuSubscribeBatch(pc, sessionId, batchList) {
+    const resp = await this.sfuApiFetchWith425Retry(
+      `/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
+      'POST',
+      {
+        tracks: batchList.map((w) => {
+          const item = {
+            location: 'remote',
+            sessionId: w.remoteSessionId,
+            trackName: w.trackName
+          };
+          if (w.kindKey === 'camera' && w.hasSimulcast && w.preferredRid) {
+            item.simulcast = {
+              preferredRid: w.preferredRid,
+              priorityOrdering: 'asciibetical',
+              ridNotAvailable: 'asciibetical'
+            };
+          }
+          return item;
+        })
+      }
+    );
+
+    const retTracks = Array.isArray(resp.tracks) ? resp.tracks : [];
+    const committedKeys = [];
+    const committedMids = [];
+    let retryDelayMs = 0;
+
+    for (let i = 0; i < batchList.length; i++) {
+      const rt = retTracks[i];
+      const want = batchList[i];
+      if (!want) continue;
+      if (!rt || rt.errorCode || !rt.mid) {
+        const prevAttempts = this._sfuSubRetryCounts.get(want.subKey) || 0;
+        const nextAttempt = prevAttempts + 1;
+        this._sfuSubRetryCounts.set(want.subKey, nextAttempt);
+        const errInfo = rt?.errorCode || (!rt ? 'empty-track-response' : 'missing-mid');
+        console.warn(`[WebRTC][SFU] Inscrição pendente para ${want.subKey} (${errInfo}, tentativa ${nextAttempt}/5)`);
+        if (nextAttempt <= 5) {
+          retryDelayMs = Math.max(retryDelayMs, Math.min(4000, 750 * nextAttempt));
+        } else if (nextAttempt === 6) {
+          this._emitTelemetry('warn', 'sfu', `Falha persistente ao assinar ${want.trackName} de participante no SFU`, `subKey=${want.subKey}; err=${errInfo}`);
+        }
+        continue;
+      }
+      this._sfuSubRetryCounts.delete(want.subKey);
+      const midStr = String(rt.mid);
+      this.sfuMidMap.set(midStr, {
+        subKey: want.subKey,
+        peerId: want.peerId,
+        remoteSessionId: want.remoteSessionId,
+        kindKey: want.kindKey,
+        trackName: want.trackName
+      });
+      this.sfuSubscriptions.set(want.subKey, {
+        subKey: want.subKey,
+        peerId: want.peerId,
+        remoteSessionId: want.remoteSessionId,
+        kindKey: want.kindKey,
+        trackName: want.trackName,
+        preferredRid: want.hasSimulcast ? (want.preferredRid || 'h') : null,
+        mid: midStr
+      });
+      committedKeys.push(want.subKey);
+      committedMids.push(midStr);
+    }
+
+    if (resp.requiresImmediateRenegotiation && resp.sessionDescription) {
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await this.waitForIceGatheringComplete(pc, 400);
+        await this.sfuApiFetchWith425Retry(
+          `/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
+          'PUT',
+          {
+            sessionDescription: {
+              type: pc.localDescription.type,
+              sdp: pc.localDescription.sdp
+            }
+          }
+        );
+      } catch (renegErr) {
+        await this.ensureSfuStableSignaling(pc);
+        // Desfaz registro local para permitir nova tentativa limpa das faixas que não completaram renegotiate
+        for (const k of committedKeys) this.sfuSubscriptions.delete(k);
+        for (const m of committedMids) this.sfuMidMap.delete(m);
+        retryDelayMs = Math.max(retryDelayMs, 750);
+        console.warn('[WebRTC][SFU] Falha na renegociação de inscrição; reagendando:', renegErr?.message || renegErr);
+        this._emitTelemetry('warn', 'sfu', 'Falha ao renegociar inscrição de mídia no SFU', `${renegErr?.message || renegErr}`);
+      }
+    }
+
+    return retryDelayMs;
+  }
+
   async sfuSubscribeTracks(wantedList) {
     if (!Array.isArray(wantedList) || wantedList.length === 0) return;
     return this.enqueueSfuOp(async () => {
@@ -7537,98 +7719,43 @@ export class TavernWebRTC {
 
       await this.ensureSfuStableSignaling(pc);
 
-      // Filtra faixas já assinadas para evitar assinaturas duplicadas (mids repetidos no SFU)
-      const filteredList = wantedList.filter((w) => {
-        if (!w || !w.subKey) return false;
-        const existing = this.sfuSubscriptions.get(w.subKey);
-        return !existing || existing.remoteSessionId !== w.remoteSessionId || existing.trackName !== w.trackName;
-      });
+      // Filtra faixas já assinadas e prioriza voz/sussurro antes de vídeo para nunca atrasar áudio
+      const filteredList = wantedList
+        .filter((w) => {
+          if (!w || !w.subKey) return false;
+          const existing = this.sfuSubscriptions.get(w.subKey);
+          return !existing || existing.remoteSessionId !== w.remoteSessionId || existing.trackName !== w.trackName;
+        })
+        .sort((a, b) => {
+          const rank = (k) => (k === 'voice' || k === 'whisper') ? 0 : (k === 'screenAudio' ? 1 : 2);
+          return rank(a.kindKey) - rank(b.kindKey);
+        });
       if (filteredList.length === 0) return;
 
-      const resp = await this.sfuApiFetchWith425Retry(
-        `/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
-        'POST',
-        {
-          tracks: filteredList.map((w) => {
-            const item = {
-              location: 'remote',
-              sessionId: w.remoteSessionId,
-              trackName: w.trackName
-            };
-            if (w.kindKey === 'camera' && w.hasSimulcast && w.preferredRid) {
-              item.simulcast = {
-                preferredRid: w.preferredRid,
-                priorityOrdering: 'asciibetical',
-                ridNotAvailable: 'asciibetical'
-              };
-            }
-            return item;
-          })
-        }
-      );
-
-      const retTracks = Array.isArray(resp.tracks) ? resp.tracks : [];
-      const committedKeys = [];
-      const committedMids = [];
       let retryDelayMs = 0;
-
-      for (let i = 0; i < retTracks.length; i++) {
-        const rt = retTracks[i];
-        const want = filteredList[i];
-        if (!want) continue;
-        if (!rt || rt.errorCode || !rt.mid) {
-          const prevAttempts = this._sfuSubRetryCounts.get(want.subKey) || 0;
-          if (prevAttempts < 5) {
-            this._sfuSubRetryCounts.set(want.subKey, prevAttempts + 1);
-            retryDelayMs = Math.max(retryDelayMs, Math.min(4000, 750 * (prevAttempts + 1)));
-          }
-          continue;
+      try {
+        retryDelayMs = await this._sfuSubscribeBatch(pc, sessionId, filteredList);
+      } catch (batchErr) {
+        if (filteredList.length <= 1 || this._leftRoom || this.sfuPc !== pc) {
+          throw batchErr;
         }
-        this._sfuSubRetryCounts.delete(want.subKey);
-        const midStr = String(rt.mid);
-        this.sfuMidMap.set(midStr, {
-          subKey: want.subKey,
-          peerId: want.peerId,
-          remoteSessionId: want.remoteSessionId,
-          kindKey: want.kindKey,
-          trackName: want.trackName
-        });
-        this.sfuSubscriptions.set(want.subKey, {
-          subKey: want.subKey,
-          peerId: want.peerId,
-          remoteSessionId: want.remoteSessionId,
-          kindKey: want.kindKey,
-          trackName: want.trackName,
-          preferredRid: want.hasSimulcast ? (want.preferredRid || 'h') : null,
-          mid: midStr
-        });
-        committedKeys.push(want.subKey);
-        committedMids.push(midStr);
-      }
-
-      if (resp.requiresImmediateRenegotiation && resp.sessionDescription) {
-        try {
-          await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await this.waitForIceGatheringComplete(pc, 400);
-          await this.sfuApiFetchWith425Retry(
-            `/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
-            'PUT',
-            {
-              sessionDescription: {
-                type: pc.localDescription.type,
-                sdp: pc.localDescription.sdp
-              }
+        // Se uma faixa/sessão inválida de outro participante derrubou o lote inteiro, isola faixa por faixa priorizando voz
+        console.warn('[WebRTC][SFU] Lote de inscrição falhou; isolando faixas individualmente:', batchErr?.message || batchErr);
+        this._emitTelemetry('warn', 'sfu', 'Lote de inscrição SFU falhou; isolando faixas para proteger áudio', `count=${filteredList.length}; err=${batchErr?.message || batchErr}`);
+        for (const singleItem of filteredList) {
+          if (this._leftRoom || this.sfuPc !== pc || pc.connectionState === 'closed') break;
+          try {
+            await this.ensureSfuStableSignaling(pc);
+            const singleRetry = await this._sfuSubscribeBatch(pc, sessionId, [singleItem]);
+            if (singleRetry > 0) retryDelayMs = Math.max(retryDelayMs, singleRetry);
+          } catch (singleErr) {
+            const prevAttempts = this._sfuSubRetryCounts.get(singleItem.subKey) || 0;
+            this._sfuSubRetryCounts.set(singleItem.subKey, prevAttempts + 1);
+            if (prevAttempts < 5) {
+              retryDelayMs = Math.max(retryDelayMs, Math.min(4000, 750 * (prevAttempts + 1)));
             }
-          );
-        } catch (renegErr) {
-          await this.ensureSfuStableSignaling(pc);
-          // Desfaz registro local para permitir nova tentativa limpa das faixas que não completaram renegotiate
-          for (const k of committedKeys) this.sfuSubscriptions.delete(k);
-          for (const m of committedMids) this.sfuMidMap.delete(m);
-          retryDelayMs = Math.max(retryDelayMs, 750);
-          console.warn('[WebRTC][SFU] Falha na renegociação de inscrição; reagendando:', renegErr?.message || renegErr);
+            console.warn(`[WebRTC][SFU] Falha isolada ao assinar ${singleItem.subKey}:`, singleErr?.message || singleErr);
+          }
         }
       }
 
@@ -7750,6 +7877,124 @@ export class TavernWebRTC {
         this.scheduleSfuSubscriptionSync(120);
       }
     }, checkDelayMs);
+  }
+
+  async checkSfuPeersAudioHealth(stats) {
+    if (!this.isSfuMode || this._leftRoom || !this.sfuPc || !stats) return;
+    if (this._sfuReconnecting || this._sfuAudioCheckRunning) return;
+    this._sfuAudioCheckRunning = true;
+    try {
+      const now = Date.now();
+      const byMid = new Map();
+      const byTrackId = new Map();
+      stats.forEach((report) => {
+        if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+          if (report.mid !== undefined && report.mid !== null && report.mid !== '') {
+            byMid.set(String(report.mid), report);
+          }
+          if (report.trackIdentifier) {
+            byTrackId.set(report.trackIdentifier, report);
+          }
+        }
+      });
+
+      for (const [peerId, peerData] of this.peers.entries()) {
+        if (!peerData || peerId === this.myPeerId) continue;
+        const info = peerData.peerInfo || {};
+        if (!info.sfuSessionId || info.sfuSessionId === this.sfuSessionId || info.adminMonitor) continue;
+        // Só monitora voz entre participantes que devem se ouvir
+        if (info.observer && (!this.isObserver || this.isAdminMonitor)) continue;
+
+        if (!peerData.sfuAudioHealth) {
+          peerData.sfuAudioHealth = {
+            lastBytes: 0,
+            lastProgress: now,
+            lastAction: 0,
+            recoverStep: 0,
+            resubscribes: 0,
+            missingSyncRecoveries: 0,
+            missingSince: 0,
+            hadBytes: false
+          };
+        }
+        const h = peerData.sfuAudioHealth;
+        const subKey = `${peerId}:voice`;
+        const hasVoicePublished = !!info.sfuTracks?.voice;
+        const sub = this.sfuSubscriptions.get(subKey);
+
+        if (hasVoicePublished && (!sub || sub.remoteSessionId !== info.sfuSessionId)) {
+          if (!h.missingSince) h.missingSince = now;
+          if ((now - h.missingSince) >= 4500 && !this._sfuSyncInFlight && !this._sfuSyncTimer && h.missingSyncRecoveries < 4) {
+            h.missingSyncRecoveries++;
+            h.missingSince = now;
+            this._sfuSubRetryCounts?.delete(subKey);
+            console.warn(`[WebRTC][SFU][áudio] Participante ${info.name || peerId} publicou voz mas estava sem inscrição ativa; sincronizando...`);
+            this._emitTelemetry('warn', 'sfu', 'Voz publicada sem inscrição ativa no SFU; forçando sincronização', `peer=${peerId}; attempt=${h.missingSyncRecoveries}`);
+            this.scheduleSfuSubscriptionSync(80);
+          }
+          continue;
+        }
+        h.missingSince = 0;
+
+        if (!sub) continue;
+
+        const tracks = peerData.remoteAudioStream?.getAudioTracks?.() || [];
+        const liveTrack = tracks.find(t => t.readyState === 'live') || tracks[0] || null;
+        const report = (sub.mid ? byMid.get(String(sub.mid)) : null) || (liveTrack ? byTrackId.get(liveTrack.id) : null) || null;
+        const bytes = Number(report?.bytesReceived) || 0;
+        const remoteMuted = !!info.audioMuted;
+        const isSpeaking = !!info.isSpeaking;
+
+        if (bytes > 0) {
+          h.hadBytes = true;
+        }
+
+        if (bytes < h.lastBytes) {
+          h.lastBytes = bytes;
+          h.lastProgress = now;
+          h.recoverStep = 0;
+          continue;
+        }
+
+        if (bytes > h.lastBytes || remoteMuted) {
+          h.lastBytes = bytes;
+          h.lastProgress = now;
+          h.recoverStep = 0;
+          if (bytes > 0) h.resubscribes = 0;
+          continue;
+        }
+
+        // Só age no SFU se nunca chegou nenhum byte de áudio, se a faixa não está live, ou se o peer está falando com bytes parados
+        const trackUnhealthy = !liveTrack || liveTrack.readyState !== 'live';
+        if (h.hadBytes && !isSpeaking && !trackUnhealthy) {
+          continue;
+        }
+
+        const waitMs = isSpeaking ? 5000 : 10000;
+        if ((now - Math.max(h.lastProgress, h.lastAction || 0)) < waitMs) continue;
+
+        h.lastAction = now;
+        const peerName = info.name || peerId;
+        if (h.recoverStep === 0 && !trackUnhealthy) {
+          h.recoverStep = 1;
+          console.warn(`[WebRTC][SFU][áudio] 0 bytes novos de voz de ${peerName} (hadBytes=${h.hadBytes}, speaking=${isSpeaking}); reanexando áudio.`);
+          this.onPeerMediaStalled(peerId, info, peerData.remoteStream, 1);
+        } else if (h.resubscribes < 3) {
+          h.resubscribes++;
+          h.recoverStep = 0;
+          h.lastBytes = 0;
+          console.warn(`[WebRTC][SFU][áudio] Voz de ${peerName} continua muda (bytes=${bytes}, track=${liveTrack?.readyState || 'none'}); reinscrevendo no SFU (${h.resubscribes}/3).`);
+          this._emitTelemetry('warn', 'sfu', `Áudio remoto de ${peerName} sem recepção no SFU; reinscrevendo faixa de voz`, `peer=${peerId}; attempt=${h.resubscribes}; bytes=${bytes}; track=${liveTrack?.readyState || 'none'}`);
+          this._sfuSubRetryCounts?.delete(subKey);
+          await this.sfuUnsubscribeTracks([subKey]).catch(() => {});
+          if (!this._leftRoom && this.isSfuMode && this.peers.get(peerId) === peerData) {
+            this.scheduleSfuSubscriptionSync(120);
+          }
+        }
+      }
+    } finally {
+      this._sfuAudioCheckRunning = false;
+    }
   }
 
   handleSfuTrack(event) {

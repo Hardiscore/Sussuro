@@ -437,7 +437,7 @@ function startInstancePipeServer() {
   }
 }
 
-function createWindow() {
+function createWindow(options = {}) {
   // Define o preload correto (.cjs ou .js)
   const preloadPath = fs.existsSync(path.join(__dirname, 'preload.cjs'))
     ? path.join(__dirname, 'preload.cjs')
@@ -447,7 +447,8 @@ function createWindow() {
     ? path.join(__dirname, 'icon.ico')
     : undefined;
 
-  const startHiddenInTray = !pendingDeepLinkInvite && !pendingBringToFront && consumePendingReopenInTray();
+  const reopenInTray = consumePendingReopenInTray();
+  const startHiddenInTray = !pendingDeepLinkInvite && !pendingBringToFront && (!!options.startHiddenInTray || reopenInTray);
 
   const primaryArea = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1280, height: 800 };
   const initWidth = Math.max(400, Math.min(448, primaryArea.width - 24));
@@ -1400,12 +1401,18 @@ if (gotSingleInstanceLock) {
       console.warn('[PowerSaveBlocker] Não foi possível iniciar:', e.message);
     }
 
+    const launchedAtLogin = await detectAutostartLaunch();
+    if (process.platform === 'win32' && !process.windowsStore && getEffectiveOpenAtLoginSync()) {
+      // Garante que entradas antigas do "Iniciar com o Windows" recebam --autostart para abrir na bandeja
+      syncWindowsStartupRegistry(true).catch(() => {});
+    }
+
     const iconPath = fs.existsSync(path.join(__dirname, 'icon.ico'))
       ? path.join(__dirname, 'icon.ico')
       : undefined;
 
     try { Menu.setApplicationMenu(null); } catch (e) {}
-    createWindow();
+    createWindow({ startHiddenInTray: launchedAtLogin });
     createTray(iconPath);
     ensurePresenceOverlayWindow().catch(() => {});
     if (pendingBringToFront) {
@@ -2835,17 +2842,40 @@ ipcMain.handle('get-desktop-sources', async () => {
 function getEffectiveOpenAtLoginSync() {
   try {
     if (process.platform === 'win32') {
+      const loginWithAutostart = app.getLoginItemSettings({ path: process.execPath, args: ['--autostart'] });
       const loginWithPath = app.getLoginItemSettings({ path: process.execPath, args: [] });
       const loginDefault = app.getLoginItemSettings();
+      const activeAutostart = Boolean(loginWithAutostart.openAtLogin && loginWithAutostart.executableWillLaunchAtLogin !== false);
       const activeWithPath = Boolean(loginWithPath.openAtLogin && loginWithPath.executableWillLaunchAtLogin !== false);
       const activeDefault = Boolean(loginDefault.openAtLogin && loginDefault.executableWillLaunchAtLogin !== false);
-      return activeWithPath || activeDefault;
+      return activeAutostart || activeWithPath || activeDefault;
     }
     const loginItem = app.getLoginItemSettings();
     return !!loginItem.openAtLogin;
   } catch (e) {
     return false;
   }
+}
+
+async function detectAutostartLaunch() {
+  if (pendingDeepLinkInvite || pendingBringToFront) return false;
+  const argv = Array.isArray(process.argv) ? process.argv : [];
+  if (argv.some(arg => arg === '--autostart' || arg === '--hidden' || arg === '--minimized')) {
+    return true;
+  }
+  try {
+    const withArg = app.getLoginItemSettings({ path: process.execPath, args: ['--autostart'] });
+    const withEmpty = app.getLoginItemSettings({ path: process.execPath, args: [] });
+    const def = app.getLoginItemSettings();
+    if (withArg?.wasOpenedAtLogin || withEmpty?.wasOpenedAtLogin || def?.wasOpenedAtLogin) {
+      return true;
+    }
+  } catch (e) {}
+  if (process.platform === 'win32' && process.windowsStore && os.uptime() < 240) {
+    const storeEnabled = await queryWindowsStoreStartupEnabled().catch(() => null);
+    if (storeEnabled === true) return true;
+  }
+  return false;
 }
 
 function getWindowsLoginRegistryNames() {
@@ -2915,6 +2945,7 @@ function syncWindowsStartupRegistry(wantEnabled) {
       `      $sc = $wsh.CreateShortcut($lnkPath)`,
       `      $sc.TargetPath = 'explorer.exe'`,
       `      $sc.Arguments = "shell:AppsFolder\\$($pkg.PackageFamilyName)!${STORE_APP_ID}"`,
+      `      $sc.WindowStyle = 7`,
       `      $sc.Description = 'Sussurro RPG'`,
       `      $sc.Save()`,
       `    }`,
@@ -2934,7 +2965,7 @@ function syncWindowsStartupRegistry(wantEnabled) {
       `        Remove-ItemProperty -Path $runPath -Name $k -ErrorAction SilentlyContinue`,
       `      }`,
       `    }`,
-      `    Set-ItemProperty -Path $runPath -Name $primaryKey -Value ('"' + $execPath + '"') -Type String`,
+      `    Set-ItemProperty -Path $runPath -Name $primaryKey -Value ('"' + $execPath + '" --autostart') -Type String`,
       `    $curVal = (Get-ItemProperty -Path $runPath -Name $primaryKey -ErrorAction SilentlyContinue).$primaryKey`,
       `    Write-Output ([bool]$curVal)`,
       `  } else {`,
@@ -3049,11 +3080,12 @@ async function applyOpenAtLoginSetting(enabled) {
       openAtLogin: want,
       enabled: want,
       path: process.execPath,
-      args: []
+      args: want ? ['--autostart'] : []
     });
     if (!want) {
       // Garante remoção também de registros sem args/path explícito criados por versões antigas
       app.setLoginItemSettings({ openAtLogin: false });
+      app.setLoginItemSettings({ openAtLogin: false, path: process.execPath, args: ['--autostart'] });
     }
   } catch (e) {
     console.warn('[LoginSettings] Erro ao configurar login item:', e);
